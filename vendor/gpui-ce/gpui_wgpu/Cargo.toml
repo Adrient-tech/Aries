@@ -1,0 +1,38 @@
+# Vendored from lexmount/gpui-ce rev 1d433ddc675f9946ca91e0c705e4bc9b0360a78c (crates/gpui_wgpu).
+# Aries edits: HDR surface format selection (see src/wgpu_renderer/target.rs). Workspace
+# inheritance removed; macOS, Windows and wasm target dependencies dropped (Aries is Linux-only).
+[package]
+name = "gpui_ce_wgpu"
+version = "0.4.0"
+description = "A community fork of Zed's GPU-accelerated UI framework"
+edition = "2024"
+publish = true
+license = "Apache-2.0"
+
+[lib]
+path = "src/gpui_wgpu.rs"
+
+[features]
+default = []
+test-support = ["gpui/test-support", "dep:image"]
+custom-gpu = ["gpui/custom-gpu"]
+wgpu-surfaces = ["gpui/wgpu-surfaces"]
+
+[dependencies]
+gpui = { package = "gpui-ce", git = "https://github.com/lexmount/gpui-ce", rev = "1d433ddc675f9946ca91e0c705e4bc9b0360a78c", default-features = false }
+gpui_render = { package = "gpui_ce_render", git = "https://github.com/lexmount/gpui-ce", rev = "1d433ddc675f9946ca91e0c705e4bc9b0360a78c" }
+anyhow = "1.0.86"
+collections = { package = "gpui_ce_collections", git = "https://github.com/lexmount/gpui-ce", rev = "1d433ddc675f9946ca91e0c705e4bc9b0360a78c" }
+etagere = "0.2"
+image = { version = "0.25.1", default-features = false, features = ["gif", "webp"], optional = true }
+log = { version = "0.4.16", features = ["kv_unstable_serde", "serde"] }
+parking_lot = "0.12.1"
+profiling = "1"
+raw-window-handle = "0.6"
+smallvec = { version = "1.6", features = ["union", "const_new"] }
+gpui_util = { package = "gpui_ce_util", git = "https://github.com/lexmount/gpui-ce", rev = "1d433ddc675f9946ca91e0c705e4bc9b0360a78c" }
+wgpu = "29.0.3"
+wgsl-rs = { version = "0.1.0-beta.6", default-features = false, features = ["validation"] }
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+pollster = "0.4.0"

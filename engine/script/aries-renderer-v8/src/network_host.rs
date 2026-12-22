@@ -1,0 +1,270 @@
+pub(crate) use async_fetch::next_redirect_url;
+
+mod async_fetch;
+mod beacon;
+mod bindings;
+mod body;
+mod body_source;
+mod browser_response;
+mod csp_reports;
+mod event_source;
+mod fetch;
+mod fetch_surface;
+mod font_face;
+use aries_webapi::headers;
+mod image;
+mod js_values;
+mod loaded_response;
+mod media;
+mod preflight_events;
+mod request;
+mod request_scope;
+mod response;
+mod response_hop;
+mod stylesheet_subresource;
+mod svg_use;
+pub(crate) use svg_use::queue_svg_use_resource;
+mod subresource;
+pub(crate) use subresource::SubresourceRequestDispatch;
+mod text_track;
+mod url_helpers;
+mod xhr;
+
+pub(crate) use font_face::{
+    FontFaceFetchStart, capture_font_face_request_context, resolve_font_face_sources,
+    start_font_face_fetch,
+};
+use aries_fetch::{Request, Response, observe_cookie_access_report_for_request};
+
+use crate::network::ResourceRequestClient;
+
+pub(crate) use self::async_fetch::{
+    collect_image_response_into_parkable, fetch_browser_subresource_with_preflight_headers,
+    spawn_async_subresource_fetch,
+};
+#[cfg(any(test, feature = "devtools"))]
+pub(crate) use self::async_fetch::{
+    fetch_browser_subresource_with_preflight_and_network_metadata, fetch_intercepted_window_hop,
+};
+pub(crate) use self::beacon::{navigator_send_beacon_callback, send_link_audit_ping};
+pub(super) use self::bindings::install_window_network_bindings;
+pub(crate) use self::body::append_default_body_content_type;
+pub(in crate::network_host) use self::body::{
+    PreparedBodyInit, PreparedBodySource, body_init, body_stream_object,
+    readable_body_stream_unusable,
+};
+#[cfg(test)]
+pub(crate) use self::body_source::pending_network_body_source_buffered_len_for_test;
+pub(in crate::network_host) use self::body_source::{
+    NetworkBodyConsumption, NetworkBodyConsumptionKind,
+    clone_filtered_response_internal_body_source, consume_fetch_body_value_from_object,
+    consume_filtered_response_internal_body_value_from_object,
+    consume_filtered_response_internal_body_value_from_object_with_chunk_callback,
+    consume_network_body_value_from_object,
+    consume_network_body_value_from_object_with_chunk_callback, network_body_source_from_object,
+    network_body_source_object_from_bytes, network_body_stream_from_response_body,
+    set_filtered_response_internal_body_from_bytes,
+    set_filtered_response_internal_body_from_pending_stream,
+    set_filtered_response_internal_body_from_response_body, set_network_body_owned_bytes,
+    take_network_body_bytes_from_object, try_network_body_bytes_from_object,
+};
+pub(crate) use self::body_source::{
+    PendingNetworkBodySourceState, close_pending_network_body_stream,
+    enqueue_pending_network_body_chunk, error_pending_network_body_stream,
+    error_pending_network_body_stream_with_reason, new_network_body_source_id,
+    pending_network_body_stream, retain_pending_network_body_state_in_retired_realm,
+};
+pub(crate) use self::browser_response::{
+    LocalUrlError, local_url_response, local_url_response_result,
+};
+pub(crate) use self::csp_reports::{
+    WindowCspReportRequestContext, capture_window_csp_report_request_context,
+    send_content_security_policy_reports_for_lightweight_popup,
+    send_content_security_policy_reports_for_window,
+    send_content_security_policy_violation_report_from_window_context,
+};
+pub(crate) use self::event_source::{
+    EVENT_SOURCE_CLOSED, EventSourceMessage, EventSourceParser, EventSourceTerminalMode,
+    dispatch_event_source_message, event_source_constructor_callback, event_source_last_event_id,
+    event_source_ready_state, event_source_reconnect_delay_ms, event_source_response_error,
+    fail_event_source_connection, install_event_source_bindings, open_event_source_connection,
+    update_event_source_stream_state,
+};
+pub(crate) use self::fetch::validate_no_cors_http_redirect_mode;
+pub(crate) use self::fetch_surface::set_response_slot_string;
+pub(in crate::network_host) use self::fetch_surface::{
+    REQUEST_BODY_SLOT, REQUEST_BODY_USED_SLOT, REQUEST_CACHE_SLOT, REQUEST_CREDENTIALS_SLOT,
+    REQUEST_DESTINATION_SLOT, REQUEST_DUPLEX_SLOT, REQUEST_HEADERS_SLOT, REQUEST_INTEGRITY_SLOT,
+    REQUEST_IS_HISTORY_NAVIGATION_SLOT, REQUEST_IS_RELOAD_NAVIGATION_SLOT, REQUEST_KEEPALIVE_SLOT,
+    REQUEST_METHOD_SLOT, REQUEST_MODE_SLOT, REQUEST_PRIORITY_SLOT, REQUEST_REDIRECT_SLOT,
+    REQUEST_REFERRER_POLICY_SLOT, REQUEST_REFERRER_SLOT, REQUEST_SIGNAL_SLOT,
+    new_abort_signal_for_request_with_source,
+};
+pub(crate) use self::fetch_surface::{
+    REQUEST_URL_SLOT, is_branded_request_object, request_headers_entries, request_method,
+    request_slot_string, set_response_slot_bool,
+};
+pub(crate) use self::fetch_surface::{
+    RESPONSE_BODY_SLOT, RESPONSE_BODY_USED_SLOT, RESPONSE_HEADERS_SLOT, RESPONSE_STATUS_SLOT,
+    RESPONSE_STATUS_TEXT_SLOT, RESPONSE_URL_SLOT, is_branded_response_object,
+};
+pub(crate) use self::fetch_surface::{
+    consume_webassembly_streaming_response_value, install_request_bindings,
+    install_response_bindings,
+};
+pub(in crate::network_host) use self::fetch_surface::{
+    mark_request_object, request_slot_bool, request_slot_object, request_slot_value,
+    response_slot_bool, response_slot_object, response_slot_string, response_slot_value,
+    set_request_slot_bool, set_response_slot_value,
+};
+pub(crate) use self::headers::headers_constructor_callback;
+pub(crate) use self::headers::install_headers_template_bindings;
+pub(crate) use self::headers::{HeadersGuard, combined_headers_entries, filter_headers_for_guard};
+pub(crate) use self::image::{
+    ImageElementResourceFetchStart, ScannedImagePreloadStart,
+    image_response_descriptor_from_parkable, start_image_element_resource_fetch,
+    start_scanned_image_preload,
+};
+pub(in crate::network_host) use self::js_values::defined_object_string_property;
+#[cfg(all(
+    feature = "media-ext",
+    any(target_os = "linux", target_os = "macos"),
+    target_pointer_width = "64"
+))]
+pub(crate) use self::media::is_decodable_media_response;
+pub(crate) use self::media::{
+    MediaElementResourceFetchStart, media_response_status_is_successful,
+    start_media_element_resource_fetch,
+};
+pub(in crate::network_host) use self::preflight_events::CorsPreflightNetworkObserver;
+pub(in crate::network_host) use self::request::normalize_request_method;
+pub(crate) use self::request::request_constructor_callback;
+pub(crate) use self::request::{
+    FetchArgs, parse_fetch_init, parse_request_redirect_mode_label, request_object_credentials_mode,
+};
+pub(crate) use self::request::{FetchArgumentError, convert_fetch_arguments};
+pub(crate) use self::request::{
+    RequestInputUrl, build_cached_request_object, build_service_worker_request_object,
+};
+pub(crate) use self::request::{
+    mark_request_input_body_used_for_fetch, request_body_already_used_error,
+    try_resolve_request_constructor_url, try_resolve_request_constructor_url_for_base,
+    try_resolve_request_constructor_url_for_child, validate_request_method_body,
+};
+pub(in crate::network_host) use self::request_scope::{
+    XHR_CHILD_CONTEXT_HANDLE_SLOT, active_subresource_network_partition_key,
+    effective_subresource_referrer_policy, effective_subresource_request_owner,
+    observe_subresource_request_cookie_report,
+};
+pub(crate) use self::request_scope::{
+    effective_subresource_policy_context, subresource_api_base_url,
+};
+#[cfg(test)]
+pub(crate) use self::response::materialize_response_object;
+pub(crate) use self::response::{
+    FetchResponseRequest, FetchResponseSecurityViolation, MaterializedResponseBody,
+    MaterializedResponseHead, build_fetch_response_object_for_request_mode,
+    build_fetch_response_object_from_body_source_with_metadata,
+    build_fetch_response_object_from_stream_with_metadata, build_filtered_cached_response_object,
+    build_navigation_preload_response_object_from_stream_with_metadata,
+    cors_preflight_request_headers, filter_cors_exposed_response_headers,
+    is_cors_policy_failure_message, materialize_response_object_body,
+    materialize_response_object_body_preserving_error,
+    materialize_response_object_body_with_chunk_callback, materialize_response_object_head,
+    materialize_response_object_head_for_service_worker_respond_with,
+    materialized_body_bytes_from_value, network_response_filter, response_constructor_callback,
+    validate_cors_preflight_response, validate_cors_response_chain,
+    validate_cross_origin_embedder_and_document_isolation_policy,
+    validate_cross_origin_resource_policy, validate_fetch_response_security_policy,
+    validate_fetch_response_security_policy_with_body,
+    validate_fetch_response_security_policy_with_body_classified,
+    validate_opaque_response_blocking_with_body,
+};
+pub(crate) use self::stylesheet_subresource::{
+    StylesheetSubresourceFetchStart, start_stylesheet_subresource_fetch,
+};
+pub(crate) use self::text_track::{
+    TextTrackResourceFetchStart, start_text_track_resource_fetch, text_track_response_terminal,
+};
+pub(crate) use self::url_helpers::merge_byte_string_request_headers;
+pub(in crate::network_host) use self::url_helpers::merge_subresource_request_headers;
+pub(crate) use self::url_helpers::{ResolveContextUrlError, resolve_context_url};
+#[cfg(test)]
+pub(crate) use self::xhr::prepare_xhr_send_body;
+pub(crate) use self::xhr::{
+    PreparedXhrSendBody, XHR_ABORTED_SLOT, XHR_ACTIVE_INTERNAL_ID_SLOT, XHR_ASYNC_SLOT,
+    XHR_METHOD_SLOT, XHR_OPEN_GENERATION_SLOT, XHR_SEND_FLAG_SLOT, XHR_TIMEOUT_SLOT,
+    XHR_TIMEOUT_START_MS_SLOT, XHR_TIMEOUT_TIMER_SLOT, XHR_URL_SLOT, XHR_WITH_CREDENTIALS_SLOT,
+    apply_xhr_failure, apply_xhr_response, apply_xhr_response_body_source,
+    apply_xhr_response_body_source_with_status_text, apply_xhr_streaming_failure,
+    apply_xhr_streaming_response_body_source, apply_xhr_streaming_response_chunk,
+    apply_xhr_streaming_response_head, apply_xhr_timeout, begin_xhr_send,
+    capture_xhr_upload_listener_flag, convert_xhr_send_body_from_args, dispatch_xhr_loadstart,
+    dispatch_xhr_upload_complete, finish_xhr_abort, install_progress_event_template_bindings,
+    install_window_xml_http_request_template_bindings, install_xml_http_request_bindings,
+    install_xml_http_request_event_target_bindings, progress_event_constructor_callback,
+    set_xhr_state_number, throw_synchronous_xhr_failure, xhr_author_request_headers,
+    xhr_constructor_callback, xhr_ensure_send_allowed, xhr_state_bool_property,
+    xhr_state_number_property, xhr_state_string_property,
+};
+pub(in crate::network_host) const NETWORK_BODY_SLOT: &str = "__lmBody";
+pub(in crate::network_host) const NETWORK_BODY_BYTES_SLOT: &str = "__lmBodyBytes";
+pub(in crate::network_host) const NETWORK_BODY_SOURCE_SLOT: &str = "__lmNetworkBodySource";
+pub(in crate::network_host) const NETWORK_BODY_SOURCE_KIND_SLOT: &str = "__lmNetworkBodySourceKind";
+pub(crate) const BLOCKED_BY_CLIENT_ERROR_TEXT: &str = "net::ERR_BLOCKED_BY_CLIENT";
+pub(crate) const FILE_NOT_FOUND_ERROR_TEXT: &str = "net::ERR_FILE_NOT_FOUND";
+pub(crate) const FAILED_ERROR_TEXT: &str = "net::ERR_FAILED";
+pub(crate) use crate::protocol_types::extract_subresource_auth_challenge;
+pub(crate) use aries_fetch::NET_ERR_ABORTED_ERROR_TEXT as ABORTED_ERROR_TEXT;
+
+use super::{
+    blob,
+    context_bootstrap::{new_readable_stream_from_array_buffer, new_readable_stream_from_source},
+    dom_parser,
+    native_bridge::PageScriptHost,
+    page_task_queue::RendererResourceCompletionSender,
+    types::{
+        AsyncSubresourceFetchCompletion, AsyncSubresourceFetchEvent,
+        AsyncSubresourceNetworkContext, AsyncSubresourceStreamingChunk,
+        AsyncSubresourceStreamingFinished, AsyncSubresourceStreamingStarted,
+        PendingSubresourceFetchInfo, SubresourceNetworkRecord, SubresourceResourceType,
+    },
+    util::{
+        context_host_ptr_from_global_bridge, enqueue_host_microtask, throw_type_error, v8_string,
+        v8str,
+    },
+};
+
+#[cfg(test)]
+pub(crate) use self::body_source::consume_native_body_value_for_teardown_test;
+
+fn cross_origin_request_modes(
+    element: &crate::dom::native::Element,
+) -> (aries_fetch::RequestMode, aries_fetch::RequestCredentialsMode) {
+    match element
+        .attribute("crossorigin")
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        None => (
+            aries_fetch::RequestMode::NoCors,
+            aries_fetch::RequestCredentialsMode::Include,
+        ),
+        Some("use-credentials") => (
+            aries_fetch::RequestMode::Cors,
+            aries_fetch::RequestCredentialsMode::Include,
+        ),
+        Some(_) => (
+            aries_fetch::RequestMode::Cors,
+            aries_fetch::RequestCredentialsMode::SameOrigin,
+        ),
+    }
+}
+
+pub(crate) use response::{fetch_response_metadata, set_response_metadata};
+
+#[cfg(test)]
+pub(crate) use response::build_fetch_response_object_from_stream_for_request_mode;
+
+pub(crate) mod controlled_resource;

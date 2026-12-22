@@ -1,0 +1,69 @@
+[package]
+name = "aries"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[features]
+default = ["linux-audio"]
+# Sound on Linux through ALSA (PipeWire and PulseAudio provide ALSA devices).
+# Needs libasound2-dev to build.
+linux-audio = ["aries-core/linux-audio"]
+# Screen sharing (getDisplayMedia): reads the desktop portal's PipeWire stream.
+# Needs libpipewire-0.3-dev and libspa-0.2-dev to build.
+screen-share = ["aries-capture/pipewire-stream"]
+
+[dependencies]
+aries-compositor = { path = "../../engine/compositor/aries-compositor" }
+aries-sandbox = { path = "../../engine/core/aries-sandbox" }
+aries-v8-init = { path = "../../engine/script/aries-v8-init" }
+aries-ai = { path = "../../agent/aries-ai" }
+aries-mcp = { path = "../../agent/aries-mcp" }
+aries-capture = { path = "../../engine/media/aries-capture" }
+aries-browser-profile = { path = "../../engine/storage/aries-browser-profile" }
+aries-devices = { path = "../../engine/platform/aries-devices" }
+aries-devtools-bridge = { path = "../../agent/aries-devtools-bridge" }
+aries-eme = { path = "../../engine/media/aries-eme" }
+aries-gpu-layer = { path = "../../engine/script/aries-gpu-layer" }
+aries-webgl = { path = "../../engine/script/aries-webgl" }
+aries-ipc = { path = "../../engine/core/aries-ipc" }
+aries-passwords = { path = "../../engine/storage/aries-passwords", features = ["import", "sync"] }
+aries-process = { path = "../../engine/core/aries-process" }
+aries-stores = { path = "../../engine/storage/aries-stores" }
+aries-sync = { path = "../../engine/net/aries-sync" }
+aries-trace = { path = "../../engine/core/aries-trace" }
+aries-update = { path = "../../engine/platform/aries-update" }
+aries-video = { path = "../../engine/paint/aries-video", features = ["media-ext"] }
+aries-webext = { path = "../../engine/script/aries-webext" }
+aries-work = { path = "../../agent/aries-work" }
+aries-desktop-bridge = { path = "../../engine/platform/aries-desktop-bridge" }
+wgpu = "29"
+gpui_wgpu = { package = "gpui_ce_wgpu", git = "https://github.com/lexmount/gpui-ce", rev = "1d433ddc675f9946ca91e0c705e4bc9b0360a78c" }
+tracing-subscriber = { version = "0.3.19", features = ["fmt"] }
+anyhow = "1.0"
+base64 = "0.22"
+curl = { version = "0.4.51", default-features = false, features = ["http2", "ssl", "static-curl"] }
+dirs = "5.0.1"
+gpui = { package = "gpui-ce", git = "https://github.com/lexmount/gpui-ce", rev = "1d433ddc675f9946ca91e0c705e4bc9b0360a78c" }
+gpui_platform = { package = "gpui_ce_platform", git = "https://github.com/lexmount/gpui-ce", rev = "1d433ddc675f9946ca91e0c705e4bc9b0360a78c", features = ["wayland", "x11"] }
+image = { version = "0.25.10", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "webp"] }
+aries-core = { path = "../../engine/core/aries-core", features = ["aries", "media-ext"] }
+aries-fetch = { path = "../../engine/net/aries-fetch" }
+aries-image = { path = "../../engine/paint/aries-image" }
+aries-layout = { path = "../../engine/layout/aries-layout" }
+aries-paint = { path = "../../engine/paint/aries-paint" }
+aries-svg-dom = { path = "../../engine/dom/aries-svg-dom" }
+aries-web-mime = { path = "../../engine/net/aries-web-mime" }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.145"
+tempfile = "3.27.0"
+tokio = { version = "1.53.1", features = ["fs", "io-util", "macros", "net", "rt", "sync", "time"] }
+unicode-segmentation = "1.12"
+url = "2.5.7"
+
+[dev-dependencies]
+gpui = { package = "gpui-ce", git = "https://github.com/lexmount/gpui-ce", rev = "1d433ddc675f9946ca91e0c705e4bc9b0360a78c", features = ["test-support"] }

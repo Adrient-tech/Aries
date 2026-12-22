@@ -1,0 +1,688 @@
+use anyhow::{Context as _, Result};
+use aries_core::page::PendingPageCommand;
+
+use crate::conn::{
+    BackgroundNavigationLoadJob, CdpConnection, CommandOwnerScope, CommandWorkflowContext,
+    DocumentNavigationToken, NavigationDispatchState, NavigationLoadOutcome, NavigationTermination,
+    PreparedDocumentCommitState, ProtocolWorkflowDriver,
+    TargetRootDocumentProtocolAttachmentIdentity,
+};
+use crate::domains::{
+    command_output::{CommandOutputBuffer, CommandOutputPlan},
+    fetch::{
+        DocumentNavigationResponse, PreparedFetchNavigationResponse,
+        prepare_document_navigation_request,
+    },
+    network,
+};
+
+use super::{PageCommandTaskStep, PendingPageCommandKind, PreparedNavigationFailureCleanup};
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum RendererNavigationError {
+    #[error("same-document navigation returned an unexpected renderer reply")]
+    UnexpectedSameDocumentReply,
+    #[error("Navigation is not same-document")]
+    NotSameDocument,
+}
+
+/// The complete renderer navigation leaves its producing publication before
+/// waiting. A new Document's Fetch pauses must be able to cross that stream.
+pub(crate) struct PreparedRendererNavigation {
+    work: RendererNavigationWork,
+    source: Option<RendererNavigationSource>,
+    owner: CommandOwnerScope,
+    prefix: CommandOutputPlan,
+}
+
+enum RendererNavigationWork {
+    InitialDocument {
+        waiter: crate::conn::InitialDocumentPageBuildWaiter,
+        admission: crate::conn::CommandWaitLifetime,
+        action: Box<crate::conn::TopLevelNavigationOwnerAction>,
+    },
+    Complete(CommandOutputPlan),
+    Load(Box<BackgroundNavigationLoadJob>),
+    Request(DocumentNavigationResponse),
+    SameDocument {
+        pending: PendingPageCommand,
+        binding: Option<TargetRootDocumentProtocolAttachmentIdentity>,
+    },
+}
+
+struct RendererNavigationSource {
+    token: DocumentNavigationToken,
+    state: NavigationDispatchState,
+    commit: PreparedDocumentCommitState,
+    termination: Option<NavigationTermination>,
+}
+
+impl RendererNavigationSource {
+    fn new(
+        conn: &CdpConnection,
+        token: DocumentNavigationToken,
+        state: NavigationDispatchState,
+    ) -> Self {
+        let commit = PreparedDocumentCommitState::new();
+        let termination = NavigationTermination::new(conn, Some(&token), &state)
+            .map(|termination| termination.with_prepared_commit(commit.clone()));
+        Self {
+            token,
+            state,
+            commit,
+            termination,
+        }
+    }
+
+    fn prepare_request(
+        conn: &mut CdpConnection,
+        pending: crate::conn::PendingFetchNavigation,
+        auth: Option<aries_core::page::SubresourceAuthCredentials>,
+        prior_journal: Option<aries_fetch::NetworkObservationJournal>,
+    ) -> (Self, DocumentNavigationResponse) {
+        let token = pending
+            .document_navigation_token
+            .clone()
+            .expect("request token");
+        let mut source = Self::new(conn, token, pending.navigation.clone());
+        let request = prepare_document_navigation_request(conn, pending, auth, prior_journal);
+        if matches!(
+            request,
+            DocumentNavigationResponse::Prepared(PreparedFetchNavigationResponse::Transferred(_))
+        ) {
+            // A synchronous pause is already registered before the scheduler
+            // receives the work that publishes it.
+            source.disarm();
+        }
+        (source, request)
+    }
+
+    fn disarm(&mut self) {
+        if let Some(termination) = self.termination.as_mut() {
+            termination.disarm();
+        }
+    }
+
+    async fn finish_response(
+        self,
+        response: Result<NavigationLoadOutcome>,
+        driver: &mut ProtocolWorkflowDriver,
+        context: &mut CommandWorkflowContext,
+    ) -> Result<()> {
+        self.finish_response_with_output(
+            response,
+            driver,
+            context,
+            super::NavigationCommandOutput::Background,
+            Vec::new(),
+        )
+        .await
+    }
+
+    async fn finish_response_with_output(
+        mut self,
+        response: Result<NavigationLoadOutcome>,
+        driver: &mut ProtocolWorkflowDriver,
+        context: &mut CommandWorkflowContext,
+        output_mode: super::NavigationCommandOutput,
+        prefix: Vec<crate::conn::BackgroundProtocolEvent>,
+    ) -> Result<()> {
+        let response = match response {
+            Err(error) => {
+                let token = self.token.clone();
+                let state = self.state.clone();
+                match driver.with_state(move |access| {
+                    access.prepare_fetch_navigation_error(token, state, error)
+                })? {
+                    Ok(prepared) => prepared.run().await,
+                    Err(error) => Err(error),
+                }
+            }
+            response => response,
+        };
+        match response {
+            Ok(NavigationLoadOutcome::ResponseCommitReady(navigation)) => {
+                let committed = self
+                    .commit
+                    .commit_using(driver, self.token.clone(), &self.state, *navigation)
+                    .await;
+                let completion =
+                    self.commit
+                        .complete(self.token.clone(), self.state.clone(), committed);
+                let prepared = context.with_state(driver, move |state, context| {
+                    state.prepare_navigation_protocol_completion_with_output(
+                        completion,
+                        context,
+                        output_mode,
+                        prefix,
+                    )
+                })?;
+                if matches!(output_mode, super::NavigationCommandOutput::Background) {
+                    // Keep the response prefix available to native commit output
+                    // until the scheduler can publish the final navigation plan.
+                    let completion = prepared.prepare_publication(driver, context).await?;
+                    context.defer_owner_turn_completion(move |state, context| {
+                        let output = state
+                            .publish_prepared_navigation_protocol_completion(completion, context);
+                        self.disarm();
+                        output
+                    });
+                    return Ok(());
+                }
+                prepared.run_into_context(driver, context).await?;
+            }
+            response => {
+                let token = self.token.clone();
+                let navigation = self.state.clone();
+                let prepared = context.with_state(driver, move |state, context| {
+                    state.prepare_renderer_navigation_result_with_output(
+                        token,
+                        navigation,
+                        response,
+                        context,
+                        output_mode,
+                        prefix,
+                    )
+                })?;
+                prepared.run(driver, context).await?;
+            }
+        }
+        self.disarm();
+        Ok(())
+    }
+}
+
+impl PreparedRendererNavigation {
+    pub(crate) fn extend_prefix_events(&mut self, events: crate::conn::TargetEventPlan) {
+        self.prefix.extend_background_events(events);
+    }
+
+    pub(crate) fn prepare_owner_action(
+        conn: &mut CdpConnection,
+        action: crate::conn::TopLevelNavigationOwnerAction,
+    ) -> Option<Self> {
+        let owner = CommandOwnerScope::for_page_residence(action.page_owner());
+        // A synchronous popup's initial Document can accept Location changes
+        // before protocol adoption. Its native output is already routable,
+        // but navigation must wait until that exact Page has been installed.
+        // Wait outside the producing output cursor, then recheck residence so
+        // closing or replacing the target cannot revive a stale navigation.
+        if conn
+            .pending_target_page_residence_identity_for_owner(&owner)
+            .as_ref()
+            == Some(action.page_owner())
+        {
+            // The renderer delegates History deltas whose browser-owned
+            // destination it cannot resolve. A Noop must not replace the
+            // admission of an already accepted Location navigation.
+            if let Some(delta) = action.history_delta()
+                && !super::navigation::renderer_history_traversal_has_destination(
+                    conn, &owner, delta,
+                )
+            {
+                return None;
+            }
+            if let Some((waiter, admission)) = conn
+                .runtime_session_owner_slot_mut_for_owner(&owner)
+                .and_then(|slot| slot.reserve_initial_document_navigation())
+            {
+                return Some(Self {
+                    owner,
+                    work: RendererNavigationWork::InitialDocument {
+                        waiter,
+                        admission,
+                        action: Box::new(action),
+                    },
+                    source: None,
+                    prefix: CommandOutputPlan::default(),
+                });
+            }
+        }
+        let (page, request) = action.into_parts();
+        if !conn.target_page_output_residence_is_current(&page) {
+            return None;
+        }
+        let step = match request {
+            crate::conn::TopLevelNavigationRequest::History(traversal) => {
+                super::navigation::start_session_owner_history_traversal_from_renderer(
+                    conn,
+                    &owner,
+                    traversal.delta,
+                )
+            }
+            crate::conn::TopLevelNavigationRequest::Location(navigation) => {
+                let start = super::navigation::start_session_owner_navigation_from_renderer(
+                    conn,
+                    &owner,
+                    navigation.url(),
+                    navigation.request_method(),
+                    navigation.request_body(),
+                    navigation.request_headers(),
+                    navigation.browser_navigation_kind(),
+                    navigation.web_mcp_invocation(),
+                    Some(match navigation.browser_navigation_kind() {
+                        aries_fetch::BrowserNavigationRequestKind::Reload => {
+                            aries_core::page::RendererAuxiliaryNavigationKind::Reload
+                        }
+                        aries_fetch::BrowserNavigationRequestKind::Navigate => {
+                            match navigation.history_mutation() {
+                                aries_page_types::NavigationHistoryMutation::Push => {
+                                    aries_core::page::RendererAuxiliaryNavigationKind::Assign
+                                }
+                                aries_page_types::NavigationHistoryMutation::Replace => {
+                                    aries_core::page::RendererAuxiliaryNavigationKind::Replace
+                                }
+                            }
+                        }
+                    }),
+                    None,
+                    navigation.initial_document_environment().cloned(),
+                    navigation.navigation_initiator().cloned(),
+                );
+                super::navigation::finish_started_navigation_command_for_parts(
+                    conn,
+                    None,
+                    owner.clone(),
+                    start,
+                    &[],
+                )
+            }
+        };
+        Some(Self::prepare(conn, owner, step))
+    }
+
+    pub(super) fn prepare(
+        conn: &mut CdpConnection,
+        owner: CommandOwnerScope,
+        step: PageCommandTaskStep,
+    ) -> Self {
+        let mut source = None;
+        let mut prefix = CommandOutputPlan::default();
+        let work = match step {
+            PageCommandTaskStep::Complete(plan) => RendererNavigationWork::Complete(plan),
+            PageCommandTaskStep::Pending(pending) => match *pending.kind {
+                PendingPageCommandKind::Navigate(pending) => {
+                    source = Some(RendererNavigationSource::new(
+                        conn,
+                        pending.token,
+                        pending.state,
+                    ));
+                    prefix.extend_background_events(pending.prefix_events);
+                    RendererNavigationWork::Load(Box::new(pending.job))
+                }
+                PendingPageCommandKind::ContinueNavigationWithoutRequestPause(pending) => {
+                    prefix.extend_background_events(pending.prefix_events);
+                    let mut prepared =
+                        Self::prepare_fetch_request(conn, pending.pending, None, None);
+                    prepared.prefix = prefix;
+                    return prepared;
+                }
+                PendingPageCommandKind::SameDocumentNavigate(pending) => {
+                    let binding = conn
+                        .target_root_document_lifecycle_identity_for_owner(&owner)
+                        .and_then(|document| {
+                            conn.target_root_document_protocol_attachment_identity_for_owner(
+                                &owner, document,
+                            )
+                        });
+                    RendererNavigationWork::SameDocument {
+                        pending: pending.pending,
+                        binding,
+                    }
+                }
+                _ => unreachable!(
+                    "renderer top-level navigation starts only a load, request, or same-document operation"
+                ),
+            },
+        };
+        Self {
+            work,
+            source,
+            owner,
+            prefix,
+        }
+    }
+
+    pub(crate) fn prepare_fetch_request(
+        conn: &mut CdpConnection,
+        pending: crate::conn::PendingFetchNavigation,
+        auth: Option<aries_core::page::SubresourceAuthCredentials>,
+        prior_journal: Option<aries_fetch::NetworkObservationJournal>,
+    ) -> Self {
+        let owner = pending.navigation.owner().clone();
+        let (navigation, request) =
+            RendererNavigationSource::prepare_request(conn, pending, auth, prior_journal);
+        Self {
+            work: RendererNavigationWork::Request(request),
+            source: Some(navigation),
+            owner,
+            prefix: CommandOutputPlan::default(),
+        }
+    }
+
+    pub(crate) fn prepare_fetch_response(
+        conn: &CdpConnection,
+        token: DocumentNavigationToken,
+        state: NavigationDispatchState,
+        response: PreparedFetchNavigationResponse,
+        events: Vec<crate::conn::BackgroundProtocolEvent>,
+    ) -> Self {
+        let owner = state.owner().clone();
+        let source = RendererNavigationSource::new(conn, token, state);
+        let mut prefix = CommandOutputPlan::default();
+        prefix.extend_background_events(events);
+        Self {
+            work: RendererNavigationWork::Request(DocumentNavigationResponse::Prepared(response)),
+            source: Some(source),
+            owner,
+            prefix,
+        }
+    }
+
+    pub(crate) async fn run(
+        self,
+        driver: &mut ProtocolWorkflowDriver,
+        context: &mut CommandWorkflowContext,
+    ) -> Result<()> {
+        retain_background(context, self.prefix);
+        match self.work {
+            RendererNavigationWork::InitialDocument {
+                waiter,
+                admission,
+                action,
+            } => {
+                let adopted = tokio::select! {
+                    biased;
+                    () = admission.wait_revoked() => false,
+                    result = waiter.wait() => result.is_ok(),
+                };
+                if adopted
+                    && let Some(prepared) = driver.with_state(move |state| {
+                        state.resume_initial_document_navigation(*action, admission)
+                    })?
+                {
+                    Box::pin(prepared.run(driver, context)).await?;
+                }
+            }
+            RendererNavigationWork::Complete(plan) => retain_background(context, plan),
+            RendererNavigationWork::Load(job) => {
+                let (response, _) = job.run(None).await;
+                self.source
+                    .expect("load retains its original navigation")
+                    .finish_response(response, driver, context)
+                    .await?;
+            }
+            RendererNavigationWork::Request(request) => {
+                let mut source = self
+                    .source
+                    .expect("request retains its original navigation");
+                let is_request = matches!(&request, DocumentNavigationResponse::Request(_));
+                let response = match request.prepare(driver).await {
+                    PreparedFetchNavigationResponse::Captured(response) => match response {
+                        Ok(response) => response.run().await,
+                        Err(error) => Err(error),
+                    },
+                    PreparedFetchNavigationResponse::Streaming(response) => response.run().await,
+                    PreparedFetchNavigationResponse::Result(response) => response,
+                    PreparedFetchNavigationResponse::Transferred(plan) => {
+                        retain_background(context, plan);
+                        source.disarm();
+                        return Ok(());
+                    }
+                    PreparedFetchNavigationResponse::Superseded => {
+                        let finish = context.with_state(driver, |access, context| {
+                            access.prepare_superseded_fetch_navigation(
+                                source.token.clone(),
+                                source.state.clone(),
+                                context,
+                            )
+                        })?;
+                        source.disarm();
+                        context
+                            .context_mut()
+                            .protocol_events_mut()
+                            .extend(finish.wait_using(driver).await?);
+                        return Ok(());
+                    }
+                };
+                let response = if is_request {
+                    response.context("failed to continue intercepted navigation")
+                } else {
+                    response
+                };
+                source.finish_response(response, driver, context).await?;
+            }
+            RendererNavigationWork::SameDocument { pending, binding } => {
+                let completed = pending.wait().await?;
+                let navigated = completed
+                    .bool_reply_value()
+                    .context(RendererNavigationError::UnexpectedSameDocumentReply)?;
+                context.with_state(driver, move |state, context| {
+                    state.finish_renderer_same_document_navigation(
+                        self.owner, binding, completed, context,
+                    )
+                })??;
+                anyhow::ensure!(navigated, RendererNavigationError::NotSameDocument);
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) enum PreparedRendererNavigationResult {
+    Failure(PreparedNavigationFailureCleanup),
+    Download {
+        download: crate::domains::activity::PreparedMainDocumentDownload,
+        token: DocumentNavigationToken,
+        state: Box<NavigationDispatchState>,
+    },
+}
+
+impl PreparedRendererNavigationResult {
+    pub(crate) fn prepare_with_output(
+        conn: &mut CdpConnection,
+        token: DocumentNavigationToken,
+        state: NavigationDispatchState,
+        response: Result<NavigationLoadOutcome>,
+        context: &mut CommandWorkflowContext,
+        output_mode: super::NavigationCommandOutput,
+        prefix: Vec<crate::conn::BackgroundProtocolEvent>,
+    ) -> Self {
+        if !conn.accepts_pending_document_navigation_for_owner(state.owner(), &token) {
+            return Self::superseded(conn, token, state, context, output_mode, prefix);
+        }
+        let navigation = network::materialize_navigation_load_result(conn, &state, response);
+        Self::prepare_materialized(conn, token, state, navigation, context, output_mode, prefix)
+    }
+
+    fn superseded(
+        conn: &mut CdpConnection,
+        token: DocumentNavigationToken,
+        state: NavigationDispatchState,
+        context: &mut CommandWorkflowContext,
+        output_mode: super::NavigationCommandOutput,
+        prefix: Vec<crate::conn::BackgroundProtocolEvent>,
+    ) -> Self {
+        let mut output = CommandOutputBuffer::default();
+        output.extend_background_events_after_messages(prefix);
+        let output_state = state.clone();
+        let pending = PreparedNavigationFailureCleanup::superseded(conn, &mut output, token, state);
+        output_mode.retain(context, &output_state, output.into_plan());
+        Self::Failure(pending)
+    }
+
+    pub(crate) fn prepare_materialized(
+        conn: &mut CdpConnection,
+        token: DocumentNavigationToken,
+        state: NavigationDispatchState,
+        navigation: network::MaterializedNavigationLoadOutcome,
+        context: &mut CommandWorkflowContext,
+        output_mode: super::NavigationCommandOutput,
+        mut prefix: Vec<crate::conn::BackgroundProtocolEvent>,
+    ) -> Self {
+        if !conn.accepts_pending_document_navigation_for_owner(state.owner(), &token) {
+            return Self::superseded(conn, token, state, context, output_mode, prefix);
+        }
+        match navigation {
+            network::MaterializedNavigationLoadOutcome::Failed(failure) => {
+                let mut output = CommandOutputBuffer::default();
+                output.extend_background_events_after_messages(prefix);
+                let output_state = state.clone();
+                let pending = super::prepare_failed_navigation_cleanup(
+                    conn,
+                    &mut output,
+                    token,
+                    state,
+                    failure,
+                );
+                output_mode.retain(context, &output_state, output.into_plan());
+                Self::Failure(pending)
+            }
+            network::MaterializedNavigationLoadOutcome::Download(download) => {
+                prefix.extend(conn.resolve_navigation_as_download(state.owner(), &token));
+                if let Some(invocation) = state.web_mcp_invocation.as_ref() {
+                    context.context_mut().protocol_events_mut().extend(
+                        crate::domains::web_mcp::navigation_failed(
+                            conn,
+                            state.owner(),
+                            invocation.invocation_id,
+                        ),
+                    );
+                }
+                let _ = conn.clear_pending_navigation_history_update_for_owner(state.owner());
+                let download =
+                    crate::domains::activity::PreparedMainDocumentDownload::prepare_with_output(
+                        conn,
+                        state.clone(),
+                        download,
+                        context,
+                        output_mode,
+                        prefix,
+                    );
+                Self::Download {
+                    download,
+                    token,
+                    state: Box::new(state),
+                }
+            }
+            network::MaterializedNavigationLoadOutcome::ResponseCommitReady(_) => {
+                unreachable!("prepared responses use their owned native commit")
+            }
+        }
+    }
+
+    pub(crate) async fn run(
+        self,
+        driver: &mut ProtocolWorkflowDriver,
+        context: &mut CommandWorkflowContext,
+    ) -> Result<()> {
+        match self {
+            Self::Failure(pending) => context
+                .context_mut()
+                .protocol_events_mut()
+                .extend(pending.wait_using(driver).await?),
+            Self::Download {
+                download,
+                token,
+                state,
+            } => {
+                download.run(context).await;
+                let owner = state.owner().clone();
+                let finish_token = token.clone();
+                let finish = driver.with_state(move |access| {
+                    access.prepare_navigation_protocol_finish(owner, finish_token)
+                })?;
+                context
+                    .context_mut()
+                    .protocol_events_mut()
+                    .extend(finish.wait_using(driver).await?);
+                driver.with_state(move |access| {
+                    access.finish_renderer_navigation_result(state.owner().clone(), state.loader_id)
+                })?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn retain_background(context: &mut CommandWorkflowContext, plan: CommandOutputPlan) {
+    let (_, events) = plan.into_command_status_and_background_events();
+    context.context_mut().protocol_events_mut().extend(events);
+}
+
+pub(crate) struct PreparedPageNavigationCompletion {
+    source: RendererNavigationSource,
+    response: PageNavigationResponse,
+    prefix: Vec<crate::conn::BackgroundProtocolEvent>,
+}
+
+enum PageNavigationResponse {
+    Result(Result<NavigationLoadOutcome>),
+    Request(DocumentNavigationResponse),
+}
+
+impl PreparedPageNavigationCompletion {
+    pub(super) fn from_result(
+        conn: &CdpConnection,
+        token: DocumentNavigationToken,
+        state: NavigationDispatchState,
+        response: Result<NavigationLoadOutcome>,
+        prefix: Vec<crate::conn::BackgroundProtocolEvent>,
+    ) -> Self {
+        Self {
+            source: RendererNavigationSource::new(conn, token, state),
+            response: PageNavigationResponse::Result(response),
+            prefix,
+        }
+    }
+
+    pub(super) fn from_request(
+        conn: &mut CdpConnection,
+        pending: crate::conn::PendingFetchNavigation,
+        prefix: Vec<crate::conn::BackgroundProtocolEvent>,
+    ) -> Self {
+        let (source, request) =
+            RendererNavigationSource::prepare_request(conn, pending, None, None);
+        Self {
+            source,
+            response: PageNavigationResponse::Request(request),
+            prefix,
+        }
+    }
+
+    pub(crate) async fn run(
+        mut self,
+        driver: &mut ProtocolWorkflowDriver,
+        context: &mut CommandWorkflowContext,
+        output_mode: super::NavigationCommandOutput,
+    ) -> Result<()> {
+        let response = match self.response {
+            PageNavigationResponse::Result(response) => response,
+            PageNavigationResponse::Request(request) => match request.prepare(driver).await {
+                PreparedFetchNavigationResponse::Captured(response) => match response {
+                    Ok(response) => response.run().await,
+                    Err(error) => Err(error),
+                },
+                PreparedFetchNavigationResponse::Streaming(response) => response.run().await,
+                PreparedFetchNavigationResponse::Result(response) => response,
+                PreparedFetchNavigationResponse::Transferred(plan) => {
+                    if let Some(result) = self.source.state.result_projection.automation_result() {
+                        result.transfer_source_response();
+                    }
+                    let mut output = CommandOutputPlan::default();
+                    output.extend_background_events(self.prefix);
+                    output.extend(plan);
+                    context.retain_output(output);
+                    self.source.disarm();
+                    return Ok(());
+                }
+                PreparedFetchNavigationResponse::Superseded => {
+                    Err(aries_fetch::FetchCancelled.into())
+                }
+            },
+        };
+        self.source
+            .finish_response_with_output(response, driver, context, output_mode, self.prefix)
+            .await
+    }
+}

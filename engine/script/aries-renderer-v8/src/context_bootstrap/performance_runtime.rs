@@ -1,0 +1,529 @@
+use super::*;
+use crate::util::{get_private_value, set_private_value};
+pub(in crate::context_bootstrap) use aries_webapi::performance::slots::*;
+
+mod entries;
+mod fetch_timing;
+pub(crate) use fetch_timing::FetchResourceTiming;
+mod install;
+mod lazy_subobjects;
+mod marks_measures;
+use aries_webapi::performance::memory;
+use aries_webapi::performance::name;
+pub(in crate::context_bootstrap) use name::PerformanceEntryName;
+mod resource_buffer;
+mod window_state;
+
+const DEFAULT_RESOURCE_TIMING_BUFFER_SIZE: u32 = 250;
+const PERFORMANCE_RESOURCE_TIMING_BUFFER_ID_SLOT: &str = "__ariesPerformanceResourceTimingBufferId";
+const PERFORMANCE_ON_RESOURCE_TIMING_BUFFER_FULL_SLOT: &str =
+    "__ariesPerformanceOnResourceTimingBufferFull";
+
+pub(crate) const PERFORMANCE_TIME_ORIGIN_SLOT: &str = "__ariesPerformanceTimeOrigin";
+pub(in crate::context_bootstrap) const PERFORMANCE_TIMING_SLOT: &str = "__ariesPerformanceTiming";
+pub(in crate::context_bootstrap) const PERFORMANCE_NAVIGATION_SLOT: &str =
+    "__ariesPerformanceNavigation";
+
+pub(in crate::context_bootstrap) const PERFORMANCE_EVENT_COUNTS_SLOT: &str =
+    "__ariesPerformanceEventCounts";
+pub(super) const PERFORMANCE_NAVIGATION_ENTRY_SLOT: &str = "__ariesPerformanceNavigationEntry";
+pub(super) const PERFORMANCE_LAST_ENTRY_ID_SLOT: &str = "__ariesPerformanceLastEntryId";
+pub(super) const PERFORMANCE_NAVIGATION_TYPE_SEED_SLOT: &str =
+    "__ariesPerformanceNavigationTypeSeed";
+pub(super) const PERFORMANCE_NAVIGATION_NAME_SEED_SLOT: &str =
+    "__ariesPerformanceNavigationNameSeed";
+pub(super) const PERFORMANCE_LIFECYCLE_TIMESTAMPS_SLOT: &str =
+    "__ariesPerformanceLifecycleTimestamps";
+pub(super) const PERFORMANCE_PENDING_EVENT_COUNTS_SLOT: &str =
+    "__ariesPerformancePendingEventCounts";
+pub(in crate::context_bootstrap) const WINDOW_PERFORMANCE_OBSERVER_SUPPORTED_ENTRY_TYPES:
+    &[&str] = &[
+    "event",
+    "first-input",
+    "mark",
+    "measure",
+    "navigation",
+    "resource",
+];
+pub(in crate::context_bootstrap) const WORKER_PERFORMANCE_OBSERVER_SUPPORTED_ENTRY_TYPES:
+    &[&str] = &["mark", "measure", "resource"];
+
+pub(super) use super::performance_observer_runtime::{
+    performance_observer_constructor_callback, performance_observer_disconnect_callback,
+    performance_observer_observe_callback, performance_observer_take_records_callback,
+};
+use entries::{
+    append_performance_entry, create_performance_entry, initialize_resource_timing_slots,
+    push_performance_entry,
+};
+pub(super) use entries::{
+    install_performance_entry_template_bindings, performance_get_entries_by_name_callback,
+    performance_get_entries_by_type_callback, performance_get_entries_callback,
+};
+pub(in crate::context_bootstrap) use entries::{
+    performance_entry_slot_string, set_performance_entry_slot_number,
+};
+pub(crate) use install::finalize_window_performance_realm_bindings;
+pub(crate) use install::increment_performance_event_count;
+pub(crate) use install::project_document_lifecycle_timing;
+pub(super) use install::{
+    install_performance_template_bindings, install_worker_performance_runtime_state,
+};
+pub(super) use marks_measures::{
+    performance_clear_marks_callback, performance_clear_measures_callback,
+    performance_mark_callback, performance_mark_constructor_callback, performance_measure_callback,
+};
+pub(crate) use aries_webapi::performance::observer::finalize_performance_observer_realm_bindings;
+pub(super) use resource_buffer::resource_timing_dropped_entries_count;
+pub(crate) use resource_buffer::run_resource_timing_buffer_full_task;
+pub(crate) use window_state::{
+    bind_document_performance, bind_window_performance_seed,
+    current_window_performance_time_origin_seed,
+};
+pub(super) use window_state::{
+    build_window_performance_for_receiver, ensure_current_window_performance,
+    finish_window_performance_materialization, install_default_window_performance_seed,
+};
+
+pub(in crate::context_bootstrap) fn performance_now<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    performance: v8::Local<'s, v8::Object>,
+) -> f64 {
+    let time_origin = performance_slot_number(scope, performance, PERFORMANCE_TIME_ORIGIN_SLOT)
+        .expect("branded Performance receiver should retain its time origin");
+    dom_time_since_origin_millis(time_origin)
+}
+
+pub(super) fn ensure_current_performance_for_api<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+) -> Option<v8::Local<'s, v8::Object>> {
+    if let Some(performance) = window_performance_value(scope) {
+        return Some(performance);
+    }
+    if window_state::current_window_performance_time_origin_seed(scope).is_some() {
+        return ensure_current_window_performance(scope).ok();
+    }
+    let global = scope.get_current_context().global(scope);
+    global
+        .get(scope, v8str(scope, "performance").into())
+        .and_then(|value| v8::Local::<v8::Object>::try_from(value).ok())
+}
+
+pub(in crate::context_bootstrap) struct WindowNavigationTimingSnapshot {
+    pub(in crate::context_bootstrap) time_origin_millis: f64,
+    pub(in crate::context_bootstrap) dom_content_loaded_end_millis: Option<f64>,
+    pub(in crate::context_bootstrap) load_event_end_millis: Option<f64>,
+    pub(in crate::context_bootstrap) navigation_type: String,
+}
+
+pub(in crate::context_bootstrap) fn current_window_navigation_timing_snapshot(
+    scope: &mut v8::PinScope<'_, '_>,
+) -> Option<WindowNavigationTimingSnapshot> {
+    let performance = ensure_current_performance_for_api(scope)?;
+    Some(WindowNavigationTimingSnapshot {
+        time_origin_millis: performance_slot_number(
+            scope,
+            performance,
+            PERFORMANCE_TIME_ORIGIN_SLOT,
+        )?,
+        dom_content_loaded_end_millis: install::performance_lifecycle_timestamp(
+            scope,
+            performance,
+            install::DOM_CONTENT_LOADED_END_INDEX,
+        ),
+        load_event_end_millis: install::performance_lifecycle_timestamp(
+            scope,
+            performance,
+            install::LOAD_END_INDEX,
+        ),
+        navigation_type: install::performance_navigation_type_seed(scope, performance),
+    })
+}
+
+pub(in crate::context_bootstrap) fn ensure_navigation_performance_entry_for_api<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    performance: v8::Local<'s, v8::Object>,
+) {
+    install::ensure_navigation_performance_entry(scope, performance)
+}
+
+pub(crate) fn current_performance_time_origin(scope: &mut v8::PinScope<'_, '_>) -> f64 {
+    if let Some(time_origin) = window_state::current_window_performance_time_origin_seed(scope) {
+        return time_origin;
+    }
+    let global = scope.get_current_context().global(scope);
+    global
+        .get(scope, v8str(scope, "performance").into())
+        .and_then(|value| v8::Local::<v8::Object>::try_from(value).ok())
+        .and_then(|performance| {
+            performance_slot_number(scope, performance, PERFORMANCE_TIME_ORIGIN_SLOT)
+        })
+        .unwrap_or(0.0)
+}
+
+fn resource_timing_content_type(headers: &[(String, Vec<u8>)]) -> String {
+    let Some(essence) = aries_web_mime::extract_response_mime_essence(headers) else {
+        return String::new();
+    };
+    if aries_web_mime::is_javascript_mime_essence(&essence) {
+        "text/javascript".to_owned()
+    } else if matches!(essence.as_str(), "application/json" | "text/json")
+        || essence.ends_with("+json")
+    {
+        "application/json".to_owned()
+    } else if essence != "image/svg+xml"
+        && (matches!(essence.as_str(), "application/xml" | "text/xml") || essence.ends_with("+xml"))
+    {
+        "application/xml".to_owned()
+    } else {
+        essence
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ResourcePerformanceEntry {
+    name: String,
+    initiator_type: String,
+    initiator_url: String,
+    start_unix_millis: Option<f64>,
+    transfer_size: f64,
+    encoded_body_size: f64,
+    decoded_body_size: f64,
+    render_blocking_status: String,
+    response_status: f64,
+    content_type: String,
+}
+
+impl ResourcePerformanceEntry {
+    #[cfg(test)]
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub(crate) fn from_network_result(
+        name: impl Into<String>,
+        initiator_type: &'static str,
+        start_unix_millis: Option<f64>,
+        result: &std::result::Result<crate::protocol_types::NavigationResponse, String>,
+    ) -> Self {
+        match result {
+            Ok(response) => {
+                Self::from_network_response(name, initiator_type, start_unix_millis, response)
+            }
+            Err(_) => Self::from_network_failure(name, initiator_type, start_unix_millis),
+        }
+    }
+
+    pub(crate) fn from_network_response(
+        name: impl Into<String>,
+        initiator_type: &'static str,
+        start_unix_millis: Option<f64>,
+        response: &crate::protocol_types::NavigationResponse,
+    ) -> Self {
+        Self::from_network_response_with_body_size(
+            name,
+            initiator_type,
+            start_unix_millis,
+            response,
+            response.body_bytes().len(),
+        )
+    }
+
+    pub(crate) fn from_network_response_with_body_size(
+        name: impl Into<String>,
+        initiator_type: &'static str,
+        start_unix_millis: Option<f64>,
+        response: &crate::protocol_types::NavigationResponse,
+        body_size: usize,
+    ) -> Self {
+        Self::from_response_parts(
+            name,
+            initiator_type,
+            start_unix_millis,
+            response.status,
+            &response.headers,
+            body_size as f64,
+            response.cache_state,
+        )
+    }
+
+    pub(crate) fn from_streaming_network_response(
+        name: impl Into<String>,
+        initiator_type: &'static str,
+        start_unix_millis: Option<f64>,
+        response: &aries_fetch::ResponseHead,
+        body_size: usize,
+    ) -> Self {
+        Self::from_response_parts(
+            name,
+            initiator_type,
+            start_unix_millis,
+            response.status,
+            &response.headers,
+            body_size as f64,
+            response.cache_state,
+        )
+    }
+
+    pub(crate) fn from_fetch_response(
+        name: impl Into<String>,
+        initiator_type: &'static str,
+        start_unix_millis: Option<f64>,
+        response: &aries_fetch::Response,
+    ) -> Self {
+        Self::from_response_parts(
+            name,
+            initiator_type,
+            start_unix_millis,
+            response.status,
+            &response.headers,
+            response.body_bytes().len() as f64,
+            response.cache_state,
+        )
+    }
+
+    pub(crate) fn with_initiator_url(mut self, initiator_url: String) -> Self {
+        self.initiator_url = initiator_url;
+        self
+    }
+
+    fn from_response_parts(
+        name: impl Into<String>,
+        initiator_type: &'static str,
+        start_unix_millis: Option<f64>,
+        response_status: u16,
+        response_headers: &[(String, Vec<u8>)],
+        body_size: f64,
+        cache_state: aries_fetch::ResponseCacheState,
+    ) -> Self {
+        // Resource Timing deliberately uses a fixed overhead rather than
+        // exposing response-header sizes, which could reveal cookies.
+        let transfer_size = match cache_state {
+            aries_fetch::ResponseCacheState::None => body_size + 300.0,
+            aries_fetch::ResponseCacheState::Local => 0.0,
+            aries_fetch::ResponseCacheState::Validated => 300.0,
+        };
+        let content_type = resource_timing_content_type(response_headers);
+        Self {
+            name: name.into(),
+            initiator_type: initiator_type.to_owned(),
+            initiator_url: String::new(),
+            start_unix_millis,
+            transfer_size,
+            encoded_body_size: body_size,
+            decoded_body_size: body_size,
+            // The fetch lifecycle does not yet retain render-blocking metadata.
+            // Avoid claiming that a resource blocked rendering until it does.
+            render_blocking_status: "non-blocking".to_owned(),
+            response_status: f64::from(response_status),
+            content_type,
+        }
+    }
+
+    pub(crate) fn from_child_frame_document_network(
+        name: impl Into<String>,
+        initiator_type: &'static str,
+        start_unix_millis: Option<f64>,
+        network: &crate::protocol_types::ChildFrameDocumentNetworkSnapshot,
+    ) -> Self {
+        Self::from_response_parts(
+            name,
+            initiator_type,
+            start_unix_millis,
+            network.status,
+            &network.response_headers,
+            network.encoded_data_length as f64,
+            network.cache_state,
+        )
+    }
+
+    pub(crate) fn from_child_frame_no_content(
+        name: String,
+        initiator_type: &'static str,
+        start_unix_millis: Option<f64>,
+        response_status: u16,
+        cache_state: aries_fetch::ResponseCacheState,
+    ) -> Self {
+        Self::from_response_parts(
+            name,
+            initiator_type,
+            start_unix_millis,
+            response_status,
+            &[],
+            0.0,
+            cache_state,
+        )
+    }
+
+    pub(crate) fn from_network_failure(
+        name: impl Into<String>,
+        initiator_type: &'static str,
+        start_unix_millis: Option<f64>,
+    ) -> Self {
+        Self::without_network_result(name, initiator_type, start_unix_millis)
+    }
+
+    pub(crate) fn without_network_result(
+        name: impl Into<String>,
+        initiator_type: &'static str,
+        start_unix_millis: Option<f64>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            initiator_type: initiator_type.to_owned(),
+            initiator_url: String::new(),
+            start_unix_millis,
+            transfer_size: 0.0,
+            encoded_body_size: 0.0,
+            decoded_body_size: 0.0,
+            render_blocking_status: "non-blocking".to_owned(),
+            response_status: 0.0,
+            content_type: String::new(),
+        }
+    }
+}
+
+pub(crate) fn record_resource_performance_entry(
+    scope: &mut v8::PinScope<'_, '_>,
+    entry: ResourcePerformanceEntry,
+) {
+    if !url::Url::parse(&entry.name).is_ok_and(|url| matches!(url.scheme(), "http" | "https")) {
+        return;
+    }
+    let Some(performance) = window_performance_value(scope) else {
+        window_state::queue_pending_resource_entry(scope, entry);
+        return;
+    };
+    append_resource_performance_entry(scope, performance, entry);
+}
+
+fn append_resource_performance_entry<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    performance: v8::Local<'s, v8::Object>,
+    entry: ResourcePerformanceEntry,
+) {
+    let start_time = entry.start_unix_millis.unwrap_or_else(unix_epoch_millis)
+        - performance_slot_number(scope, performance, PERFORMANCE_TIME_ORIGIN_SLOT).unwrap_or(0.0);
+    let resource = entries::create_performance_entry(
+        scope,
+        performance,
+        "resource",
+        entry.name.into(),
+        start_time,
+        0.0,
+        None,
+    );
+    initialize_resource_timing_slots(
+        scope,
+        resource,
+        &entry.initiator_type,
+        entry.transfer_size.max(0.0),
+        entry.encoded_body_size.max(0.0),
+        entry.decoded_body_size.max(0.0),
+        &entry.render_blocking_status,
+        entry.response_status,
+        &entry.content_type,
+    );
+    if let Some(value) = v8_string(scope, &entry.initiator_url) {
+        set_private_value(
+            scope,
+            resource,
+            PERFORMANCE_RESOURCE_INITIATOR_URL_SLOT,
+            value.into(),
+        );
+    }
+    push_performance_entry(scope, performance, resource);
+}
+
+pub(in crate::context_bootstrap) fn performance_slot_value<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    performance: v8::Local<'s, v8::Object>,
+    slot: &'static str,
+) -> Option<v8::Local<'s, v8::Value>> {
+    get_private_value(scope, performance, slot)
+}
+
+pub(crate) fn performance_slot_number<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    performance: v8::Local<'s, v8::Object>,
+    slot: &'static str,
+) -> Option<f64> {
+    performance_slot_value(scope, performance, slot).and_then(|value| value.number_value(scope))
+}
+
+pub(in crate::context_bootstrap) fn performance_slot_object<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    performance: v8::Local<'s, v8::Object>,
+    slot: &'static str,
+) -> Option<v8::Local<'s, v8::Object>> {
+    performance_slot_value(scope, performance, slot)
+        .and_then(|value| v8::Local::<v8::Object>::try_from(value).ok())
+}
+
+pub(in crate::context_bootstrap) fn performance_slot_array<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    performance: v8::Local<'s, v8::Object>,
+    slot: &'static str,
+) -> Option<v8::Local<'s, v8::Array>> {
+    performance_slot_value(scope, performance, slot)
+        .and_then(|value| v8::Local::<v8::Array>::try_from(value).ok())
+}
+
+pub(in crate::context_bootstrap) fn set_performance_slot_value<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    performance: v8::Local<'s, v8::Object>,
+    slot: &'static str,
+    value: v8::Local<'s, v8::Value>,
+) {
+    set_private_value(scope, performance, slot, value);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resource_content_type_minimizes_known_mime_families() {
+        let cases: &[(&[&str], &str)] = &[
+            (&[], ""),
+            (
+                &["text/plain", "application/problem+json"],
+                "application/json",
+            ),
+            (
+                &["application/x-javascript; charset=utf-8"],
+                "text/javascript",
+            ),
+            (&["application/rss+xml"], "application/xml"),
+            (&["image/svg+xml"], "image/svg+xml"),
+        ];
+        for &(values, expected) in cases {
+            let headers = values
+                .iter()
+                .map(|value| ("Content-Type".into(), value.as_bytes().to_vec()))
+                .collect::<Vec<_>>();
+            assert_eq!(resource_timing_content_type(&headers), expected);
+        }
+    }
+
+    #[test]
+    fn failed_network_result_keeps_a_zero_sized_resource_timing_record() {
+        let result = Err("failed to fetch stylesheet".to_owned());
+
+        let entry = ResourcePerformanceEntry::from_network_result(
+            "https://example.test/non_exist.css",
+            "link",
+            Some(42.0),
+            &result,
+        );
+
+        assert_eq!(entry.name, "https://example.test/non_exist.css");
+        assert_eq!(entry.initiator_type, "link");
+        assert_eq!(entry.start_unix_millis, Some(42.0));
+        assert_eq!(entry.transfer_size, 0.0);
+        assert_eq!(entry.encoded_body_size, 0.0);
+        assert_eq!(entry.decoded_body_size, 0.0);
+        assert_eq!(entry.response_status, 0.0);
+        assert!(entry.content_type.is_empty());
+    }
+}

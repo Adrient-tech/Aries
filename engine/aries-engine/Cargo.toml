@@ -1,0 +1,67 @@
+[package]
+name = "aries-engine"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+
+[[bin]]
+name = "aries-engine"
+path = "src/main.rs"
+
+[features]
+default = ["jemalloc", "media-ext"]
+ace-protocol = ["aries-protocol-server/ace-protocol"]
+jemalloc = ["dep:tikv-jemalloc-sys", "dep:tikv-jemallocator"]
+linux-audio = ["aries-core/linux-audio"]
+media-ext = ["aries-core/media-ext"]
+
+[dependencies]
+anyhow = "1.0.100"
+axum = { version = "0.8.6", features = ["ws"] }
+base64 = "0.22.1"
+cidr = "0.3.2"
+clap = { version = "4.5.39", features = ["derive", "env"] }
+aries-browser-profile = { path = "../storage/aries-browser-profile" }
+aries-cookie-cache = { path = "../net/aries-cookie-cache" }
+aries-cookie-import = { path = "../net/aries-cookie-import" }
+aries-protocol = { path = "../../agent/aries-protocol" }
+aries-cookie-jar = { path = "../net/aries-cookie-jar" }
+aries-fetch = { path = "../net/aries-fetch" }
+aries-core = { path = "../core/aries-core" }
+aries-process-signal = { path = "../core/aries-process-signal" }
+aries-protocol-server = { path = "../../agent/aries-protocol-server" }
+aries-mcp = { path = "../../agent/aries-mcp" }
+aries-robots = { path = "../net/aries-robots" }
+aries-system-locale = { path = "../core/aries-system-locale" }
+parking_lot = "0.12"
+regex = "1.12.3"
+# Already in the dependency graph (dtls and wtransport both pull it); a direct
+# dependency pins the provider the engine installs at startup, see src/tls.rs.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+serde_json = "1.0.145"
+tokio = { version = "1.51.0", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tracing = "0.1.41"
+tracing-subscriber = { version = "0.3.19", features = ["fmt"] }
+url = "2.5.7"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+# Keep the existing jemalloc fallback only where rusty_v8 does not publish a
+# pointer-compressed PartitionAlloc archive. Windows and OHOS use their system allocators.
+[target.'cfg(all(not(target_os = "windows"), not(target_env = "ohos"), not(any(all(target_os = "linux", target_env = "gnu", target_arch = "x86_64"), all(target_os = "macos", any(target_arch = "x86_64", target_arch = "aarch64"))))))'.dependencies]
+tikv-jemalloc-sys = { version = "0.7.1", optional = true, default-features = false }
+tikv-jemallocator = { version = "0.7.0", optional = true, default-features = false, features = ["override_allocator_on_supported_platforms"] }
+
+[dev-dependencies]
+tracing-subscriber = { version = "0.3.19", features = ["env-filter", "fmt"] }
+futures-util = "0.3.31"
+lopdf = { version = "0.45.0", default-features = false }
+libc = "0.2"
+aries-test-support = { path = "../../tools/aries-test-support" }
+strip-ansi-escapes = "0.2.1"
+tokio-tungstenite = "0.28.0"
+wait-timeout = "0.2.1"
+
+[lints]
+workspace = true

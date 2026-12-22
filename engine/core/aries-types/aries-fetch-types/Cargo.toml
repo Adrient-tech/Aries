@@ -1,0 +1,15 @@
+[package]
+license.workspace = true
+name = "aries-fetch-types"
+version = "0.1.0"
+edition = "2024"
+description = "Transport-independent Fetch request and response types"
+
+[dependencies]
+aries-web-mime = { path = "../../../net/aries-web-mime" }
+serde = { version = "1.0.228", features = ["derive"] }
+strum = { version = "0.28.0", features = ["derive"] }
+url = { version = "2.5.7", features = ["serde"] }
+
+[lints]
+workspace = true

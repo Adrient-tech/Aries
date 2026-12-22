@@ -1,0 +1,21 @@
+[package]
+license.workspace = true
+name = "aries-stylesheet-blocking"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+aries-css-parse = { path = "../aries-css-parse" }
+futures-util = "0.3.31"
+aries-dom = { path = "../../dom/aries-dom" }
+aries-fetch = { path = "../../net/aries-fetch" }
+aries-owner-queue = { path = "../../core/aries-owner-queue" }
+aries-page-types = { path = "../../core/aries-types/aries-page-types" }
+aries-time = { path = "../../core/aries-time" }
+aries-web-mime = { path = "../../net/aries-web-mime" }
+parking_lot = "0.12"
+tokio = { version = "1.51.0", features = ["rt", "sync"] }
+url = "2.5.7"
+
+[lints]
+workspace = true

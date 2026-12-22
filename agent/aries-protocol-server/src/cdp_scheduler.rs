@@ -1,0 +1,2837 @@
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
+
+use aries_core::page::RendererVisualStateToken;
+use aries_core::{
+    RendererOutputTransportMessage, page::RendererDocumentLifecycleMilestone,
+    runtime::NavigationRuntimeConfig,
+};
+use aries_protocol::{
+    BackgroundNavigationCompletion, BackgroundProtocolEvent, CdpCommandTaskStep, CdpConnection,
+    CdpInitialStoragePartition, CdpRendererCommandAccess, CdpSchedulerEvent,
+    CdpTargetHostLifecycleObserver, CommandDispatchContext, CommandResponseFlushPermit,
+    CompletedCdpCommandDispatch, DevToolsDocumentResidenceIdentity,
+    PageScreencastCaptureCompletion, PageScreencastCaptureStart, PageScreencastRegistration,
+    PageScreencastSubscriptionStatus, ParsedCdpCommand, PendingCdpCommandDispatch,
+    PendingPageScreencastCapture, ProtocolSchedulerWork,
+    automation::{
+        AutomationCommand, AutomationResult, DevToolsError, DevToolsNavigationWait,
+        FrontendProtocol,
+    },
+    conn::{RuntimeInspectorResponseReady, RuntimeInspectorResponseReadySender},
+};
+use serde_json::Value;
+use tokio::sync::mpsc;
+use tokio::time::Instant as TokioInstant;
+
+use crate::config::DEFAULT_SCREENCAST_INTERVAL_MS;
+
+const PAGE_SCREENCAST_RETRY_INTERVAL: Duration = Duration::from_secs(1);
+
+mod actor;
+mod adapter_scheduler;
+mod command_dispatch;
+mod command_task;
+mod frontend_control;
+mod instance_command;
+mod protocol_residence;
+mod protocol_task;
+pub(crate) use protocol_task::ProtocolWorkCompletion;
+mod automation_dispatch;
+
+pub(crate) use actor::spawn_cdp_scheduler_actor;
+pub(crate) use adapter_scheduler::{
+    ProtocolAdapterScheduler, ProtocolAdapterSchedulerAdvance, ProtocolAdapterSchedulerInput,
+};
+pub(crate) use automation_dispatch::{
+    AutomationCommandProgress, AutomationWorkflowReady, PendingAutomationExecution,
+};
+pub(crate) use command_dispatch::CommandTurnOutput;
+pub(crate) use frontend_control::CdpOwnerActorLifecycle;
+use protocol_residence::{ProtocolSchedulerStep, ReadyProtocolTurn, SchedulerQueues, WorkQueue};
+
+pub(crate) struct CdpTargetHostIntegration {
+    lifecycle_observer: CdpTargetHostLifecycleObserver,
+}
+
+impl CdpTargetHostIntegration {
+    pub(crate) fn new(lifecycle_observer: CdpTargetHostLifecycleObserver) -> Self {
+        Self { lifecycle_observer }
+    }
+
+    fn install(self, conn: &mut CdpConnection) {
+        conn.set_target_id_generator(random_devtools_target_id);
+        conn.set_target_host_lifecycle_observer(self.lifecycle_observer);
+    }
+}
+
+fn random_devtools_target_id() -> String {
+    // Chromium's page and tab agent hosts use UnguessableToken identities:
+    // independent random 128-bit values, rendered as 32 uppercase hex digits.
+    loop {
+        let token = rand::random::<u128>();
+        if token != 0 {
+            return format!("{token:032X}");
+        }
+    }
+}
+
+pub(crate) enum CommandTaskStep {
+    Pending(Box<PendingCdpCommandDispatch>),
+    Complete(Box<CommandTurnOutput>),
+}
+
+pub(crate) struct AutomationExecution {
+    pub(crate) result: Result<AutomationResult, DevToolsError>,
+    pub(crate) protocol_output: ProtocolOutputSequence,
+}
+
+pub(crate) struct AutomationDocumentExecution {
+    pub(crate) execution: AutomationExecution,
+    pub(crate) page_residence: Option<DevToolsDocumentResidenceIdentity>,
+}
+
+// `Dispatch` is the common, short-lived command-start result. Boxing it only
+// to match the rare no-payload variant would add one allocation to every
+// dispatched protocol command; the bounded stack value is intentional.
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum CommandStartAction {
+    NeedsBackgroundNavigationFlush,
+    Dispatch {
+        step: CommandTaskStep,
+        output_release_permit: CommandResponseFlushPermit,
+        command_context: CommandDispatchContext,
+    },
+}
+
+pub(crate) struct CdpScheduler {
+    state: aries_protocol::ProtocolStateOwner,
+    protocol_tasks: protocol_task::ProtocolTaskSupervisor,
+    queues: SchedulerQueues,
+    page_screencasts: HashMap<Option<String>, PageScreencastSchedule>,
+    page_screencast_interval_ms: u32,
+}
+
+#[derive(Clone, Copy)]
+enum DefaultTargetRuntimeInitialization {
+    Materialized,
+    Deferred,
+}
+
+impl CdpScheduler {
+    pub(crate) fn local_file_policy(&self) -> aries_fetch::LocalFilePolicy {
+        self.state
+            .with_state(|state| state.local_file_policy())
+            .expect("live protocol actor state")
+    }
+
+    pub(crate) fn webdriver_node_reference(
+        &mut self,
+        context: &aries_protocol::automation::AutomationContext,
+        shared_id: &str,
+        kind: aries_protocol::automation::WebDriverNodeKind,
+    ) -> Result<
+        Option<aries_protocol::WebDriverNodeReference>,
+        aries_protocol::automation::DevToolsError,
+    > {
+        self.state
+            .with_state(|state| state.webdriver_node_reference(context, shared_id, kind))
+            .expect("live protocol actor state")
+    }
+
+    pub(crate) fn document_residence_identity_for_devtools_context(
+        &mut self,
+        context: &aries_protocol::automation::AutomationContext,
+    ) -> Option<DevToolsDocumentResidenceIdentity> {
+        self.state
+            .with_state(|state| state.document_residence_identity_for_devtools_context(context))
+            .expect("live protocol actor state")
+    }
+}
+
+#[derive(Debug)]
+struct PageScreencastSchedule {
+    registration: PageScreencastRegistration,
+    interval: Duration,
+    next_due_at: TokioInstant,
+    known_visual_state: Option<RendererVisualStateToken>,
+}
+
+pub(crate) struct ScheduledPageScreencastFrame {
+    event: BackgroundProtocolEvent,
+    session_id: Option<String>,
+    generation: i32,
+    visual_state: RendererVisualStateToken,
+}
+
+fn page_screencast_interval(interval_ms: u32, every_nth_frame: u32) -> Duration {
+    debug_assert!(interval_ms > 0);
+    debug_assert!(every_nth_frame > 0);
+    Duration::from_millis(u64::from(interval_ms)) * every_nth_frame
+}
+
+pub(crate) type CdpBackgroundEventReceiver = mpsc::UnboundedReceiver<BackgroundProtocolEvent>;
+pub(crate) type CdpBackgroundNavigationCompletionReceiver =
+    mpsc::UnboundedReceiver<BackgroundNavigationCompletion>;
+pub(crate) type CdpRendererPublicationReceiver = aries_core::RendererOutputTransportReceiver;
+pub(crate) struct CdpSchedulerEventReceivers {
+    pub(crate) state_events_ready: std::sync::Arc<tokio::sync::Notify>,
+    pub(crate) protocol_work_completion_rx:
+        mpsc::UnboundedReceiver<protocol_task::ProtocolWorkCompletion>,
+    pub(crate) document_activity_completion_rx:
+        mpsc::UnboundedReceiver<aries_protocol::conn::CompletedDocumentActivityUpdate>,
+    pub(crate) background_event_rx: CdpBackgroundEventReceiver,
+    pub(crate) background_navigation_completion_rx: CdpBackgroundNavigationCompletionReceiver,
+    pub(crate) renderer_publication_rx: CdpRendererPublicationReceiver,
+}
+
+/// One move-owned scheduler input selected from the independent producer
+/// channels used by direct CDP/WebDriver command execution.
+///
+/// Receiving an input and applying it are deliberately separate operations.
+/// Several command waits race input readiness against a renderer reply or a
+/// deadline. If such a race also awaited projection inside the selected
+/// future, a later-ready reply could cancel that future after `recv()` had
+/// removed a concrete publication from its channel. Keeping the selected
+/// value in the caller makes ownership unambiguous: once dequeued, the input
+/// is completed before the command wait selects again.
+pub(crate) enum CdpSchedulerInterleavedInput {
+    ProtocolWorkCompletion(protocol_task::ProtocolWorkCompletion),
+    ProtocolStateEventsReady,
+    DocumentActivityCompletion(aries_protocol::conn::CompletedDocumentActivityUpdate),
+    BackgroundNavigationCompletion(BackgroundNavigationCompletion),
+    BackgroundEvent(BackgroundProtocolEvent),
+    RendererPublication(RendererOutputTransportMessage),
+}
+
+impl CdpSchedulerEventReceivers {
+    pub(crate) async fn recv_interleaved_input(&mut self) -> Option<CdpSchedulerInterleavedInput> {
+        tokio::select! {
+            biased;
+            completion = self.protocol_work_completion_rx.recv(), if !self.protocol_work_completion_rx.is_closed() => {
+                completion.map(CdpSchedulerInterleavedInput::ProtocolWorkCompletion)
+            }
+            _ = self.state_events_ready.notified() => {
+                Some(CdpSchedulerInterleavedInput::ProtocolStateEventsReady)
+            }
+            maybe_completion = self.document_activity_completion_rx.recv() => {
+                maybe_completion.map(CdpSchedulerInterleavedInput::DocumentActivityCompletion)
+            }
+            maybe_completion = self.background_navigation_completion_rx.recv() => {
+                maybe_completion.map(
+                    CdpSchedulerInterleavedInput::BackgroundNavigationCompletion,
+                )
+            }
+            maybe_event = self.background_event_rx.recv() => {
+                maybe_event.map(CdpSchedulerInterleavedInput::BackgroundEvent)
+            }
+            maybe_publication = self.renderer_publication_rx.recv() => {
+                maybe_publication.map(CdpSchedulerInterleavedInput::RendererPublication)
+            }
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct ProtocolOutputSequence {
+    events: Vec<BackgroundProtocolEvent>,
+}
+
+/// Terminal renderer transport together with the concrete protocol prefix
+/// already projected before that boundary.
+///
+/// Direct CDP/WebDriver paths buffer their protocol output until the command
+/// boundary. Dropping that prefix while returning the terminal error would
+/// violate the same notification-before-response rule enforced by the actor.
+pub(crate) struct RendererOutputTransportFailure {
+    protocol_output: ProtocolOutputSequence,
+    error: DevToolsError,
+}
+
+impl RendererOutputTransportFailure {
+    fn new(protocol_output: ProtocolOutputSequence, error: DevToolsError) -> Self {
+        Self {
+            protocol_output,
+            error,
+        }
+    }
+
+    pub(crate) fn into_parts(self) -> (ProtocolOutputSequence, DevToolsError) {
+        (self.protocol_output, self.error)
+    }
+
+    fn without_output(error: DevToolsError) -> Self {
+        Self::new(ProtocolOutputSequence::empty(), error)
+    }
+}
+
+impl ProtocolOutputSequence {
+    pub(crate) fn empty() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn from_background_event(event: BackgroundProtocolEvent) -> Self {
+        Self {
+            events: vec![event],
+        }
+    }
+
+    pub(crate) fn from_background_events(events: Vec<BackgroundProtocolEvent>) -> Self {
+        Self { events }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_messages(messages: Vec<Value>) -> Self {
+        Self {
+            events: messages
+                .into_iter()
+                .map(|message| BackgroundProtocolEvent::inspector_message(message, None))
+                .collect(),
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.events.is_empty()
+    }
+
+    fn contains_document_load_for_since(
+        &self,
+        key: &aries_protocol::DevToolsDocumentLifecycleWaitKey,
+        start_index: usize,
+    ) -> bool {
+        self.events
+            .iter()
+            .skip(start_index)
+            .any(|event| event.matches_document_load_wait_key(key))
+    }
+
+    fn contains_download_start_for_frame_since(&self, frame_id: &str, start_index: usize) -> bool {
+        self.events.iter().skip(start_index).any(|event| {
+            event
+                .download_will_begin_frame_id()
+                .is_some_and(|event_frame_id| event_frame_id == frame_id)
+        })
+    }
+
+    pub(crate) fn append(&mut self, mut other: Self) {
+        self.events.append(&mut other.events);
+    }
+
+    pub(crate) fn take_protocol_events_with_id(
+        &mut self,
+        command_id: u64,
+    ) -> Vec<BackgroundProtocolEvent> {
+        let mut retained = Vec::new();
+        let mut matches = Vec::new();
+        for event in self.events.drain(..) {
+            if event.protocol_message_id() == Some(command_id) {
+                matches.push(event);
+            } else {
+                retained.push(event);
+            }
+        }
+        self.events = retained;
+        matches
+    }
+
+    pub(crate) fn split_next_runtime_deferred_reply(
+        &mut self,
+        command_ids: &[u64],
+    ) -> Option<(Self, BackgroundProtocolEvent)> {
+        let index = self.events.iter().position(|event| {
+            event.as_runtime_inspector_response_ready().is_some()
+                || event
+                    .protocol_message_id()
+                    .is_some_and(|command_id| command_ids.contains(&command_id))
+        })?;
+        let suffix = self.events.split_off(index + 1);
+        let reply = self.events.pop().expect("deferred reply at split position");
+        let prefix = std::mem::replace(&mut self.events, suffix);
+        Some((Self::from_background_events(prefix), reply))
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.events.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn into_messages(self) -> Vec<Value> {
+        self.events
+            .into_iter()
+            .filter_map(|event| {
+                event
+                    .has_protocol_wire_message()
+                    .then(|| event.into_protocol_message())
+            })
+            .collect()
+    }
+
+    pub(crate) fn into_deliveries(self) -> Vec<BackgroundProtocolEvent> {
+        self.events
+    }
+
+    pub(crate) fn into_background_events(self) -> Vec<BackgroundProtocolEvent> {
+        self.events
+    }
+}
+
+fn drain_pending_background_events(
+    background_event_rx: &mut CdpBackgroundEventReceiver,
+) -> ProtocolOutputSequence {
+    let mut events = Vec::new();
+    while let Ok(event) = background_event_rx.try_recv() {
+        events.push(event);
+    }
+    ProtocolOutputSequence::from_background_events(events)
+}
+
+impl CdpScheduler {
+    pub(crate) fn register_automation_javascript_dialog_handler(
+        &mut self,
+        protocol: FrontendProtocol,
+        wait_enabled: bool,
+    ) -> bool {
+        self.state
+            .with_state(|state| {
+                state.register_automation_javascript_dialog_handler(protocol, wait_enabled)
+            })
+            .expect("live protocol actor state")
+    }
+
+    pub(crate) fn unregister_automation_javascript_dialog_handler(
+        &mut self,
+        protocol: FrontendProtocol,
+    ) -> ProtocolOutputSequence {
+        let events = self
+            .state
+            .with_state(|state| state.unregister_automation_javascript_dialog_handler(protocol))
+            .expect("live protocol actor state");
+        ProtocolOutputSequence::from_background_events(events)
+    }
+
+    pub(crate) fn register_bidi_javascript_dialog_handler(
+        &mut self,
+        handlers: aries_protocol::automation::DevToolsJavaScriptDialogHandlers,
+    ) {
+        self.state
+            .with_state(|state| state.register_bidi_javascript_dialog_handler(handlers))
+            .expect("live protocol actor state");
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_automation_javascript_dialog_handler(&self) -> bool {
+        self.state
+            .with_state(|state| state.has_automation_javascript_dialog_handler())
+            .expect("live protocol actor state")
+    }
+
+    pub(crate) fn set_runtime_inspector_response_ready_sender(
+        &mut self,
+        sender: RuntimeInspectorResponseReadySender,
+    ) {
+        self.state
+            .with_state(|state| state.set_runtime_inspector_response_ready_sender(sender))
+            .expect("live protocol actor state");
+    }
+
+    fn register_page_screencast(
+        &mut self,
+        registration: PageScreencastRegistration,
+        now: TokioInstant,
+    ) {
+        let session_id = registration.session_id().map(str::to_owned);
+        let interval = page_screencast_interval(
+            self.page_screencast_interval_ms,
+            registration.every_nth_frame(),
+        );
+        self.page_screencasts.insert(
+            session_id,
+            PageScreencastSchedule {
+                registration,
+                interval,
+                next_due_at: now,
+                known_visual_state: None,
+            },
+        );
+    }
+
+    fn page_screencast_schedule_matches(
+        &self,
+        session_id: &Option<String>,
+        generation: i32,
+    ) -> bool {
+        self.page_screencasts
+            .get(session_id)
+            .is_some_and(|schedule| schedule.registration.generation() == generation)
+    }
+
+    pub(crate) fn next_page_screencast_deadline(&mut self) -> Option<TokioInstant> {
+        let schedules = self
+            .page_screencasts
+            .iter()
+            .map(|(session_id, schedule)| {
+                (
+                    session_id.clone(),
+                    schedule.registration.clone(),
+                    schedule.next_due_at,
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut next_deadline = None;
+        for (session_id, registration, deadline) in schedules {
+            match self
+                .state
+                .with_state(|state| state.page_screencast_subscription_status(&registration))
+                .expect("live protocol actor state")
+            {
+                PageScreencastSubscriptionStatus::Inactive => {
+                    if self.page_screencast_schedule_matches(&session_id, registration.generation())
+                    {
+                        self.page_screencasts.remove(&session_id);
+                    }
+                }
+                PageScreencastSubscriptionStatus::Ready => {
+                    next_deadline = Some(
+                        next_deadline
+                            .map_or(deadline, |current: TokioInstant| current.min(deadline)),
+                    );
+                }
+                PageScreencastSubscriptionStatus::CaptureInProgress
+                | PageScreencastSubscriptionStatus::AwaitingAck => {}
+            }
+        }
+        next_deadline
+    }
+
+    pub(crate) fn start_due_page_screencast_captures(
+        &mut self,
+        now: TokioInstant,
+    ) -> Vec<PendingPageScreencastCapture> {
+        let due = self
+            .page_screencasts
+            .iter()
+            .filter(|(_, schedule)| schedule.next_due_at <= now)
+            .map(|(session_id, schedule)| {
+                (
+                    session_id.clone(),
+                    schedule.registration.clone(),
+                    schedule.known_visual_state.clone(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut pending = Vec::with_capacity(due.len());
+        for (session_id, registration, known_visual_state) in due {
+            match self
+                .state
+                .with_state(|state| state.page_screencast_subscription_status(&registration))
+                .expect("live protocol actor state")
+            {
+                PageScreencastSubscriptionStatus::Inactive => {
+                    if self.page_screencast_schedule_matches(&session_id, registration.generation())
+                    {
+                        self.page_screencasts.remove(&session_id);
+                    }
+                }
+                PageScreencastSubscriptionStatus::CaptureInProgress
+                | PageScreencastSubscriptionStatus::AwaitingAck => {}
+                PageScreencastSubscriptionStatus::Ready => {
+                    match self
+                        .state
+                        .with_state(|state| {
+                            state.start_page_screencast_frame_capture(
+                                &registration,
+                                known_visual_state,
+                            )
+                        })
+                        .expect("live protocol actor state")
+                    {
+                        PageScreencastCaptureStart::Pending(capture) => {
+                            let schedule = self
+                                .page_screencasts
+                                .get_mut(&session_id)
+                                .expect("due screencast schedule must exist");
+                            // Preserve the interval across timer jitter. When
+                            // a whole interval was missed, start a new cadence.
+                            let next_tick = schedule.next_due_at + schedule.interval;
+                            schedule.next_due_at = if now < next_tick {
+                                next_tick
+                            } else {
+                                now + schedule.interval
+                            };
+                            pending.push(capture);
+                        }
+                        PageScreencastCaptureStart::Retry => {
+                            if let Some(schedule) = self.page_screencasts.get_mut(&session_id)
+                                && schedule.registration.generation() == registration.generation()
+                            {
+                                schedule.next_due_at = now + PAGE_SCREENCAST_RETRY_INTERVAL;
+                            }
+                        }
+                        PageScreencastCaptureStart::Stale => {
+                            if self.page_screencast_schedule_matches(
+                                &session_id,
+                                registration.generation(),
+                            ) {
+                                self.page_screencasts.remove(&session_id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        pending
+    }
+
+    pub(crate) fn complete_page_screencast_capture(
+        &mut self,
+        completed: aries_protocol::CompletedPageScreencastCapture,
+        now: TokioInstant,
+    ) -> Option<ScheduledPageScreencastFrame> {
+        let session_id = completed.session_id().map(str::to_owned);
+        let generation = completed.generation();
+        let completion = self
+            .state
+            .with_state(|state| state.complete_page_screencast_frame_capture(completed))
+            .expect("live protocol actor state");
+        if !self.page_screencast_schedule_matches(&session_id, generation) {
+            return None;
+        }
+        match completion {
+            PageScreencastCaptureCompletion::Frame {
+                event,
+                visual_state,
+            } => Some(ScheduledPageScreencastFrame {
+                event,
+                session_id,
+                generation,
+                visual_state,
+            }),
+            PageScreencastCaptureCompletion::Unchanged => None,
+            PageScreencastCaptureCompletion::Retry => {
+                let schedule = self
+                    .page_screencasts
+                    .get_mut(&session_id)
+                    .expect("matching screencast schedule must exist");
+                schedule.next_due_at = now + PAGE_SCREENCAST_RETRY_INTERVAL;
+                None
+            }
+            PageScreencastCaptureCompletion::Stale => {
+                self.page_screencasts.remove(&session_id);
+                None
+            }
+        }
+    }
+
+    pub(crate) fn note_page_screencast_frame_emitted(
+        &mut self,
+        session_id: &Option<String>,
+        generation: i32,
+        visual_state: RendererVisualStateToken,
+    ) {
+        if let Some(schedule) = self.page_screencasts.get_mut(session_id)
+            && schedule.registration.generation() == generation
+        {
+            schedule.known_visual_state = Some(visual_state);
+        }
+    }
+
+    pub(crate) fn route_registered_runtime_inspector_response(
+        &mut self,
+        response: RuntimeInspectorResponseReady,
+    ) -> ProtocolOutputSequence {
+        let mut response_events = Vec::new();
+        let mut background_events = Vec::new();
+        self.state
+            .with_state(|state| {
+                state.route_registered_runtime_inspector_response_into(
+                    response,
+                    &mut response_events,
+                    &mut background_events,
+                )
+            })
+            .expect("live protocol actor state");
+        let mut output = ProtocolOutputSequence::from_background_events(background_events);
+        output.append(ProtocolOutputSequence::from_background_events(
+            response_events,
+        ));
+        output
+    }
+
+    fn new_with_screencast_interval(
+        conn: CdpConnection,
+        page_screencast_interval_ms: u32,
+        protocol_tasks: protocol_task::ProtocolTaskSupervisor,
+    ) -> Self {
+        Self {
+            state: aries_protocol::ProtocolStateOwner::new(conn),
+            protocol_tasks,
+            queues: SchedulerQueues::default(),
+            page_screencasts: HashMap::new(),
+            page_screencast_interval_ms,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new(
+        conn: CdpConnection,
+    ) -> (
+        Self,
+        mpsc::UnboundedReceiver<protocol_task::ProtocolWorkCompletion>,
+    ) {
+        let (sender, receiver) = mpsc::unbounded_channel();
+        (
+            Self::new_with_screencast_interval(
+                conn,
+                DEFAULT_SCREENCAST_INTERVAL_MS,
+                protocol_task::ProtocolTaskSupervisor::new(sender),
+            ),
+            receiver,
+        )
+    }
+
+    pub(crate) fn new_with_initial_state_runtime_config(
+        initial_storage_partition: CdpInitialStoragePartition,
+        navigation_runtime_config: NavigationRuntimeConfig,
+    ) -> (Self, CdpSchedulerEventReceivers) {
+        Self::new_with_initial_state_runtime_config_and_target_host_integration(
+            initial_storage_partition,
+            navigation_runtime_config,
+            None,
+        )
+    }
+
+    pub(crate) fn new_with_initial_state_runtime_config_and_target_host_integration(
+        initial_storage_partition: CdpInitialStoragePartition,
+        navigation_runtime_config: NavigationRuntimeConfig,
+        target_host_integration: Option<CdpTargetHostIntegration>,
+    ) -> (Self, CdpSchedulerEventReceivers) {
+        Self::new_with_default_target_runtime_initialization(
+            initial_storage_partition,
+            navigation_runtime_config,
+            target_host_integration,
+            DefaultTargetRuntimeInitialization::Materialized,
+            DEFAULT_SCREENCAST_INTERVAL_MS,
+        )
+    }
+
+    pub(crate) fn new_with_deferred_default_target_runtime_and_screencast_interval(
+        initial_storage_partition: CdpInitialStoragePartition,
+        navigation_runtime_config: NavigationRuntimeConfig,
+        target_host_integration: Option<CdpTargetHostIntegration>,
+        page_screencast_interval_ms: u32,
+    ) -> (Self, CdpSchedulerEventReceivers) {
+        Self::new_with_default_target_runtime_initialization(
+            initial_storage_partition,
+            navigation_runtime_config,
+            target_host_integration,
+            DefaultTargetRuntimeInitialization::Deferred,
+            page_screencast_interval_ms,
+        )
+    }
+
+    fn new_with_default_target_runtime_initialization(
+        initial_storage_partition: CdpInitialStoragePartition,
+        navigation_runtime_config: NavigationRuntimeConfig,
+        target_host_integration: Option<CdpTargetHostIntegration>,
+        initialization: DefaultTargetRuntimeInitialization,
+        page_screencast_interval_ms: u32,
+    ) -> (Self, CdpSchedulerEventReceivers) {
+        let mut conn = match initialization {
+            DefaultTargetRuntimeInitialization::Materialized => {
+                CdpConnection::new_with_initial_storage_partition_and_runtime_config(
+                    initial_storage_partition,
+                    navigation_runtime_config,
+                )
+            }
+            DefaultTargetRuntimeInitialization::Deferred => {
+                CdpConnection::new_with_deferred_navigation_runtime(
+                    initial_storage_partition,
+                    navigation_runtime_config,
+                )
+            }
+        };
+        if let Some(target_host_integration) = target_host_integration {
+            target_host_integration.install(&mut conn);
+        }
+        match initialization {
+            DefaultTargetRuntimeInitialization::Materialized => {
+                conn.install_default_browser_target();
+            }
+            DefaultTargetRuntimeInitialization::Deferred => {
+                conn.publish_default_browser_target();
+            }
+        }
+        conn.enable_default_target_on_auto_attach();
+
+        let (protocol_work_completion_tx, protocol_work_completion_rx) = mpsc::unbounded_channel();
+
+        let (background_event_tx, background_event_rx) = mpsc::unbounded_channel();
+        conn.set_background_event_sender(background_event_tx);
+        let (document_activity_completion_tx, document_activity_completion_rx) =
+            mpsc::unbounded_channel();
+        conn.set_document_activity_completion_sender(document_activity_completion_tx);
+        let (background_navigation_completion_tx, background_navigation_completion_rx) =
+            mpsc::unbounded_channel();
+        conn.set_background_navigation_completion_sender(background_navigation_completion_tx);
+        let (renderer_publication_tx, renderer_publication_rx) =
+            aries_core::renderer_output_transport_channel();
+        conn.set_renderer_publication_sender(renderer_publication_tx);
+        let scheduler = Self::new_with_screencast_interval(
+            conn,
+            page_screencast_interval_ms,
+            protocol_task::ProtocolTaskSupervisor::new(protocol_work_completion_tx),
+        );
+        let state_events_ready = scheduler.state.scheduler_events_ready();
+        (
+            scheduler,
+            CdpSchedulerEventReceivers {
+                state_events_ready,
+                protocol_work_completion_rx,
+                document_activity_completion_rx,
+                background_event_rx,
+                background_navigation_completion_rx,
+                renderer_publication_rx,
+            },
+        )
+    }
+
+    pub(crate) fn start_command_or_request_background_navigation_flush(
+        &mut self,
+        command: &ParsedCdpCommand,
+    ) -> CommandStartAction {
+        if self.command_waits_for_navigation_flush(command) {
+            return CommandStartAction::NeedsBackgroundNavigationFlush;
+        }
+        let (step, output_release_permit, command_context) = self.start_command_dispatch(command);
+        CommandStartAction::Dispatch {
+            step,
+            output_release_permit,
+            command_context,
+        }
+    }
+
+    fn start_command_dispatch(
+        &mut self,
+        command: &ParsedCdpCommand,
+    ) -> (
+        CommandTaskStep,
+        CommandResponseFlushPermit,
+        CommandDispatchContext,
+    ) {
+        let (response_flush_permit, response_flush_context) = self
+            .state
+            .with_state(|state| state.begin_command_response_flush_permit())
+            .expect("live protocol actor state");
+        let mut command_context = CommandDispatchContext::new(response_flush_context);
+        let dispatch_step = self
+            .state
+            .with_state(|state| {
+                state.start_parsed_command_dispatch_with_context(command, &mut command_context)
+            })
+            .expect("live protocol actor state");
+        let step = self.materialize_command_dispatch_step(dispatch_step);
+        (step, response_flush_permit, command_context)
+    }
+
+    pub(crate) fn complete_pending_command_dispatch_with_context(
+        &mut self,
+        completed: CompletedCdpCommandDispatch,
+        command_context: &mut CommandDispatchContext,
+    ) -> CommandTaskStep {
+        // Production admission always supplies revocable state access. Every
+        // external wait has an owned continuation; this actor turn only joins
+        // a ready result and may return the next owned task.
+        let step = self
+            .state
+            .with_state(|state| {
+                state.complete_command_dispatch_with_context(completed, command_context)
+            })
+            .expect("live protocol actor state");
+        self.materialize_command_dispatch_step(step)
+    }
+
+    pub(crate) fn complete_failed_command_wait_with_context(
+        &mut self,
+        command_id: Option<u64>,
+        session_id: Option<&str>,
+        message: &str,
+        command_context: &mut CommandDispatchContext,
+    ) -> CommandTaskStep {
+        let step = self
+            .state
+            .with_state(|state| {
+                state.complete_failed_command_wait_with_context(
+                    command_id,
+                    session_id,
+                    message,
+                    command_context,
+                )
+            })
+            .expect("live protocol actor state");
+        self.materialize_command_dispatch_step(step)
+    }
+
+    fn materialize_command_dispatch_step(&mut self, step: CdpCommandTaskStep) -> CommandTaskStep {
+        match step {
+            CdpCommandTaskStep::Pending(mut pending) => {
+                let scheduler_events = pending.take_scheduler_events();
+                self.apply_scheduler_events(scheduler_events);
+                CommandTaskStep::Pending(pending)
+            }
+            CdpCommandTaskStep::Complete(result) => {
+                let (
+                    events,
+                    post_renderer_output_events,
+                    renderer_output_boundary,
+                    post_response_events,
+                    scheduler_events,
+                    renderer_output_predecessor,
+                ) = result.into_renderer_owner_turn_parts();
+                // Outcomes carry wakes only; concrete work remains in the
+                // connection-owned FIFO until this common admission boundary.
+                self.apply_scheduler_events(scheduler_events);
+                CommandTaskStep::Complete(Box::new(
+                    CommandTurnOutput::new_with_post_response_events(
+                        self.route_current_protocol_output(events),
+                        self.route_current_protocol_output(post_response_events)
+                            .into_background_events(),
+                    )
+                    .with_renderer_output_boundary(
+                        renderer_output_boundary,
+                        self.route_current_protocol_output(post_renderer_output_events),
+                    )
+                    .with_renderer_output_dependencies(renderer_output_predecessor),
+                ))
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn execute_automation_command_with_protocol_messages(
+        &mut self,
+        receivers: &mut CdpSchedulerEventReceivers,
+        command: AutomationCommand,
+    ) -> AutomationExecution {
+        self.execute_owned_automation_command_with_interleaved_progress(
+            receivers, command, None, None,
+        )
+        .await
+    }
+
+    pub(crate) fn execute_immediate_automation_command(
+        &mut self,
+        command: AutomationCommand,
+    ) -> AutomationExecution {
+        let outcome = match self
+            .state
+            .with_state(|state| state.try_execute_immediate_automation_command(command))
+            .expect("live protocol actor state")
+        {
+            Ok(outcome) => outcome,
+            Err(_) => {
+                return AutomationExecution {
+                    result: Err(DevToolsError::new(
+                        aries_protocol::automation::DevToolsErrorKind::Internal,
+                        AutomationCommandRequiresOwnedWait,
+                    )),
+                    protocol_output: ProtocolOutputSequence::empty(),
+                };
+            }
+        };
+        let (result, scheduler, events, predecessor) = outcome.into_complete_parts();
+        assert!(
+            predecessor.is_none(),
+            "finite automation has no renderer wait"
+        );
+        self.apply_scheduler_events(scheduler);
+        AutomationExecution {
+            result,
+            protocol_output: self.route_current_protocol_output(events),
+        }
+    }
+
+    pub(crate) async fn execute_internal_protocol_message(
+        &mut self,
+        receivers: &mut CdpSchedulerEventReceivers,
+        message: Value,
+    ) -> Result<ProtocolOutputSequence, RendererOutputTransportFailure> {
+        self.execute_internal_protocol_message_with_output(receivers, message, async |_, _| true)
+            .await
+    }
+
+    pub(crate) async fn execute_internal_protocol_message_with_output(
+        &mut self,
+        receivers: &mut CdpSchedulerEventReceivers,
+        message: Value,
+        forward: impl AsyncFnMut(&mut Self, &mut ProtocolOutputSequence) -> bool,
+    ) -> Result<ProtocolOutputSequence, RendererOutputTransportFailure> {
+        let mut context = CommandDispatchContext::default();
+        let step = self
+            .state
+            .with_state(|state| {
+                state.start_internal_protocol_command_with_context(
+                    &message.to_string(),
+                    &mut context,
+                )
+            })
+            .expect("live protocol actor state");
+        self.execute_owned_internal_command(receivers, step, context, forward)
+            .await
+    }
+
+    pub(crate) fn browsing_context_owner(
+        &self,
+        context: &str,
+    ) -> Option<aries_protocol::frame_index::FrameRecord> {
+        self.state
+            .with_state(|state| state.browsing_context_owner(context))
+            .expect("live protocol actor state")
+    }
+
+    pub(crate) fn frame_index_snapshot(&self) -> aries_protocol::frame_index::FrameIndex {
+        self.state
+            .with_state(|state| state.frame_index_snapshot())
+            .expect("live protocol actor state")
+    }
+
+    async fn execute_owned_internal_command(
+        &mut self,
+        receivers: &mut CdpSchedulerEventReceivers,
+        mut step: CdpCommandTaskStep,
+        mut context: CommandDispatchContext,
+        mut forward: impl AsyncFnMut(&mut Self, &mut ProtocolOutputSequence) -> bool,
+    ) -> Result<ProtocolOutputSequence, RendererOutputTransportFailure> {
+        let mut output = ProtocolOutputSequence::empty();
+        let mut failure = None;
+        loop {
+            match step {
+                CdpCommandTaskStep::Complete(outcome) => {
+                    match self
+                        .apply_renderer_owner_turn_outcome(receivers, outcome)
+                        .await
+                    {
+                        Ok(completed) => output.append(completed),
+                        Err(error) => {
+                            let (prefix, error) = error.into_parts();
+                            output.append(prefix);
+                            failure.get_or_insert(error);
+                        }
+                    }
+                    return match failure {
+                        Some(error) => Err(RendererOutputTransportFailure::new(output, error)),
+                        None => Ok(output),
+                    };
+                }
+                CdpCommandTaskStep::Pending(mut pending) => {
+                    self.apply_scheduler_events(pending.take_scheduler_events());
+                    let (sender, mut completed) = tokio::sync::oneshot::channel();
+                    let _task = command_task::spawn_owned_wait(pending.wait(), move |result| {
+                        let _ = sender.send(result);
+                    });
+                    let result = loop {
+                        output.append(self.complete_ready_protocol_residences_after_command());
+                        if !output.is_empty() && !forward(self, &mut output).await {
+                            failure = Some(DevToolsError::new(
+                                aries_protocol::automation::DevToolsErrorKind::NoSuchSession,
+                                "Protocol output connection closed",
+                            ));
+                            break Err(aries_protocol::OwnedProtocolWaitFailure::Cancelled);
+                        }
+                        tokio::select! {
+                            biased;
+                            result = &mut completed => break result.unwrap_or(Err(aries_protocol::OwnedProtocolWaitFailure::Cancelled)),
+                            input = receivers.recv_interleaved_input() => {
+                                let Some(input) = input else { break Err(aries_protocol::OwnedProtocolWaitFailure::Cancelled); };
+                                match self.complete_interleaved_scheduler_input(receivers, input).await {
+                                    Ok(events) => output.append(events),
+                                    Err(error) => {
+                                        let (prefix, error) = error.into_parts();
+                                        output.append(prefix);
+                                        failure.get_or_insert(error);
+                                        break Err(aries_protocol::OwnedProtocolWaitFailure::Cancelled);
+                                    }
+                                }
+                            }
+                        }
+                    };
+                    step = match result {
+                        Ok(completed) => self
+                            .state
+                            .with_state(|state| {
+                                state
+                                    .complete_command_dispatch_with_context(completed, &mut context)
+                            })
+                            .expect("live protocol actor state"),
+                        Err(error) => self
+                            .state
+                            .with_state(|state| {
+                                state.complete_failed_command_wait_with_context(
+                                    None,
+                                    None,
+                                    error.message(),
+                                    &mut context,
+                                )
+                            })
+                            .expect("live protocol actor state"),
+                    };
+                }
+            }
+        }
+    }
+
+    pub(crate) fn enable_network_listener_for_target(&mut self, target_id: &str) -> bool {
+        self.state
+            .with_state(|state| state.enable_network_listener_for_target(target_id))
+            .expect("live protocol actor state")
+    }
+
+    pub(crate) fn disable_network_listener_for_target(&mut self, target_id: &str) -> bool {
+        self.state
+            .with_state(|state| state.disable_network_listener_for_target(target_id))
+            .expect("live protocol actor state")
+    }
+
+    pub(crate) fn enable_file_dialog_opened_listener_for_target(
+        &mut self,
+        target_id: &str,
+    ) -> bool {
+        self.state
+            .with_state(|state| state.enable_file_dialog_opened_listener_for_target(target_id))
+            .expect("live protocol actor state")
+    }
+
+    pub(crate) fn disable_file_dialog_opened_listener_for_target(
+        &mut self,
+        target_id: &str,
+    ) -> bool {
+        self.state
+            .with_state(|state| state.disable_file_dialog_opened_listener_for_target(target_id))
+            .expect("live protocol actor state")
+    }
+
+    pub(crate) fn enable_webdriver_bidi_download_events(&mut self) -> bool {
+        self.state
+            .with_state(|state| state.enable_webdriver_bidi_download_events())
+            .expect("live protocol actor state")
+    }
+
+    pub(crate) fn disable_webdriver_bidi_download_events(&mut self) -> bool {
+        self.state
+            .with_state(|state| state.disable_webdriver_bidi_download_events())
+            .expect("live protocol actor state")
+    }
+
+    pub(crate) fn worker_target_id_for_session(&self, session_id: Option<&str>) -> Option<String> {
+        self.state
+            .with_state(|state| state.worker_target_id_for_session(session_id))
+            .expect("live protocol actor state")
+    }
+
+    pub(crate) fn publish_runtime_listener_for_target(&mut self, target_id: &str) -> bool {
+        let admitted = self
+            .state
+            .with_state(|state| state.publish_runtime_listener_for_target(target_id))
+            .expect("live protocol actor state");
+        self.apply_protocol_state_events();
+        admitted
+    }
+
+    pub(crate) async fn enable_runtime_listener_for_target_with_output(
+        &mut self,
+        receivers: &mut CdpSchedulerEventReceivers,
+        target_id: &str,
+        forward: impl AsyncFnMut(&mut Self, &mut ProtocolOutputSequence) -> bool,
+    ) -> Result<ProtocolOutputSequence, RendererOutputTransportFailure> {
+        self.set_runtime_listener_for_target(receivers, target_id, true, forward)
+            .await
+    }
+
+    pub(crate) async fn disable_runtime_listener_for_target(
+        &mut self,
+        receivers: &mut CdpSchedulerEventReceivers,
+        target_id: &str,
+    ) -> Result<ProtocolOutputSequence, RendererOutputTransportFailure> {
+        self.set_runtime_listener_for_target(receivers, target_id, false, async |_, _| true)
+            .await
+    }
+
+    async fn set_runtime_listener_for_target(
+        &mut self,
+        receivers: &mut CdpSchedulerEventReceivers,
+        target_id: &str,
+        enabled: bool,
+        forward: impl AsyncFnMut(&mut Self, &mut ProtocolOutputSequence) -> bool,
+    ) -> Result<ProtocolOutputSequence, RendererOutputTransportFailure> {
+        let mut context = CommandDispatchContext::default();
+        let Some(step) = self
+            .state
+            .with_state(|state| {
+                state.start_runtime_listener_for_target_with_context(
+                    target_id,
+                    enabled,
+                    &mut context,
+                )
+            })
+            .expect("live protocol actor state")
+        else {
+            return Ok(ProtocolOutputSequence::empty());
+        };
+        self.execute_owned_internal_command(receivers, step, context, forward)
+            .await
+    }
+
+    pub(crate) fn navigation_completion_key(
+        &mut self,
+        context: &aries_protocol::automation::AutomationContext,
+        wait: Option<DevToolsNavigationWait>,
+        result: &Result<AutomationResult, DevToolsError>,
+    ) -> Option<aries_protocol::DevToolsDocumentLifecycleWaitKey> {
+        let milestone = devtools_navigation_lifecycle_milestone(wait)?;
+        let loader = devtools_navigation_result_loader_id(result)?;
+        self.state
+            .with_state(|state| {
+                state.capture_devtools_document_lifecycle_wait_key(context, &loader, milestone)
+            })
+            .expect("live protocol actor state")
+    }
+
+    pub(crate) fn poll_navigation_completion(
+        &mut self,
+        context: &aries_protocol::automation::AutomationContext,
+        key: &aries_protocol::DevToolsDocumentLifecycleWaitKey,
+    ) -> Option<Result<(), DevToolsError>> {
+        let (state, pending_delivery) = self.navigation_lifecycle_progress(context, key);
+        let dialog = self
+            .state
+            .with_state(|state| state.has_pending_javascript_dialog_for_devtools_context(context))
+            .expect("live protocol actor state");
+        if dialog {
+            return Some(Ok(()));
+        }
+        if state == aries_protocol::DevToolsDocumentLifecycleWaitState::Pending
+            || pending_delivery.is_some()
+        {
+            return None;
+        }
+        Some(devtools_document_lifecycle_wait_error(state, key.milestone()).map_or(Ok(()), Err))
+    }
+
+    fn navigation_lifecycle_progress(
+        &mut self,
+        context: &aries_protocol::automation::AutomationContext,
+        key: &aries_protocol::DevToolsDocumentLifecycleWaitKey,
+    ) -> (
+        aries_protocol::DevToolsDocumentLifecycleWaitState,
+        Option<aries_core::RendererOutputCursor>,
+    ) {
+        let (state, source) = self
+            .state
+            .with_state(|state| {
+                state.devtools_document_lifecycle_wait_state_with_output(context, key)
+            })
+            .expect("live protocol actor state");
+        // A milestone can be observed while its source still waits for the
+        // main-document Network prefix. Its navigation response follows the
+        // delivery of that exact source.
+        (
+            state,
+            source.filter(|source| self.queues.renderer_output(*source).is_some()),
+        )
+    }
+
+    pub(crate) fn release_navigation_completion(
+        &mut self,
+        context: &aries_protocol::automation::AutomationContext,
+        key: &aries_protocol::DevToolsDocumentLifecycleWaitKey,
+    ) {
+        self.state
+            .with_state(|state| state.release_devtools_document_lifecycle_wait_key(context, key))
+            .expect("live protocol actor state");
+    }
+
+    pub(crate) async fn execute_automation_command_with_external_load_wait(
+        &mut self,
+        receivers: &mut CdpSchedulerEventReceivers,
+        command: AutomationCommand,
+    ) -> Result<AutomationResult, DevToolsError> {
+        self.execute_automation_command_with_external_load_wait_and_protocol_messages(
+            receivers, command,
+        )
+        .await
+        .result
+    }
+
+    pub(crate) async fn execute_automation_command_with_external_load_wait_and_protocol_messages(
+        &mut self,
+        receivers: &mut CdpSchedulerEventReceivers,
+        command: AutomationCommand,
+    ) -> AutomationExecution {
+        self.execute_automation_command_with_external_load_wait_and_protocol_messages_inner(
+            receivers, command, None, None, None,
+        )
+        .await
+        .execution
+    }
+
+    pub(crate) async fn execute_automation_command_with_external_load_wait_and_document_residence(
+        &mut self,
+        receivers: &mut CdpSchedulerEventReceivers,
+        command: AutomationCommand,
+        timeout: Option<std::time::Duration>,
+        expected_page: Option<&DevToolsDocumentResidenceIdentity>,
+    ) -> AutomationDocumentExecution {
+        self.execute_automation_command_with_external_load_wait_and_protocol_messages_inner(
+            receivers,
+            command,
+            timeout,
+            None,
+            expected_page,
+        )
+        .await
+    }
+
+    async fn execute_automation_command_with_external_load_wait_and_protocol_messages_inner(
+        &mut self,
+        receivers: &mut CdpSchedulerEventReceivers,
+        command: AutomationCommand,
+        timeout: Option<std::time::Duration>,
+        background_command_id: Option<u64>,
+        expected_page: Option<&DevToolsDocumentResidenceIdentity>,
+    ) -> AutomationDocumentExecution {
+        let navigation_wait = devtools_navigation_wait(&command);
+        let navigation_lifecycle_milestone =
+            devtools_navigation_lifecycle_milestone(navigation_wait);
+        let navigation_context = command.context().clone();
+        let validate_root_document_lifecycle = navigation_lifecycle_milestone.is_some()
+            && self
+                .state
+                .with_state(|state| {
+                    state.devtools_context_routes_to_top_level_target(&navigation_context)
+                })
+                .expect("live protocol actor state");
+        let mut protocol_output = match self
+            .drain_inflight_background_navigation_before_internal_command(
+                receivers,
+                &command,
+                &navigation_context,
+                timeout,
+            )
+            .await
+        {
+            Ok(output) => output,
+            Err(failure) => {
+                let (protocol_output, error) = failure.into_parts();
+                return AutomationDocumentExecution {
+                    execution: AutomationExecution {
+                        result: Err(error),
+                        protocol_output,
+                    },
+                    page_residence: None,
+                };
+            }
+        };
+        // Document commands may have drained an earlier navigation. Capture
+        // and authorize their Document afterwards, so a DOM reference cannot
+        // pass a pre-drain check then reach a replacement in the same Page.
+        let page_residence =
+            self.document_residence_identity_for_devtools_context(&navigation_context);
+        if expected_page.is_some_and(|expected| page_residence.as_ref() != Some(expected)) {
+            return AutomationDocumentExecution {
+                execution: AutomationExecution {
+                    result: Err(DevToolsError::new(
+                        aries_protocol::automation::DevToolsErrorKind::NoSuchNode,
+                        "DOM reference belongs to a replaced Document",
+                    )),
+                    protocol_output,
+                },
+                page_residence,
+            };
+        }
+        let navigation_command_output_start = protocol_output.len();
+        let mut execution = self
+            .execute_owned_automation_command_with_interleaved_progress(
+                receivers,
+                command,
+                timeout,
+                background_command_id,
+            )
+            .await;
+        let expected_document_loader_id = devtools_navigation_result_loader_id(&execution.result);
+        let mut document_lifecycle_wait_key =
+            if validate_root_document_lifecycle && execution.result.is_ok() {
+                expected_document_loader_id
+                    .as_deref()
+                    .zip(navigation_lifecycle_milestone)
+                    .and_then(|(loader_id, milestone)| {
+                        self.state
+                            .with_state(|state| {
+                                state.capture_devtools_document_lifecycle_wait_key(
+                                    &navigation_context,
+                                    loader_id,
+                                    milestone,
+                                )
+                            })
+                            .expect("live protocol actor state")
+                    })
+            } else {
+                None
+            };
+        protocol_output.append(execution.protocol_output);
+        execution.protocol_output = protocol_output;
+        let output = self.complete_ready_protocol_residences_after_command();
+        execution.protocol_output.append(output);
+        if execution.result.is_ok()
+            && validate_root_document_lifecycle
+            && document_lifecycle_wait_key.is_none()
+        {
+            document_lifecycle_wait_key = expected_document_loader_id
+                .as_deref()
+                .zip(navigation_lifecycle_milestone)
+                .and_then(|(loader_id, milestone)| {
+                    self.state
+                        .with_state(|state| {
+                            state.capture_devtools_document_lifecycle_wait_key(
+                                &navigation_context,
+                                loader_id,
+                                milestone,
+                            )
+                        })
+                        .expect("live protocol actor state")
+                });
+        }
+        if execution.result.is_ok()
+            && let Some(key) = document_lifecycle_wait_key.as_ref()
+        {
+            let output = self
+                .wait_for_document_lifecycle(receivers, &navigation_context, key)
+                .await;
+            let output = match output {
+                Ok(output) => output,
+                Err(failure) => {
+                    let (output, error) = failure.into_parts();
+                    execution.result = Err(error);
+                    output
+                }
+            };
+            execution.protocol_output.append(output);
+        }
+        if execution.result.is_ok() && matches!(navigation_wait, Some(DevToolsNavigationWait::Load))
+        {
+            let output = self.complete_ready_protocol_residences_after_command();
+            execution.protocol_output.append(output);
+        }
+        if execution.result.is_ok() && validate_root_document_lifecycle {
+            let expected_download_frame_id = document_lifecycle_wait_key
+                .as_ref()
+                .map(|key| key.frame_id())
+                .or_else(|| {
+                    navigation_context
+                        .target_id
+                        .as_ref()
+                        .map(|target_id| target_id.as_str())
+                });
+            let observed_download = expected_download_frame_id.is_some_and(|frame_id| {
+                execution
+                    .protocol_output
+                    .contains_download_start_for_frame_since(
+                        frame_id,
+                        navigation_command_output_start,
+                    )
+            });
+            let observed_lifecycle_protocol_event =
+                matches!(
+                    navigation_lifecycle_milestone,
+                    Some(RendererDocumentLifecycleMilestone::Load)
+                ) && document_lifecycle_wait_key.as_ref().is_some_and(|key| {
+                    execution
+                        .protocol_output
+                        .contains_document_load_for_since(key, navigation_command_output_start)
+                });
+            // A pre-commit navigation can legitimately have no renderer key yet
+            // (for example while an auth challenge owns the response). Its
+            // background command response remains the completion authority.
+            if !observed_download
+                && !observed_lifecycle_protocol_event
+                && !self
+                    .state
+                    .with_state(|state| {
+                        state
+                            .has_pending_javascript_dialog_for_devtools_context(&navigation_context)
+                    })
+                    .expect("live protocol actor state")
+            {
+                if let Some(key) = document_lifecycle_wait_key.as_ref() {
+                    let wait_state = self
+                        .state
+                        .with_state(|state| {
+                            state.devtools_document_lifecycle_wait_state(&navigation_context, key)
+                        })
+                        .expect("live protocol actor state");
+                    if let Some(error) =
+                        devtools_document_lifecycle_wait_error(wait_state, key.milestone())
+                    {
+                        execution.result = Err(error);
+                    }
+                } else if !self
+                    .state
+                    .with_state(|state| {
+                        state.devtools_context_routes_to_top_level_target(&navigation_context)
+                    })
+                    .expect("live protocol actor state")
+                {
+                    execution.result = Err(DevToolsError::new(
+                        aries_protocol::automation::DevToolsErrorKind::NoSuchTarget,
+                        "Target closed before navigation load",
+                    ));
+                }
+            }
+            if let Some(key) = document_lifecycle_wait_key.as_ref() {
+                self.state
+                    .with_state(|state| {
+                        state.release_devtools_document_lifecycle_wait_key(&navigation_context, key)
+                    })
+                    .expect("live protocol actor state");
+            }
+        }
+        AutomationDocumentExecution {
+            execution,
+            // Script may itself replace the Document with document.open().
+            // Any returned DOM references belong to the resulting Document.
+            // A command that removes its own frame can still return a value;
+            // retain its original identity when the route no longer exists.
+            // That retired identity cannot authorize a later DOM command.
+            page_residence: self
+                .document_residence_identity_for_devtools_context(&navigation_context)
+                .or(page_residence),
+        }
+    }
+
+    async fn drain_inflight_background_navigation_before_internal_command(
+        &mut self,
+        receivers: &mut CdpSchedulerEventReceivers,
+        command: &AutomationCommand,
+        context: &aries_protocol::automation::AutomationContext,
+        timeout: Option<Duration>,
+    ) -> Result<ProtocolOutputSequence, RendererOutputTransportFailure> {
+        let mut out = ProtocolOutputSequence::empty();
+        // Dialog operations are finite Page-owned operations. Classic adds its
+        // own navigation wait, interrupted by a live dialog just as ChromeDriver's
+        // ExecuteAlertCommand permits UnexpectedAlertOpen. BiDi has no such wait.
+        let classic_dialog = context.protocol == FrontendProtocol::WebDriverClassic
+            && devtools_command_is_javascript_dialog_operation(command);
+        if !classic_dialog && devtools_command_bypasses_document_admission(command) {
+            return Ok(out);
+        }
+        let script_target = matches!(
+            command,
+            AutomationCommand::EvaluateScript(_)
+                | AutomationCommand::CallFunction(_)
+                | AutomationCommand::CallFunctionWithNativeBindings(_, _)
+        )
+        .then_some(context.target_id.as_ref())
+        .flatten();
+        let deadline = classic_dialog
+            .then(|| timeout.map(|timeout| TokioInstant::now() + timeout))
+            .flatten();
+        while self
+            .state
+            .with_state(|state| {
+                (state.has_inflight_background_navigation_for_devtools_context(context)
+                    || script_target.is_some_and(|target| {
+                        state.target_script_waits_for_page_adoption(target.as_str())
+                    }))
+                    && !(classic_dialog
+                        && state.has_current_javascript_dialog_for_devtools_context(context))
+            })
+            .expect("live protocol actor state")
+        {
+            let input = match deadline {
+                Some(deadline) => tokio::select! {
+                    biased;
+                    _ = tokio::time::sleep_until(deadline) => Err(()),
+                    input = receivers.recv_interleaved_input() => Ok(input),
+                },
+                None => Ok(receivers.recv_interleaved_input().await),
+            };
+            let input = match input {
+                Ok(input) => input,
+                Err(()) => {
+                    // StopLoading acknowledges finite browser-side cancellation;
+                    // its exact Native cleanup is owned by the task supervisor,
+                    // so a blocked Renderer cannot withhold this timeout reply.
+                    let stopped = self
+                        .execute_owned_automation_command_with_interleaved_progress(
+                            receivers,
+                            AutomationCommand::StopLoading(
+                                aries_protocol::automation::DevToolsStopLoadingCommand {
+                                    context: context.clone(),
+                                },
+                            ),
+                            None,
+                            None,
+                        )
+                        .await;
+                    out.append(stopped.protocol_output);
+                    let error = stopped.result.err().unwrap_or_else(|| {
+                        DevToolsError::new(
+                            aries_protocol::automation::DevToolsErrorKind::Timeout,
+                            "navigation wait timed out",
+                        )
+                    });
+                    return Err(RendererOutputTransportFailure::new(out, error));
+                }
+            };
+            let Some(input) = input else {
+                return Err(RendererOutputTransportFailure::new(
+                    out,
+                    renderer_output_transport_terminal_error(
+                        &receivers.renderer_publication_rx,
+                        "the in-flight navigation completed",
+                    ),
+                ));
+            };
+            // Selection may race the deadline; once taken, the move-owned
+            // input is completed outside that race, never abandoned halfway.
+            out.append(
+                self.complete_interleaved_scheduler_input(receivers, input)
+                    .await?,
+            );
+        }
+        Ok(out)
+    }
+
+    async fn wait_for_document_lifecycle(
+        &mut self,
+        receivers: &mut CdpSchedulerEventReceivers,
+        context: &aries_protocol::automation::AutomationContext,
+        key: &aries_protocol::DevToolsDocumentLifecycleWaitKey,
+    ) -> Result<ProtocolOutputSequence, RendererOutputTransportFailure> {
+        let mut out = ProtocolOutputSequence::empty();
+        loop {
+            let (observation, pending_delivery) = self.navigation_lifecycle_progress(context, key);
+            if (observation != aries_protocol::DevToolsDocumentLifecycleWaitState::Pending
+                && pending_delivery.is_none())
+                || self
+                    .state
+                    .with_state(|state| {
+                        state.has_pending_javascript_dialog_for_devtools_context(context)
+                    })
+                    .expect("live protocol actor state")
+            {
+                return Ok(out);
+            }
+            // Waiting observes the journal; it must still let ready owner
+            // actions (including a script-requested navigation) progress.
+            // These actions no longer run beside a load-waiting workflow.
+            let ready = self.complete_ready_protocol_residences_for_external_load_wait();
+            let made_output = !ready.is_empty();
+            out.append(ready);
+            if let Some(source) = pending_delivery {
+                let ready = self.deliver_renderer_output_through(source);
+                if !ready.is_empty() || self.queues.renderer_output(source).is_none() {
+                    out.append(ready);
+                    continue;
+                }
+                if let Some(output) = self.try_advance_ready_turn() {
+                    out.append(output);
+                    continue;
+                }
+            }
+            if made_output || self.poll_navigation_completion(context, key).is_some() {
+                continue;
+            }
+            let Some(input) = receivers.recv_interleaved_input().await else {
+                return Err(RendererOutputTransportFailure::new(
+                    out,
+                    renderer_output_transport_terminal_error(
+                        &receivers.renderer_publication_rx,
+                        "the document lifecycle observation completed",
+                    ),
+                ));
+            };
+            out.append(
+                self.complete_interleaved_scheduler_input(receivers, input)
+                    .await?,
+            );
+        }
+    }
+
+    /// Waits for one exact target's current Document to reach `milestone`.
+    ///
+    /// This is the protocol-neutral equivalent of ChromeDriver's
+    /// `WaitForPendingNavigations`: first wait until any in-flight navigation
+    /// commits, then register against that exact committed Document. If a
+    /// successor Document replaces it before the milestone, restart from the
+    /// target route instead of observing or commanding the stale renderer.
+    pub(crate) async fn wait_for_devtools_context_document_lifecycle(
+        &mut self,
+        receivers: &mut CdpSchedulerEventReceivers,
+        context: &aries_protocol::automation::AutomationContext,
+        milestone: RendererDocumentLifecycleMilestone,
+        timeout: Option<std::time::Duration>,
+    ) -> AutomationExecution {
+        use aries_protocol::automation::DevToolsErrorKind;
+        use aries_protocol::{DevToolsDocumentLifecycleWaitState, DevToolsDocumentNavigationState};
+
+        let started = Instant::now();
+        let mut protocol_output = ProtocolOutputSequence::empty();
+
+        loop {
+            let navigation_state = self
+                .state
+                .with_state(|state| state.devtools_context_document_navigation_state(context))
+                .expect("live protocol actor state");
+            let loader_id = match navigation_state.clone() {
+                DevToolsDocumentNavigationState::Unavailable => {
+                    return AutomationExecution {
+                        result: Err(DevToolsError::new(
+                            DevToolsErrorKind::NoSuchTarget,
+                            "Target closed while waiting for document navigation",
+                        )),
+                        protocol_output,
+                    };
+                }
+                DevToolsDocumentNavigationState::PendingNavigation
+                | DevToolsDocumentNavigationState::AwaitingCommit => {
+                    if let Err(error) = self
+                        .wait_for_document_navigation_state_progress(
+                            receivers,
+                            context,
+                            navigation_state,
+                            started,
+                            timeout,
+                            &mut protocol_output,
+                        )
+                        .await
+                    {
+                        return AutomationExecution {
+                            result: Err(error),
+                            protocol_output,
+                        };
+                    }
+                    continue;
+                }
+                DevToolsDocumentNavigationState::Committed { loader_id } => loader_id,
+            };
+
+            let Some(key) = self
+                .state
+                .with_state(|state| {
+                    state.capture_devtools_document_lifecycle_wait_key(
+                        context, &loader_id, milestone,
+                    )
+                })
+                .expect("live protocol actor state")
+            else {
+                // The target route and lifecycle journal are published by
+                // distinct owner turns. Let ordered ingress settle them, then
+                // resolve the target again; never infer a Document from an old
+                // loader id.
+                let expected = DevToolsDocumentNavigationState::Committed { loader_id };
+                if let Err(error) = self
+                    .wait_for_document_navigation_state_progress(
+                        receivers,
+                        context,
+                        expected,
+                        started,
+                        timeout,
+                        &mut protocol_output,
+                    )
+                    .await
+                {
+                    return AutomationExecution {
+                        result: Err(error),
+                        protocol_output,
+                    };
+                }
+                continue;
+            };
+
+            loop {
+                let wait_state = self
+                    .state
+                    .with_state(|state| state.devtools_document_lifecycle_wait_state(context, &key))
+                    .expect("live protocol actor state");
+                match wait_state {
+                    DevToolsDocumentLifecycleWaitState::Reached => {
+                        self.state
+                            .with_state(|state| {
+                                state.release_devtools_document_lifecycle_wait_key(context, &key)
+                            })
+                            .expect("live protocol actor state");
+                        return AutomationExecution {
+                            result: Ok(AutomationResult::Empty),
+                            protocol_output,
+                        };
+                    }
+                    DevToolsDocumentLifecycleWaitState::Superseded => {
+                        self.state
+                            .with_state(|state| {
+                                state.release_devtools_document_lifecycle_wait_key(context, &key)
+                            })
+                            .expect("live protocol actor state");
+                        break;
+                    }
+                    DevToolsDocumentLifecycleWaitState::Interrupted
+                    | DevToolsDocumentLifecycleWaitState::Unavailable => {
+                        self.state
+                            .with_state(|state| {
+                                state.release_devtools_document_lifecycle_wait_key(context, &key)
+                            })
+                            .expect("live protocol actor state");
+                        return AutomationExecution {
+                            result: Err(devtools_document_lifecycle_wait_error(
+                                wait_state, milestone,
+                            )
+                            .expect("terminal lifecycle wait state should produce an error")),
+                            protocol_output,
+                        };
+                    }
+                    DevToolsDocumentLifecycleWaitState::Pending => {}
+                }
+
+                let ready = self.complete_ready_protocol_residences_for_external_load_wait();
+                let ready_was_empty = ready.is_empty();
+                protocol_output.append(ready);
+                if !ready_was_empty
+                    || self
+                        .state
+                        .with_state(|state| {
+                            state.devtools_document_lifecycle_wait_state(context, &key)
+                        })
+                        .expect("live protocol actor state")
+                        != wait_state
+                {
+                    continue;
+                }
+                match self
+                    .wait_for_interleaved_scheduler_progress_before_deadline(
+                        receivers, started, timeout,
+                    )
+                    .await
+                {
+                    Ok(progress) => protocol_output.append(progress),
+                    Err(failure) => {
+                        let (progress, error) = failure.into_parts();
+                        protocol_output.append(progress);
+                        self.state
+                            .with_state(|state| {
+                                state.release_devtools_document_lifecycle_wait_key(context, &key)
+                            })
+                            .expect("live protocol actor state");
+                        return AutomationExecution {
+                            result: Err(error),
+                            protocol_output,
+                        };
+                    }
+                }
+            }
+        }
+    }
+
+    async fn wait_for_document_navigation_state_progress(
+        &mut self,
+        receivers: &mut CdpSchedulerEventReceivers,
+        context: &aries_protocol::automation::AutomationContext,
+        expected: aries_protocol::DevToolsDocumentNavigationState,
+        started: Instant,
+        timeout: Option<std::time::Duration>,
+        protocol_output: &mut ProtocolOutputSequence,
+    ) -> Result<(), DevToolsError> {
+        let ready = self.complete_ready_protocol_residences_for_external_load_wait();
+        let ready_was_empty = ready.is_empty();
+        protocol_output.append(ready);
+        if !ready_was_empty
+            || self
+                .state
+                .with_state(|state| state.devtools_context_document_navigation_state(context))
+                .expect("live protocol actor state")
+                != expected
+        {
+            return Ok(());
+        }
+        match self
+            .wait_for_interleaved_scheduler_progress_before_deadline(receivers, started, timeout)
+            .await
+        {
+            Ok(progress) => {
+                protocol_output.append(progress);
+                Ok(())
+            }
+            Err(failure) => {
+                let (progress, error) = failure.into_parts();
+                protocol_output.append(progress);
+                Err(error)
+            }
+        }
+    }
+
+    async fn wait_for_interleaved_scheduler_progress_before_deadline(
+        &mut self,
+        receivers: &mut CdpSchedulerEventReceivers,
+        started: Instant,
+        timeout: Option<std::time::Duration>,
+    ) -> Result<ProtocolOutputSequence, RendererOutputTransportFailure> {
+        use aries_protocol::automation::DevToolsErrorKind;
+
+        let input = match timeout {
+            Some(timeout) => {
+                let Some(remaining) = timeout.checked_sub(started.elapsed()) else {
+                    return Err(RendererOutputTransportFailure::without_output(
+                        DevToolsError::new(DevToolsErrorKind::Timeout, "navigation wait timed out"),
+                    ));
+                };
+                match tokio::time::timeout(remaining, receivers.recv_interleaved_input()).await {
+                    Ok(progress) => progress,
+                    Err(_) => {
+                        return Err(RendererOutputTransportFailure::without_output(
+                            DevToolsError::new(
+                                DevToolsErrorKind::Timeout,
+                                "navigation wait timed out",
+                            ),
+                        ));
+                    }
+                }
+            }
+            None => receivers.recv_interleaved_input().await,
+        };
+        let input = input.ok_or_else(|| {
+            RendererOutputTransportFailure::without_output(DevToolsError::new(
+                DevToolsErrorKind::NoSuchSession,
+                "Protocol runtime stopped while waiting for document navigation",
+            ))
+        })?;
+        self.complete_interleaved_scheduler_input(receivers, input)
+            .await
+    }
+
+    pub(crate) fn complete_ready_protocol_residences_for_external_load_wait(
+        &mut self,
+    ) -> ProtocolOutputSequence {
+        self.complete_bounded_protocol_work(
+            |work| {
+                work.is_root_frame_stopped_loading()
+                    || work.navigation_dependency()
+                        == aries_protocol::ProtocolNavigationDependency::ReplacesPendingLoad
+            },
+            false,
+        )
+    }
+
+    pub(crate) fn complete_ready_protocol_residences_after_command(
+        &mut self,
+    ) -> ProtocolOutputSequence {
+        self.complete_bounded_protocol_work(ProtocolSchedulerWork::is_command_followup, true)
+    }
+
+    /// Completes frozen outputs admitted from one exact renderer stream before
+    /// exposing the Runtime response fenced by `predecessor`.
+    pub(crate) fn complete_renderer_output_predecessor_before_runtime_response(
+        &mut self,
+        predecessor: &aries_core::RendererOutputFence,
+    ) -> ProtocolOutputSequence {
+        self.deliver_renderer_output_through(predecessor.cursor())
+    }
+
+    fn deliver_renderer_output_through(
+        &mut self,
+        cursor: aries_core::RendererOutputCursor,
+    ) -> ProtocolOutputSequence {
+        let mut output = ProtocolOutputSequence::empty();
+        while let Some(head) = self
+            .state
+            .with_state(|state| self.queues.ready_stream_head(cursor.stream(), &state))
+            .expect("live protocol actor state")
+            && head.sequence() <= cursor.sequence()
+        {
+            output.append(self.complete_ready_turn(ReadyProtocolTurn::RendererOutput(head)));
+        }
+        output
+    }
+
+    async fn advance_renderer_projection(
+        &mut self,
+        receivers: &mut CdpSchedulerEventReceivers,
+        boundary: &'static str,
+    ) -> Result<ProtocolOutputSequence, RendererOutputTransportFailure> {
+        tokio::select! {
+            biased;
+            _ = receivers.state_events_ready.notified() => {
+                self.apply_protocol_state_events();
+                Ok(ProtocolOutputSequence::empty())
+            }
+            completion = receivers.protocol_work_completion_rx.recv(), if !receivers.protocol_work_completion_rx.is_closed() => {
+                let Some(completion) = completion else { return Ok(ProtocolOutputSequence::empty()); };
+                self.complete_protocol_work(completion).map_err(|error| {
+                    RendererOutputTransportFailure::without_output(DevToolsError::new(
+                        aries_protocol::automation::DevToolsErrorKind::Internal, error.to_string(),
+                    ))
+                })
+            }
+            publication = receivers.renderer_publication_rx.recv() => {
+                let Some(publication) = publication else {
+                    return Err(RendererOutputTransportFailure::without_output(
+                        renderer_output_transport_terminal_error(&receivers.renderer_publication_rx, boundary),
+                    ));
+                };
+                Ok(self.ingest_renderer_publication(publication))
+            }
+        }
+    }
+
+    /// Projects the exact renderer stream position owned by a DevTools
+    /// command before its protocol-neutral result leaves the scheduler.
+    ///
+    /// The renderer reply and concrete publication use independent channels.
+    /// Merely completing the command future therefore does not imply that the
+    /// owner actions produced by that turn are visible in protocol state. In
+    /// particular, a `window.open()` result must not be serialized for
+    /// WebDriver until its popup target has been created. This is the direct
+    /// scheduler counterpart of the frontend actor's response fence.
+    pub(crate) async fn project_renderer_output_predecessor_before_devtools_result(
+        &mut self,
+        receivers: &mut CdpSchedulerEventReceivers,
+        predecessor: &aries_core::RendererOutputFence,
+    ) -> Result<ProtocolOutputSequence, RendererOutputTransportFailure> {
+        let mut output = ProtocolOutputSequence::empty();
+        while !self
+            .state
+            .with_state(|state| state.renderer_output_cursor_is_projected(predecessor.cursor()))
+            .expect("live protocol actor state")
+        {
+            match self
+                .advance_renderer_projection(receivers, "the command predecessor was projected")
+                .await
+            {
+                Ok(progress) => output.append(progress),
+                Err(failure) => {
+                    let (prefix, error) = failure.into_parts();
+                    output.append(prefix);
+                    return Err(RendererOutputTransportFailure::new(output, error));
+                }
+            }
+        }
+        output
+            .append(self.complete_renderer_output_predecessor_before_runtime_response(predecessor));
+        Ok(output)
+    }
+
+    /// A bounded drain owns only the work that existed when the wait began.
+    fn complete_bounded_protocol_work(
+        &mut self,
+        include: impl Fn(&ProtocolSchedulerWork) -> bool,
+        respect_navigation_gate: bool,
+    ) -> ProtocolOutputSequence {
+        let mut output = ProtocolOutputSequence::empty();
+        let mut selected = Vec::new();
+        for queue in [WorkQueue::BrowserOutput, WorkQueue::OwnerAction] {
+            selected.extend(
+                self.queues
+                    .work_queue(queue)
+                    .iter()
+                    .filter(|work| include(work))
+                    .map(|work| (queue, work.publish_sequence())),
+            );
+        }
+        for (queue, sequence) in selected {
+            let ready = self
+                .state
+                .with_state(|state| {
+                    let work = self.queues.work_queue(queue);
+                    let index = work
+                        .binary_search_by_key(&sequence.get(), |work| work.publish_sequence().get())
+                        .ok()?;
+                    Some(self.work_is_ready(&work[index], &state, respect_navigation_gate))
+                })
+                .expect("live protocol actor state");
+            if ready == Some(true) {
+                output.append(self.complete_ready_turn(ReadyProtocolTurn::Work(queue, sequence)));
+            }
+        }
+        output
+    }
+
+    fn work_is_ready(
+        &self,
+        work: &ProtocolSchedulerWork,
+        state: &aries_protocol::ProtocolWorkflowState<'_>,
+        respect_navigation_gate: bool,
+    ) -> bool {
+        !work.is_waiting_for_command_output()
+            && !self.queues.work_source_is_pending(work)
+            && state.protocol_work_predecessor_is_projected(work)
+            && !(respect_navigation_gate
+                && work.navigation_dependency()
+                    == aries_protocol::ProtocolNavigationDependency::AfterLoad
+                && work.navigation_gate_target_id().is_some_and(|target| {
+                    state.has_inflight_background_navigation_for_target(target)
+                }))
+    }
+
+    fn next_ready_turn(&self) -> Option<ReadyProtocolTurn> {
+        self.state
+            .with_state(|state| {
+                // Advancing one lane rotates priority. An unready action cannot
+                // stall protocol output, including facts from the same target.
+                (0..3).find_map(|offset| {
+                    let lane = (self.queues.next_lane + offset) % 3;
+                    if lane == 0 {
+                        return self
+                            .queues
+                            .next_renderer_output(&state)
+                            .map(ReadyProtocolTurn::RendererOutput);
+                    }
+                    let queue = if lane == 1 {
+                        WorkQueue::BrowserOutput
+                    } else {
+                        WorkQueue::OwnerAction
+                    };
+                    self.queues
+                        .work_queue(queue)
+                        .iter()
+                        .find(|work| self.work_is_ready(work, &state, true))
+                        .map(|work| ReadyProtocolTurn::Work(queue, work.publish_sequence()))
+                })
+            })
+            .expect("live protocol actor state")
+    }
+
+    pub(crate) async fn complete_interleaved_scheduler_input(
+        &mut self,
+        receivers: &mut CdpSchedulerEventReceivers,
+        input: CdpSchedulerInterleavedInput,
+    ) -> Result<ProtocolOutputSequence, RendererOutputTransportFailure> {
+        match input {
+            CdpSchedulerInterleavedInput::ProtocolWorkCompletion(completion) => {
+                self.complete_protocol_work(completion).map_err(|error| {
+                    RendererOutputTransportFailure::without_output(DevToolsError::new(
+                        aries_protocol::automation::DevToolsErrorKind::Internal,
+                        error.to_string(),
+                    ))
+                })
+            }
+            CdpSchedulerInterleavedInput::ProtocolStateEventsReady => {
+                self.apply_protocol_state_events();
+                Ok(ProtocolOutputSequence::default())
+            }
+            CdpSchedulerInterleavedInput::DocumentActivityCompletion(completion) => {
+                let outcome = self
+                    .state
+                    .with_state(|state| state.complete_document_activity_update(completion))
+                    .expect("live protocol actor state");
+                self.apply_renderer_owner_turn_outcome(receivers, outcome)
+                    .await
+            }
+            CdpSchedulerInterleavedInput::BackgroundNavigationCompletion(completion) => {
+                self.drain_background_navigation_completion_with_progress_barrier(
+                    completion, receivers,
+                )
+                .await
+            }
+            CdpSchedulerInterleavedInput::BackgroundEvent(event) => {
+                Ok(self.route_background_event(event))
+            }
+            CdpSchedulerInterleavedInput::RendererPublication(publication) => {
+                Ok(self.ingest_renderer_publication(publication))
+            }
+        }
+    }
+
+    fn try_start_protocol_work(
+        &mut self,
+        work: aries_protocol::ProtocolSchedulerWork,
+    ) -> Result<(), Box<aries_protocol::ProtocolSchedulerWork>> {
+        let tasks = &mut self.protocol_tasks;
+        if let Some(pending) = self
+            .state
+            .with_state(|state| state.try_start_owned_protocol_scheduler_work(work))
+            .expect("live protocol actor state")?
+        {
+            tasks.start(pending);
+        }
+        Ok(())
+    }
+
+    /// Complete whole publications with their explicit output dependencies.
+    /// Child output waits for delivery of the publication that created its Page.
+    /// Independent owner work settles under its own prerequisites.
+    pub(crate) fn complete_protocol_work(
+        &mut self,
+        completion: protocol_task::ProtocolWorkCompletion,
+    ) -> Result<ProtocolOutputSequence, command_task::CommandWaitFailure> {
+        let completed = self.protocol_tasks.complete(completion)?;
+        let Some(completed) = completed else {
+            return Ok(ProtocolOutputSequence::empty());
+        };
+        let outcome = self
+            .state
+            .with_state(|state| state.complete_owned_protocol_scheduler_work(completed))
+            .expect("live protocol actor state");
+        Ok(self.apply_protocol_only_turn_outcome(outcome))
+    }
+
+    fn take_protocol_work_tasks(&mut self) -> Vec<command_task::CommandWaitTask> {
+        self.protocol_tasks.take_tasks()
+    }
+
+    pub(crate) fn apply_protocol_state_events(&mut self) {
+        let events = self
+            .state
+            .with_state(|state| state.take_scheduler_events())
+            .expect("live protocol actor state");
+        self.apply_scheduler_events(events);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_inflight_background_navigation(&self) -> bool {
+        self.state
+            .with_state(|state| state.has_inflight_background_navigation())
+            .expect("live protocol actor state")
+    }
+
+    pub(crate) fn command_waits_for_navigation_flush(&self, command: &ParsedCdpCommand) -> bool {
+        command.renderer_access() == CdpRendererCommandAccess::MainThread
+            && self
+                .state
+                .with_state(|state| {
+                    state.renderer_document_navigation_is_suspended_for_session_owner(
+                        command.session_id(),
+                    )
+                })
+                .expect("live protocol actor state")
+    }
+
+    pub(crate) fn route_background_event(
+        &self,
+        event: BackgroundProtocolEvent,
+    ) -> ProtocolOutputSequence {
+        self.route_current_protocol_output(vec![event])
+    }
+
+    fn route_current_protocol_output(
+        &self,
+        mut events: Vec<BackgroundProtocolEvent>,
+    ) -> ProtocolOutputSequence {
+        self.state
+            .with_state(|state| events.retain(|event| state.background_event_is_current(event)))
+            .expect("live protocol actor state");
+        ProtocolOutputSequence::from_background_events(events)
+    }
+
+    pub(crate) fn drain_background_events(
+        &self,
+        background_event_rx: &mut CdpBackgroundEventReceiver,
+    ) -> ProtocolOutputSequence {
+        let events = drain_pending_background_events(background_event_rx);
+        self.route_current_protocol_output(events.into_background_events())
+    }
+
+    fn apply_scheduler_events(&mut self, events: Vec<CdpSchedulerEvent>) {
+        for event in events {
+            if aries_trace::cdp_runtime_trace_enabled() {
+                tracing::info!(
+                    target: "aries_cdp_runtime",
+                    stage = "scheduler_event_apply_start",
+                    event = ?event,
+                    protocol_residence_len = self.queues.protocol_residence_len(),
+                );
+            }
+            match event {
+                CdpSchedulerEvent::RendererOutputProjected {
+                    cursor,
+                    delivery_predecessor,
+                    predecessors,
+                    output,
+                } => {
+                    self.queues
+                        .enqueue_pending_renderer_output_projection(cursor);
+                    self.queues
+                        .bind_renderer_delivery_predecessor(cursor, delivery_predecessor);
+                    self.queues
+                        .bind_projection_predecessors(cursor, predecessors);
+                    assert!(self.queues.complete_renderer_output_projection(
+                        cursor,
+                        ProtocolOutputSequence::from_background_events(output)
+                    ));
+                }
+                CdpSchedulerEvent::ProtocolTaskPrepared { pending } => {
+                    self.protocol_tasks.start(pending);
+                }
+                CdpSchedulerEvent::ProtocolWorkReady => {
+                    let publications = self
+                        .state
+                        .with_state(|state| state.take_published_protocol_work())
+                        .expect("live protocol actor state");
+                    self.apply_protocol_work_publications(publications);
+                }
+                CdpSchedulerEvent::PageScreencastStarted { registration } => {
+                    self.register_page_screencast(registration, TokioInstant::now());
+                }
+            }
+            if aries_trace::cdp_runtime_trace_enabled() {
+                tracing::info!(
+                    target: "aries_cdp_runtime",
+                    stage = "scheduler_event_apply_done",
+                    protocol_residence_len = self.queues.protocol_residence_len(),
+                );
+            }
+        }
+    }
+
+    fn apply_protocol_work_publications(&mut self, publications: Vec<ProtocolSchedulerWork>) {
+        for work in publications {
+            if let Some(output) = work.command_output_dependency() {
+                let ready = self.state.scheduler_events_ready();
+                output.defer_until_response_settled(move || ready.notify_one());
+            }
+            // An already-admitted owner continuation declares its own turn.
+            // Neither command output handling nor the adapter infers this from
+            // the domain's work kind.
+            if work.can_start_on_admission() {
+                self.queues
+                    .admit_protocol_work_publish_sequence(work.publish_sequence());
+                self.try_start_protocol_work(work).unwrap_or_else(|work| {
+                    panic!("an admission continuation must own its workflow: {work:?}")
+                });
+                continue;
+            }
+            if aries_trace::cdp_nav_timing_enabled() {
+                tracing::info!(
+                    publish_sequence = work.publish_sequence().get(),
+                    ?work,
+                    stage = "scheduler_protocol_work_published"
+                );
+            }
+            // Renderer-derived dependencies belong to each publication's
+            // concrete source, not to whichever wake happens to drain the FIFO.
+            self.queues.enqueue_protocol_work(work);
+        }
+    }
+
+    fn apply_protocol_only_turn_outcome(
+        &mut self,
+        outcome: aries_protocol::CdpTurnOutcome,
+    ) -> ProtocolOutputSequence {
+        let (mut output, post_renderer_output, renderer_output_boundary) =
+            self.materialize_protocol_only_turn_outcome(outcome);
+        assert!(
+            renderer_output_boundary.is_none(),
+            "non-command turn must consume its renderer insertion boundary at its owner boundary"
+        );
+        output.append(post_renderer_output);
+        output
+    }
+
+    async fn apply_automation_command_turn_outcome(
+        &mut self,
+        receivers: &mut CdpSchedulerEventReceivers,
+        outcome: aries_protocol::CdpRendererOwnerTurnOutcome,
+    ) -> Result<ProtocolOutputSequence, RendererOutputTransportFailure> {
+        let (prefix, suffix, boundary, predecessor) =
+            self.materialize_renderer_owner_turn_outcome(outcome);
+        let mut output = self
+            .project_renderer_output_dependencies_before_devtools_result(receivers, predecessor)
+            .await?;
+        // Fetch can commit a Document owned by a different navigation. Its
+        // metadata prefix must remain before that independent renderer boundary.
+        output.append(prefix);
+        if let Some(boundary) = boundary {
+            match self
+                .project_renderer_output_predecessor_before_devtools_result(receivers, &boundary)
+                .await
+            {
+                Ok(events) => output.append(events),
+                Err(failure) => {
+                    let (events, error) = failure.into_parts();
+                    output.append(events);
+                    return Err(RendererOutputTransportFailure::new(output, error));
+                }
+            }
+        }
+        output.append(suffix);
+        Ok(output)
+    }
+
+    async fn apply_renderer_owner_turn_outcome(
+        &mut self,
+        receivers: &mut CdpSchedulerEventReceivers,
+        outcome: aries_protocol::CdpRendererOwnerTurnOutcome,
+    ) -> Result<ProtocolOutputSequence, RendererOutputTransportFailure> {
+        let (output, post_renderer_output, renderer_output_boundary, renderer_output_predecessor) =
+            self.materialize_renderer_owner_turn_outcome(outcome);
+        assert!(
+            renderer_output_boundary.is_none(),
+            "non-navigation owner turn must not carry a renderer insertion boundary"
+        );
+
+        let mut causal_output = self
+            .project_renderer_output_dependencies_before_devtools_result(
+                receivers,
+                renderer_output_predecessor,
+            )
+            .await?;
+        causal_output.append(output);
+        causal_output.append(post_renderer_output);
+        Ok(causal_output)
+    }
+
+    async fn project_renderer_output_dependencies_before_devtools_result(
+        &mut self,
+        receivers: &mut CdpSchedulerEventReceivers,
+        dependencies: aries_protocol::RendererOutputDependencies,
+    ) -> Result<ProtocolOutputSequence, RendererOutputTransportFailure> {
+        let mut output = ProtocolOutputSequence::empty();
+        for predecessor in dependencies {
+            match self
+                .project_renderer_output_predecessor_before_devtools_result(receivers, &predecessor)
+                .await
+            {
+                Ok(events) => output.append(events),
+                Err(failure) => {
+                    let (events, error) = failure.into_parts();
+                    output.append(events);
+                    return Err(RendererOutputTransportFailure::new(output, error));
+                }
+            }
+        }
+        Ok(output)
+    }
+
+    fn materialize_protocol_only_turn_outcome(
+        &mut self,
+        outcome: aries_protocol::CdpTurnOutcome,
+    ) -> (
+        ProtocolOutputSequence,
+        ProtocolOutputSequence,
+        Option<aries_core::RendererOutputFence>,
+    ) {
+        let (
+            events,
+            mut post_renderer_output_events,
+            renderer_output_boundary,
+            mut post_response_events,
+            scheduler_events,
+        ) = outcome.into_command_turn_parts();
+        post_renderer_output_events.append(&mut post_response_events);
+        self.apply_scheduler_events(scheduler_events);
+        let output = self.route_current_protocol_output(events);
+        (
+            output,
+            self.route_current_protocol_output(post_renderer_output_events),
+            renderer_output_boundary,
+        )
+    }
+
+    fn materialize_renderer_owner_turn_outcome(
+        &mut self,
+        outcome: aries_protocol::CdpRendererOwnerTurnOutcome,
+    ) -> (
+        ProtocolOutputSequence,
+        ProtocolOutputSequence,
+        Option<aries_core::RendererOutputFence>,
+        aries_protocol::RendererOutputDependencies,
+    ) {
+        let (
+            events,
+            mut post_renderer_output_events,
+            renderer_output_boundary,
+            mut post_response_events,
+            scheduler_events,
+            renderer_output_predecessor,
+        ) = outcome.into_renderer_owner_turn_parts();
+        post_renderer_output_events.append(&mut post_response_events);
+        self.apply_scheduler_events(scheduler_events);
+        let output = self.route_current_protocol_output(events);
+        (
+            output,
+            self.route_current_protocol_output(post_renderer_output_events),
+            renderer_output_boundary,
+            renderer_output_predecessor,
+        )
+    }
+
+    /// Queue each already-frozen renderer publication and deliver its ready FIFO prefix.
+    fn apply_renderer_projection_completions(
+        &mut self,
+        events: Vec<CdpSchedulerEvent>,
+    ) -> ProtocolOutputSequence {
+        let completed: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                CdpSchedulerEvent::RendererOutputProjected { cursor, .. } => Some(*cursor),
+                _ => None,
+            })
+            .collect();
+        self.apply_scheduler_events(events);
+        let mut output = ProtocolOutputSequence::empty();
+        for cursor in completed {
+            output.append(self.deliver_renderer_output_through(cursor));
+        }
+        output
+    }
+
+    fn ingest_renderer_publication(
+        &mut self,
+        publication: RendererOutputTransportMessage,
+    ) -> ProtocolOutputSequence {
+        let pending_scheduler_events = self
+            .state
+            .with_state(|state| state.take_scheduler_events())
+            .expect("live protocol actor state");
+        self.apply_scheduler_events(pending_scheduler_events);
+        let renderer_output_cursor = match &publication {
+            RendererOutputTransportMessage::Publication(output) => Some(output.cursor()),
+            RendererOutputTransportMessage::StreamControl(_)
+            | RendererOutputTransportMessage::PageReservationReleased { .. }
+            | RendererOutputTransportMessage::CursorLeaseDeclared { .. }
+            | RendererOutputTransportMessage::CursorLeaseReleased { .. } => None,
+        };
+        if aries_trace::cdp_runtime_trace_enabled() {
+            tracing::info!(
+                target: "aries_cdp_runtime",
+                stage = "renderer_output_ingress_start",
+                residence = ?publication.residence(),
+                protocol_residence_len = self.queues.protocol_residence_len(),
+            );
+        }
+        let trace_started = aries_trace::cdp_runtime_trace_enabled().then(Instant::now);
+        let scheduler_events = self
+            .state
+            .with_state(|state| state.admit_renderer_output(publication))
+            .expect("live protocol actor state");
+        if let Some(cursor) = renderer_output_cursor
+            && self
+                .state
+                .with_state(|state| state.renderer_output_cursor_is_outstanding(cursor))
+                .expect("live protocol actor state")
+        {
+            self.queues
+                .enqueue_pending_renderer_output_projection(cursor);
+        }
+        let output = self.apply_renderer_projection_completions(scheduler_events);
+        if let Some(started) = trace_started {
+            tracing::info!(
+                target: "aries_cdp_runtime",
+                stage = "renderer_output_ingress_done",
+                ?renderer_output_cursor,
+                protocol_residence_len = self.queues.protocol_residence_len(),
+                elapsed_us = %started.elapsed().as_micros(),
+            );
+        }
+        output
+    }
+
+    fn next_protocol_scheduler_step(&self) -> ProtocolSchedulerStep {
+        if self.next_ready_turn().is_some() {
+            ProtocolSchedulerStep::CompleteReadyResidence
+        } else {
+            ProtocolSchedulerStep::Wait
+        }
+    }
+
+    #[cfg(test)]
+    fn try_deliver_renderer_output(
+        &mut self,
+        cursor: aries_core::RendererOutputCursor,
+    ) -> Option<ProtocolOutputSequence> {
+        let head = self
+            .state
+            .with_state(|state| self.queues.ready_stream_head(cursor.stream(), &state))
+            .expect("live protocol actor state");
+        (head == Some(cursor))
+            .then(|| self.complete_ready_turn(ReadyProtocolTurn::RendererOutput(cursor)))
+    }
+
+    fn try_advance_ready_turn(&mut self) -> Option<ProtocolOutputSequence> {
+        self.next_ready_turn()
+            .map(|turn| self.complete_ready_turn(turn))
+    }
+
+    #[cfg(test)]
+    fn complete_next_protocol_residence(&mut self) -> ProtocolOutputSequence {
+        self.try_advance_ready_turn().unwrap_or_default()
+    }
+
+    pub(crate) fn project_protocol_local_command_outputs_now(
+        &mut self,
+        session_id: Option<&str>,
+    ) -> ProtocolOutputSequence {
+        let outcome = self
+            .state
+            .with_state(|state| state.project_protocol_local_command_outputs_turn(session_id))
+            .expect("live protocol actor state");
+        self.apply_protocol_only_turn_outcome(outcome)
+    }
+
+    fn complete_ready_turn(&mut self, turn: ReadyProtocolTurn) -> ProtocolOutputSequence {
+        let started = aries_trace::cdp_runtime_trace_enabled().then(Instant::now);
+        let output = match turn {
+            ReadyProtocolTurn::RendererOutput(cursor) => {
+                self.queues.next_lane = 1;
+                let events = self
+                    .queues
+                    .take_renderer_output(cursor)
+                    .into_background_events();
+                self.route_current_protocol_output(events)
+            }
+            ReadyProtocolTurn::Work(queue, sequence) => {
+                let work = self.queues.take_work(queue, sequence);
+                let work = match queue {
+                    WorkQueue::BrowserOutput => {
+                        self.queues.next_lane = 2;
+                        work
+                    }
+                    WorkQueue::OwnerAction => {
+                        self.queues.next_lane = 0;
+                        match self.try_start_protocol_work(work) {
+                            Ok(()) => return ProtocolOutputSequence::empty(),
+                            Err(work) => *work,
+                        }
+                    }
+                };
+                let outcome = self
+                    .state
+                    .with_state(|state| state.try_complete_protocol_scheduler_work_turn(work))
+                    .expect("live protocol actor state")
+                    .unwrap_or_else(|work| {
+                        panic!("asynchronous owner action must use the task supervisor: {work:?}")
+                    });
+                self.apply_protocol_only_turn_outcome(outcome)
+            }
+        };
+        if let Some(started) = started {
+            tracing::info!(target:"aries_cdp_runtime", stage="protocol_residence_completion_done", ?turn, messages=output.len(), elapsed_us=%started.elapsed().as_micros());
+        }
+        output
+    }
+
+    pub(crate) fn drain_background_navigation_completion(
+        &mut self,
+        completion: BackgroundNavigationCompletion,
+    ) -> (
+        ProtocolOutputSequence,
+        ProtocolOutputSequence,
+        Option<aries_core::RendererOutputFence>,
+        aries_protocol::RendererOutputDependencies,
+    ) {
+        let trace_started = aries_trace::cdp_runtime_trace_enabled().then(Instant::now);
+        let outcome = self
+            .state
+            .with_state(|state| state.admit_background_navigation_completion(completion))
+            .expect("live protocol actor state");
+        let (out, post_renderer_output, renderer_output_boundary, renderer_output_predecessor) =
+            self.materialize_renderer_owner_turn_outcome(outcome);
+        if let Some(started) = trace_started {
+            tracing::info!(
+                target: "aries_cdp_runtime",
+                stage = "background_navigation_completion_done",
+                messages = out.len(),
+                elapsed_us = %started.elapsed().as_micros(),
+            );
+        }
+        (
+            out,
+            post_renderer_output,
+            renderer_output_boundary,
+            renderer_output_predecessor,
+        )
+    }
+
+    fn materialize_background_navigation_completion_with_progress_barrier(
+        &mut self,
+        completion: BackgroundNavigationCompletion,
+        background_event_rx: &mut CdpBackgroundEventReceiver,
+    ) -> (
+        ProtocolOutputSequence,
+        ProtocolOutputSequence,
+        Option<aries_core::RendererOutputFence>,
+    ) {
+        // Navigation start, response-head progress and the early
+        // `Page.navigate` response were produced before the renderer Page
+        // commit. Keep them in a distinct prefix. The completion's renderer
+        // cursor orders only the new Page's concrete output before the commit
+        // tail; it must never pull that output in front of the earlier prefix.
+        let mut prefix = self.drain_background_events(background_event_rx);
+        let (completion_prefix, mut suffix, renderer_output_boundary, renderer_output_predecessor) =
+            self.drain_background_navigation_completion(completion);
+        assert!(
+            renderer_output_predecessor.is_empty(),
+            "navigation completion must use its exact insertion boundary, not a command predecessor"
+        );
+        prefix.append(completion_prefix);
+        suffix.append(self.drain_background_events(background_event_rx));
+        (prefix, suffix, renderer_output_boundary)
+    }
+
+    /// Completes one navigation owner turn together with the exact concrete
+    /// renderer publication produced by that commit.
+    ///
+    /// Navigation completion and renderer output travel over independent
+    /// channels. The completion therefore carries a cursor instead of relying
+    /// on channel arrival order. Transport records up to that cursor are fully
+    /// projected here; their frozen output and owner actions precede the
+    /// completion output.
+    pub(crate) async fn drain_background_navigation_completion_with_progress_barrier(
+        &mut self,
+        completion: BackgroundNavigationCompletion,
+        receivers: &mut CdpSchedulerEventReceivers,
+    ) -> Result<ProtocolOutputSequence, RendererOutputTransportFailure> {
+        let (mut output, completion_output, renderer_output_boundary) = self
+            .materialize_background_navigation_completion_with_progress_barrier(
+                completion,
+                &mut receivers.background_event_rx,
+            );
+        let Some(predecessor) = renderer_output_boundary else {
+            output.append(completion_output);
+            return Ok(output);
+        };
+
+        while !self
+            .state
+            .with_state(|state| state.renderer_output_cursor_is_projected(predecessor.cursor()))
+            .expect("live protocol actor state")
+        {
+            match self
+                .advance_renderer_projection(receivers, "navigation completion")
+                .await
+            {
+                Ok(progress) => output.append(progress),
+                Err(failure) => {
+                    let (prefix, error) = failure.into_parts();
+                    output.append(prefix);
+                    return Err(RendererOutputTransportFailure::new(output, error));
+                }
+            }
+        }
+        output.append(
+            self.complete_renderer_output_predecessor_before_runtime_response(&predecessor),
+        );
+
+        output.append(completion_output);
+        Ok(output)
+    }
+}
+
+fn renderer_output_transport_terminal_error(
+    receiver: &aries_core::RendererOutputTransportReceiver,
+    boundary: &str,
+) -> DevToolsError {
+    let diagnostics = receiver.diagnostics();
+    let reason = if diagnostics.terminal {
+        "exceeded its bounded admission budget"
+    } else {
+        "closed"
+    };
+    DevToolsError::new(
+        aries_protocol::automation::DevToolsErrorKind::Internal,
+        format!("Renderer output transport {reason} before {boundary}"),
+    )
+}
+
+fn devtools_command_bypasses_document_admission(command: &AutomationCommand) -> bool {
+    devtools_navigation_wait(command).is_some()
+        || devtools_command_is_javascript_dialog_operation(command)
+        || matches!(
+            command,
+            AutomationCommand::CloseTarget(_)
+                | AutomationCommand::RemoveBrowserContext(_)
+                | AutomationCommand::StopLoading(_)
+                | AutomationCommand::ContinueInterceptedRequest(_)
+                | AutomationCommand::ContinueInterceptedResponse(_)
+                | AutomationCommand::ContinueWithAuth(_)
+                | AutomationCommand::FailInterceptedRequest(_)
+                | AutomationCommand::FulfillInterceptedRequest(_)
+        )
+}
+
+fn devtools_command_is_javascript_dialog_operation(command: &AutomationCommand) -> bool {
+    matches!(
+        command,
+        AutomationCommand::GetJavaScriptDialog(_)
+            | AutomationCommand::SetJavaScriptDialogPromptText(_)
+            | AutomationCommand::HandleJavaScriptDialog(_)
+    )
+}
+
+pub(crate) fn devtools_navigation_wait(
+    command: &AutomationCommand,
+) -> Option<DevToolsNavigationWait> {
+    match command {
+        AutomationCommand::Navigate(command) => Some(command.wait),
+        AutomationCommand::Reload(command) => Some(command.wait),
+        AutomationCommand::TraverseHistory(command) => Some(command.wait),
+        _ => None,
+    }
+}
+
+fn devtools_navigation_lifecycle_milestone(
+    wait: Option<DevToolsNavigationWait>,
+) -> Option<RendererDocumentLifecycleMilestone> {
+    match wait {
+        Some(DevToolsNavigationWait::DomContentLoaded) => {
+            Some(RendererDocumentLifecycleMilestone::DomContentLoaded)
+        }
+        Some(DevToolsNavigationWait::Load) => Some(RendererDocumentLifecycleMilestone::Load),
+        _ => None,
+    }
+}
+
+fn devtools_navigation_result_loader_id(
+    result: &Result<AutomationResult, DevToolsError>,
+) -> Option<String> {
+    let Ok(AutomationResult::Navigate(result)) = result else {
+        return None;
+    };
+    result
+        .loader_id
+        .as_ref()
+        .map(|loader_id| loader_id.as_str().to_owned())
+        .or_else(|| {
+            result
+                .navigation_id
+                .as_ref()
+                .and_then(|navigation_id| navigation_id.as_str().strip_prefix("navigation-"))
+                .map(str::to_owned)
+        })
+}
+
+fn devtools_document_lifecycle_wait_error(
+    state: aries_protocol::DevToolsDocumentLifecycleWaitState,
+    milestone: RendererDocumentLifecycleMilestone,
+) -> Option<DevToolsError> {
+    use aries_protocol::DevToolsDocumentLifecycleWaitState;
+    use aries_protocol::automation::DevToolsErrorKind;
+
+    let milestone_name = match milestone {
+        RendererDocumentLifecycleMilestone::DomContentLoaded => "DOMContentLoaded",
+        RendererDocumentLifecycleMilestone::Load => "load",
+    };
+    match state {
+        DevToolsDocumentLifecycleWaitState::Reached => None,
+        DevToolsDocumentLifecycleWaitState::Interrupted => Some(DevToolsError::new(
+            DevToolsErrorKind::Internal,
+            format!("Navigation interrupted before {milestone_name}"),
+        )),
+        DevToolsDocumentLifecycleWaitState::Superseded => Some(DevToolsError::new(
+            DevToolsErrorKind::NavigationChangingDocument,
+            format!("Navigation was superseded before {milestone_name}"),
+        )),
+        DevToolsDocumentLifecycleWaitState::Unavailable => Some(DevToolsError::new(
+            DevToolsErrorKind::NoSuchTarget,
+            format!("Target closed before navigation {milestone_name}"),
+        )),
+        DevToolsDocumentLifecycleWaitState::Pending => Some(DevToolsError::new(
+            DevToolsErrorKind::Internal,
+            format!("Navigation {milestone_name} wait was cancelled"),
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests;
+
+#[derive(Debug, thiserror::Error)]
+#[error("Automation command requires an owned wait")]
+struct AutomationCommandRequiresOwnedWait;

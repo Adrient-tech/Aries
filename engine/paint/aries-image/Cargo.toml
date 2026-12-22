@@ -1,0 +1,23 @@
+[package]
+name = "aries-image"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+image = { version = "0.25.10", default-features = false, features = ["gif", "webp", "bmp"] }
+libjpeg-turbo-rs = { git = "https://github.com/lexmount/libjpeg-turbo-rs", rev = "82a1375407abda75ffc31ee0dad5920bc219d84e" }
+png = "0.18"
+# JPEG XL: pure Rust decoder. `moxcms` (pure Rust) converts ICC tagged images
+# to sRGB; no C colour library is linked.
+jxl-oxide = { version = "0.12", default-features = false, features = ["rayon", "moxcms"] }
+thiserror = "2.0.17"
+xmlparser = "0.13.6"
+
+# AVIF pictures are AV1: they are decoded with the FFmpeg that Aries already
+# links for video (dav1d). Same source and revision as aries-video.
+[target.'cfg(all(any(target_os = "linux", target_os = "macos"), target_pointer_width = "64"))'.dependencies]
+rsmpeg = { git = "https://github.com/lexmount/rsmpeg", rev = "a9fb542d8e2f0ca45e5d53ebe7a5033bb6487d2e", default-features = false, features = ["ffmpeg8_1"] }
+
+[lints]
+workspace = true

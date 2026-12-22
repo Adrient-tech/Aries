@@ -1,0 +1,464 @@
+use aries_core::{RendererOwnerAction, RendererProtocolObservation};
+
+use super::super::contextual_projection::ProtocolOutputProjectionContext;
+use super::super::output_payloads::{ProtocolOutputPayload, ProtocolOutputPayloads};
+use super::super::output_slot::{ProtocolOutputSink, ProtocolOutputSlot};
+use crate::conn::{CdpConnection, CommandDispatchContext, CommandOwnerScope};
+
+/// One move-owned protocol projection batch prepared from concrete output.
+///
+/// The batch owns typed payload exactly once and consumes it in source order.
+#[derive(Debug)]
+#[must_use = "prepared protocol outputs must be projected exactly once"]
+pub(crate) struct PreparedProtocolOutputs {
+    ordered_slots: Vec<ProtocolOutputSlot>,
+    payloads: ProtocolOutputPayloads,
+    emit_root_network_idle_after_projection: bool,
+}
+
+impl PreparedProtocolOutputs {
+    #[cfg(test)]
+    pub(in crate::domains) fn from_slots_for_test(
+        slots: impl IntoIterator<Item = ProtocolOutputSlot>,
+        payloads: ProtocolOutputPayloads,
+    ) -> Self {
+        Self {
+            ordered_slots: slots.into_iter().collect(),
+            payloads,
+            emit_root_network_idle_after_projection: false,
+        }
+    }
+
+    pub(crate) fn project(
+        mut self,
+        conn: &mut CdpConnection,
+        owner: &CommandOwnerScope,
+        context: &mut crate::conn::CommandWorkflowContext,
+        source: Option<aries_core::RendererOutputCursor>,
+    ) {
+        context.materialize_projection_output();
+        for slot in self.ordered_slots.drain(..) {
+            slot.project_finite(
+                conn,
+                &mut ProtocolOutputProjectionContext::new(owner, context.context_mut())
+                    .with_renderer_source(source),
+                &mut self.payloads,
+            );
+            context.materialize_projection_output();
+        }
+        self.emit_root_network_idle_if_ready(conn, owner, context.context_mut());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn project_using(
+        self,
+        driver: &mut crate::conn::ProtocolWorkflowDriver,
+        owner: CommandOwnerScope,
+        context: &mut crate::conn::CommandWorkflowContext,
+    ) -> anyhow::Result<()> {
+        context.with_state(driver, move |state, context| {
+            state.project_prepared_outputs(self, owner, context, None);
+        })
+    }
+
+    pub(in crate::domains::activity) fn empty() -> Self {
+        Self {
+            ordered_slots: Vec::new(),
+            payloads: ProtocolOutputPayloads::default(),
+            emit_root_network_idle_after_projection: false,
+        }
+    }
+
+    /// Applies one concrete renderer Network fact and freezes both live
+    /// Network and live Log projection at the same ingress boundary.
+    ///
+    /// The resulting prepared tokens are move-owned by this publication.
+    /// Projection cannot later scan the target backlog, while `Network.enable`
+    /// and `Log.enable` retain their independent Chromium-compatible policies.
+    pub(in crate::domains::activity) fn from_renderer_network_observation(
+        conn: &mut CdpConnection,
+        owner: &CommandOwnerScope,
+        source_renderer_page: Option<crate::conn::RendererPageResidenceIdentity>,
+        source_document: aries_core::RendererDocumentLifecycleIdentity,
+        item: &aries_core::page::ScriptNetworkOutputItem,
+    ) -> Option<Self> {
+        let renderer_live = conn
+            .ingest_renderer_page_network_output_item_and_prepare_live_delivery_for_owner(
+                owner,
+                source_renderer_page,
+                source_document,
+                item,
+            )?;
+
+        let mut prepared = Self::empty();
+        crate::domains::observable_output::live_log_prepared_outputs_for_renderer_network_fact(
+            conn, owner,
+        )
+        .append_to_output_sink(&mut prepared);
+        crate::domains::network::NetworkPreparedOutputs::from_renderer_live_delivery(renderer_live)
+            .append_to_output_sink(&mut prepared);
+        prepared.emit_root_network_idle_after_projection = true;
+        Some(prepared)
+    }
+
+    pub(in crate::domains::activity) fn from_renderer_observation(
+        conn: &mut CdpConnection,
+        owner: &CommandOwnerScope,
+        source_residence: aries_core::RendererOutputResidenceIdentity,
+        observation: &RendererProtocolObservation,
+    ) -> Self {
+        let mut prepared = Self::empty();
+        match observation {
+            RendererProtocolObservation::WebMcp(observation) => {
+                crate::domains::web_mcp::append_observation(
+                    conn,
+                    owner,
+                    observation,
+                    &mut prepared,
+                );
+            }
+            RendererProtocolObservation::MainDocumentCommit {
+                source_document,
+                commit,
+            } => {
+                // Native destruction may already have been retained for a
+                // debugger-paused failed Worker. A new owner Document ends
+                // that deferral even though no second Destroyed can arrive.
+                let mut retired = crate::domains::target::TargetPreparedOutputs::default();
+                for outputs in
+                    crate::domains::target::prepare_failed_dedicated_worker_retirements_for_owner(
+                        conn, owner,
+                    )
+                {
+                    retired.extend(outputs);
+                }
+                retired.append_to_dedicated_worker_target_lifecycle_output_sink(&mut prepared);
+                crate::domains::page::append_renderer_main_document_commit_to_output_sink(
+                    *source_document,
+                    commit.clone(),
+                    &mut prepared,
+                );
+            }
+            RendererProtocolObservation::DocumentTitleChanged(change) => {
+                crate::domains::page::PagePreparedOutputs::from_renderer_document_title_change(
+                    change.clone(),
+                )
+                .append_to_document_title_output_sink(&mut prepared);
+            }
+            RendererProtocolObservation::DocumentLifecycle(event) => {
+                crate::domains::page::PagePreparedOutputs::from_renderer_document_lifecycle_event(
+                    *event,
+                )
+                .append_to_document_lifecycle_output_sink(&mut prepared);
+            }
+            RendererProtocolObservation::Network { .. } => unreachable!(
+                "renderer Network facts require the ingress-bound live projection constructor"
+            ),
+            RendererProtocolObservation::RuntimeBinding(call) => {
+                let Some(renderer_page) =
+                    crate::conn::RendererPageResidenceIdentity::from_residence(source_residence)
+                else {
+                    return prepared;
+                };
+                crate::domains::runtime::RuntimePreparedOutputs::
+                    from_renderer_runtime_binding_call(conn, owner, renderer_page, call.clone())
+                .append_to_output_sink(&mut prepared);
+            }
+            RendererProtocolObservation::DomMutations(batch) => {
+                crate::domains::dom::DomPreparedOutputs::from_renderer_dom_mutation_event_batches(
+                    conn,
+                    owner,
+                    std::slice::from_ref(batch),
+                )
+                .append_to_output_sink(&mut prepared);
+            }
+            RendererProtocolObservation::RuntimeInspector(batch) => {
+                let worker_output = match source_residence {
+                    aries_core::RendererOutputResidenceIdentity::SharedWorker { .. }
+                    | aries_core::RendererOutputResidenceIdentity::ServiceWorker { .. } => true,
+                    aries_core::RendererOutputResidenceIdentity::Page { .. } => batch
+                        .session
+                        .wire_session_id()
+                        .and_then(|session_id| conn.session_route(Some(session_id)))
+                        .is_some_and(|route| {
+                            matches!(
+                                route,
+                                crate::conn::CdpSessionRoute::DedicatedWorkerTarget { .. }
+                            )
+                        }),
+                };
+                if worker_output {
+                    crate::domains::runtime::RuntimePreparedOutputs::
+                        from_worker_renderer_runtime_inspector_message_batch(
+                            conn,
+                            source_residence,
+                            batch,
+                        )
+                        .append_to_output_sink(&mut prepared);
+                    return prepared;
+                }
+                let Some(renderer_page) =
+                    crate::conn::RendererPageResidenceIdentity::from_residence(source_residence)
+                else {
+                    return prepared;
+                };
+                crate::domains::runtime::RuntimePreparedOutputs::
+                    from_page_renderer_runtime_inspector_message_batches(
+                        conn,
+                        owner,
+                        renderer_page,
+                        vec![batch.clone()],
+                    )
+                    .append_to_output_sink(&mut prepared);
+            }
+            RendererProtocolObservation::RuntimeConsole(message) => {
+                crate::domains::observable_output::runtime_console_message_prepared_outputs(
+                    conn,
+                    message.clone(),
+                    owner,
+                )
+                .append_to_output_sink(&mut prepared);
+            }
+            RendererProtocolObservation::InspectorIssue {
+                source_document,
+                issue,
+            } => {
+                crate::domains::observable_output::inspector_issue_prepared_outputs(
+                    conn,
+                    *source_document,
+                    issue.clone(),
+                    owner,
+                )
+                .append_to_output_sink(&mut prepared);
+            }
+            RendererProtocolObservation::WindowOpen(event) => {
+                crate::domains::page::PagePreparedOutputs::from_renderer_window_open_event(
+                    conn,
+                    owner,
+                    event.clone(),
+                )
+                .append_to_window_open_output_sink(&mut prepared);
+            }
+            RendererProtocolObservation::RuntimeLifecycleError {
+                text,
+                execution_context_id,
+            } => {
+                crate::domains::observable_output::runtime_lifecycle_error_prepared_outputs(
+                    conn,
+                    text.clone(),
+                    *execution_context_id,
+                    owner,
+                )
+                .append_to_output_sink(&mut prepared);
+            }
+        }
+        prepared
+    }
+
+    pub(in crate::domains::activity) fn from_renderer_owner_action(
+        conn: &mut CdpConnection,
+        owner: &CommandOwnerScope,
+        action: RendererOwnerAction,
+        page_source: Option<(
+            crate::conn::TargetPageResidenceIdentity,
+            crate::conn::RendererPageResidenceIdentity,
+        )>,
+    ) -> Self {
+        let mut prepared = Self::empty();
+        match action {
+            RendererOwnerAction::FileChooser(activation) => {
+                crate::domains::input::InputPreparedOutputs::from_renderer_file_chooser_activation(
+                    conn,
+                    owner,
+                    page_source,
+                    activation,
+                )
+                .append_to_output_sink(&mut prepared);
+            }
+            RendererOwnerAction::JavaScriptDialog(_)
+            | RendererOwnerAction::Download(_)
+            | RendererOwnerAction::Popup(_)
+            | RendererOwnerAction::CloseAuxiliaryWindow(_)
+            | RendererOwnerAction::NavigateAuxiliaryWindow { .. }
+            | RendererOwnerAction::SessionHistoryUpdate { .. }
+            | RendererOwnerAction::TopLevelLocationNavigation(_)
+            | RendererOwnerAction::TopLevelHistoryTraversal(_) => {
+                unreachable!("browser-owner requests are admitted before protocol projection")
+            }
+            RendererOwnerAction::ChildFrameTree {
+                source_document,
+                event,
+            } => {
+                crate::domains::page::PagePreparedOutputs::from_renderer_child_frame_tree_event(
+                    conn,
+                    owner,
+                    source_document,
+                    event,
+                )
+                .append_to_child_frame_output_sink(&mut prepared);
+            }
+            RendererOwnerAction::ChildFrameDocumentOpened {
+                source_document,
+                event,
+            } => {
+                crate::domains::page::PagePreparedOutputs::
+                    from_renderer_child_frame_document_opened(
+                        conn,
+                        owner,
+                        source_document,
+                        event,
+                    )
+                    .append_to_child_frame_output_sink(&mut prepared);
+            }
+            RendererOwnerAction::ChildFrameDocumentNetwork {
+                source_document,
+                event,
+            } => {
+                crate::domains::page::PagePreparedOutputs::
+                    from_renderer_child_frame_document_network(
+                        conn,
+                        owner,
+                        source_document,
+                        event,
+                    )
+                    .append_to_child_frame_output_sink(&mut prepared);
+            }
+            RendererOwnerAction::ChildFrameCommit {
+                source_document,
+                event,
+                document_network,
+            } => {
+                crate::domains::page::PagePreparedOutputs::from_renderer_child_frame_commit(
+                    conn,
+                    owner,
+                    source_document,
+                    event,
+                    document_network.map(|network| *network),
+                )
+                .append_to_child_frame_output_sink(&mut prepared);
+            }
+            RendererOwnerAction::ChildFrameLoad {
+                source_document,
+                event,
+            } => {
+                crate::domains::page::PagePreparedOutputs::from_renderer_child_frame_load(
+                    conn,
+                    owner,
+                    source_document,
+                    event,
+                )
+                .append_to_child_frame_output_sink(&mut prepared);
+            }
+            RendererOwnerAction::SameDocumentNavigation(navigation) => {
+                crate::domains::page::PagePreparedOutputs::from_renderer_same_document_navigation(
+                    conn,
+                    owner,
+                    page_source.map(|(page, _)| page),
+                    navigation,
+                )
+                .append_to_same_document_navigation_output_sink(&mut prepared);
+            }
+            RendererOwnerAction::SubresourceFetchPause {
+                source_document,
+                info,
+                child_document,
+                network_pause,
+                redirect,
+            } => {
+                crate::domains::fetch::
+                    subresource_fetch_pause_prepared_outputs_for_renderer_record(
+                        conn,
+                        owner,
+                        source_document,
+                        *info,
+                        network_pause,
+                        child_document.map(|document| *document),
+                        redirect.map(|redirect| *redirect),
+                        page_source,
+                    )
+                    .append_to_output_sink(&mut prepared);
+            }
+            RendererOwnerAction::SubresourceContinue {
+                response_body,
+                source_document,
+                event,
+                network_pause,
+            } => {
+                crate::domains::network::NetworkPreparedOutputs::
+                    from_renderer_subresource_continue(
+                        conn,
+                        owner,
+                        source_document,
+                        *event,
+                        network_pause,
+                        response_body,
+                    )
+                    .append_to_output_sink(&mut prepared);
+            }
+            RendererOwnerAction::SharedWorkerTargetLifecycle(event) => {
+                if let Some((browser_context_id, _)) = conn.target_owner_identity_for_owner(owner) {
+                    crate::domains::target::
+                        shared_worker_target_lifecycle_prepared_outputs_for_event(
+                            conn,
+                            browser_context_id,
+                            event,
+                        )
+                        .append_to_shared_worker_target_lifecycle_output_sink(
+                            &mut prepared,
+                        );
+                }
+            }
+            RendererOwnerAction::ServiceWorkerTargetLifecycle(event) => {
+                if let Some((browser_context_id, _)) = conn.target_owner_identity_for_owner(owner) {
+                    crate::domains::target::
+                        service_worker_target_lifecycle_prepared_outputs_for_event(
+                            conn,
+                            browser_context_id,
+                            event,
+                        )
+                        .append_to_service_worker_target_lifecycle_output_sink(
+                            &mut prepared,
+                        );
+                }
+            }
+            RendererOwnerAction::DedicatedWorkerTargetLifecycle(event) => {
+                crate::domains::target::
+                    dedicated_worker_target_lifecycle_prepared_outputs_for_event(
+                        conn,
+                        owner,
+                        page_source,
+                        event,
+                    )
+                    .append_to_dedicated_worker_target_lifecycle_output_sink(&mut prepared);
+            }
+        }
+        prepared
+    }
+
+    fn emit_root_network_idle_if_ready(
+        &mut self,
+        conn: &mut CdpConnection,
+        owner: &CommandOwnerScope,
+        command_context: &mut CommandDispatchContext,
+    ) {
+        if std::mem::take(&mut self.emit_root_network_idle_after_projection) {
+            conn.emit_root_network_idle_for_owner(owner, command_context.protocol_events_mut());
+        }
+    }
+
+    fn push_output_slot(&mut self, slot: ProtocolOutputSlot) {
+        if !self.ordered_slots.contains(&slot) {
+            self.ordered_slots.push(slot);
+        }
+    }
+}
+
+impl ProtocolOutputSink for PreparedProtocolOutputs {
+    fn push_produced_slot(&mut self, slot: ProtocolOutputSlot) {
+        self.push_output_slot(slot);
+    }
+
+    fn push_prepared_payload(&mut self, payload: ProtocolOutputPayload) {
+        self.payloads.extend_payload(payload);
+    }
+}

@@ -1,0 +1,12 @@
+[package]
+license.workspace = true
+name = "aries-websocket-types"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+aries-url = { path = "../../../net/aries-url" }
+url = "2.5.7"
+
+[lints]
+workspace = true

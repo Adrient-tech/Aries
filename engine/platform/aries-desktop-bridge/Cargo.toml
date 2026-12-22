@@ -1,0 +1,28 @@
+[package]
+name = "aries-desktop-bridge"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Linux desktop helpers for Aries web platform APIs: D-Bus (notifications, GeoClue, wake lock), xdg-desktop-portal pickers, speech-dispatcher, system clipboard, Web Push client."
+
+[dependencies]
+aries-fs-observer = { path = "../../storage/aries-fs-observer" }
+# D-Bus. zbus 5 has the blocking API; the renderer thread never waits on it
+# (see src/lib.rs, "Threading").
+zbus = "5"
+# xdg-desktop-portal (FileChooser, PickColor). ashpd is already in the lockfile through the GUI toolkit.
+ashpd = { version = "0.14", default-features = false, features = ["async-io", "file_chooser", "screenshot"] }
+async-io = "2"
+base64 = "0.22"
+curl = { version = "0.4.51", default-features = false, features = ["ssl", "static-curl", "http2"] }
+dirs = "5"
+openssl-sys = { version = "0.9", features = ["aws-lc"] } # same AWS-LC build libcurl links against (see aries-sync)
+p256 = { version = "0.13", features = ["ecdsa", "std"] }
+parking_lot = "0.12"
+percent-encoding = "2.3"
+rand = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[lints]
+workspace = true

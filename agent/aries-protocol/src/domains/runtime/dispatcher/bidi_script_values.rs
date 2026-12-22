@@ -1,0 +1,601 @@
+use anyhow::Result;
+
+use super::*;
+
+pub(crate) fn start_protocol_neutral_runtime_inspector_command(
+    conn: &mut CdpConnection,
+    owner: CommandOwnerScope,
+    command: AutomationCommand,
+    params: Value,
+    command_id: u64,
+    cleanup_group: Option<String>,
+) -> Result<RuntimeCommandTaskStep> {
+    let (command, script_bindings) = match command {
+        AutomationCommand::CallFunctionWithNativeBindings(call, bindings) => {
+            (AutomationCommand::CallFunction(call), Some(bindings))
+        }
+        command => (command, None),
+    };
+    let method = match &command {
+        AutomationCommand::EvaluateScript(_) => "Runtime.evaluate",
+        AutomationCommand::CallFunction(_) => "Runtime.callFunctionOn",
+        AutomationCommand::TerminateExecution(_) => "Runtime.terminateExecution",
+        _ => return Err(crate::conn::RuntimeInspectorError::UnknownMethod.into()),
+    };
+    let parsed =
+        ParsedCdpCommand::parse_str(runtime_inspector_command_json(command_id, method, &params))?;
+    let cmd = Cmd::from_parsed(&parsed)
+        .expect("a synthesized Runtime command has a domain separator")
+        .with_abandoned_object_group_cleanup(cleanup_group.as_deref());
+    if matches!(&command, AutomationCommand::TerminateExecution(_)) {
+        let cmd = cmd.with_terminal_response_delivery_override(Some(
+            RendererInspectorResponseDelivery::AdapterReply,
+        ));
+        let MainRuntimeCommand::Inspector(action) =
+            MainRuntimeCommand::classify(RuntimeAction::TerminateExecution)
+        else {
+            unreachable!("terminateExecution uses the Inspector IO envelope")
+        };
+        return Ok(start_main_runtime_inspector_command_for_owner(
+            conn, &cmd, action, owner,
+        ));
+    }
+    Ok(start_devtools_runtime_command_for_owner(
+        conn,
+        &cmd,
+        command,
+        RendererInspectorProtocolRequest {
+            json: cmd.json.to_owned(),
+            webdriver_script_bindings: script_bindings,
+        },
+        false,
+        RendererInspectorResponseDelivery::AdapterReply,
+        owner,
+    ))
+}
+
+pub(super) fn runtime_inspector_command_json(
+    command_id: u64,
+    method: &str,
+    params: &Value,
+) -> String {
+    json!({
+        "id": command_id,
+        "method": method,
+        "params": params,
+    })
+    .to_string()
+}
+
+pub(super) fn devtools_evaluate_script_params(
+    command: &DevToolsEvaluateScriptCommand,
+    execution_context_id: Option<i64>,
+) -> Value {
+    let mut params = json!({
+        "expression": command.expression,
+        "awaitPromise": command.await_promise,
+        "returnByValue": devtools_result_ownership_returns_by_value(
+            command.result_ownership,
+            command.preserve_remote_metadata,
+        ),
+    });
+    apply_devtools_script_request_options(
+        &mut params,
+        command.user_gesture,
+        command.webdriver_bidi_file_prompt_handler.as_deref(),
+        command.serialization_options.as_ref(),
+        command.materialize_bidi_script_result,
+    );
+    if let Some(execution_context_id) = execution_context_id
+        && let Some(map) = params.as_object_mut()
+    {
+        map.insert("contextId".to_owned(), json!(execution_context_id));
+    }
+    if matches!(command.result_ownership, DevToolsResultOwnership::Root)
+        && let Some(map) = params.as_object_mut()
+    {
+        map.insert("objectGroup".to_owned(), json!("webdriver-bidi"));
+    }
+    params
+}
+
+pub(super) async fn devtools_call_function_params_using(
+    workflow: &mut RuntimeWorkflow,
+    owner: &CommandOwnerScope,
+    command: &DevToolsCallFunctionCommand,
+    execution_context_id: Option<i64>,
+    script_bindings: Option<RendererWebDriverScriptBindings>,
+) -> Result<Value> {
+    let deserialize_bidi_local_values =
+        devtools_call_function_deserializes_bidi_local_values(command);
+    let private_call = script_bindings == Some(RendererWebDriverScriptBindings::BidiCall);
+    let mut arguments =
+        devtools_call_function_cdp_arguments(command, deserialize_bidi_local_values);
+    if private_call {
+        arguments.insert(
+            0,
+            json!({ "value": format!("({}\n)", command.function_declaration) }),
+        );
+    }
+    let function_declaration = devtools_call_function_declaration(
+        command,
+        deserialize_bidi_local_values,
+        devtools_call_function_arguments(command).len(),
+        private_call,
+    );
+    let mut params = json!({
+        "functionDeclaration": function_declaration,
+        "arguments": arguments,
+        "awaitPromise": command.await_promise,
+        "returnByValue": devtools_result_ownership_returns_by_value(
+            command.result_ownership,
+            command.preserve_remote_metadata,
+        ),
+    });
+    apply_devtools_script_request_options(
+        &mut params,
+        command.user_gesture,
+        command.webdriver_bidi_file_prompt_handler.as_deref(),
+        command.serialization_options.as_ref(),
+        command.materialize_bidi_script_result,
+    );
+    if let Some(map) = params.as_object_mut() {
+        if let Some(object_id) = command.object_id.as_ref() {
+            map.insert("objectId".to_owned(), json!(object_id.as_str()));
+        } else if let Some(execution_context_id) = execution_context_id {
+            map.insert("executionContextId".to_owned(), json!(execution_context_id));
+        } else if command.realm_id.is_none() {
+            let lookup_owner = owner.clone();
+            let execution_context_id = workflow
+                .query_raw(move |state| state.prepare_runtime_default_context_query(&lookup_owner))
+                .await?
+                .ok_or(MissingDefaultRuntimeContext)?;
+            map.insert("executionContextId".to_owned(), json!(execution_context_id));
+        }
+    }
+    let object_group = command.object_group.as_deref().or_else(|| {
+        matches!(command.result_ownership, DevToolsResultOwnership::Root)
+            .then_some("webdriver-bidi")
+    });
+    if let Some(object_group) = object_group
+        && let Some(map) = params.as_object_mut()
+    {
+        map.insert("objectGroup".to_owned(), json!(object_group));
+    }
+    Ok(params)
+}
+
+pub(super) fn devtools_call_function_declaration(
+    command: &DevToolsCallFunctionCommand,
+    deserialize_bidi_local_values: bool,
+    primary_argument_count: usize,
+    private_call: bool,
+) -> String {
+    if command.this_parameter.is_none() && !deserialize_bidi_local_values {
+        return if private_call {
+            "(function() { 'use strict'; return function(bindings, source, ...args) {
+                return bindings.call(bindings.evaluate(source), this, args);
+            }; })()"
+                .to_owned()
+        } else {
+            command.function_declaration.clone()
+        };
+    }
+    let (receiver, function) = if private_call {
+        (
+            "function(bindings, source, ...args)",
+            "bindings.evaluate(source)".to_owned(),
+        )
+    } else {
+        (
+            "(...args) =>",
+            format!("({}\n)", command.function_declaration),
+        )
+    };
+    let body = if deserialize_bidi_local_values {
+        let this_expression = if command.this_parameter.is_some() {
+            "__deserialize(__primaryArgs.shift())"
+        } else {
+            "undefined"
+        };
+        let call_expression = if private_call {
+            "bindings.call(f, deserializedThis, deserializedArgs)"
+        } else if command.this_parameter.is_some() {
+            "f.apply(deserializedThis, deserializedArgs)"
+        } else {
+            "f(...deserializedArgs)"
+        };
+        let deserializer_source = bidi_local_value_deserializer_source();
+        format!(
+            "{receiver} {{\n\
+             function callFunction(f, args) {{\n\
+             const __primaryArgs = args.slice(0, {primary_argument_count});\n\
+             const __remoteReferences = args.slice({primary_argument_count});\n\
+             {deserializer_source}\n\
+             const deserializedThis = {this_expression};\n\
+             const deserializedArgs = __primaryArgs.map(__deserialize);\n\
+             return {call_expression};\n\
+             }}\n\
+             return callFunction({function}, args);\n\
+             }}"
+        )
+    } else {
+        let call = if private_call {
+            "bindings.call(f, deserializedThis, args)"
+        } else {
+            "f.apply(deserializedThis, args)"
+        };
+        format!(
+            "{receiver} {{\n\
+             function callFunction(f, args) {{\n\
+             const deserializedThis = args.shift();\n\
+             return {call};\n\
+             }}\n\
+             return callFunction({function}, args);\n\
+             }}"
+        )
+    };
+    if private_call {
+        // The trusted call is strict, and the function expression runs as
+        // indirect eval so it cannot capture these private bindings.
+        format!("(function() {{ 'use strict'; return ({body}); }})()")
+    } else {
+        body
+    }
+}
+
+pub(super) fn bidi_local_value_deserializer_source() -> &'static str {
+    "const __deserialize = (value) => {\n\
+     if (value && value.__ariesBidiRemoteReference === true) { return __remoteReferences[value.index]; }\n\
+     if (value && value.__ariesBidiChannelProxy === true) {\n\
+     const proxy = __remoteReferences[value.index];\n\
+     return proxy && typeof proxy.sendMessage === 'function'\n\
+     ? proxy.sendMessage.bind(proxy)\n\
+     : undefined;\n\
+     }\n\
+     if (!value || value.__ariesBidiLocalValue !== true) { return value; }\n\
+     switch (value.type) {\n\
+     case 'undefined': return undefined;\n\
+     case 'null': return null;\n\
+     case 'string':\n\
+     case 'boolean': return value.value;\n\
+     case 'number':\n\
+     if (value.value === 'NaN') { return NaN; }\n\
+     if (value.value === '-0') { return -0; }\n\
+     if (value.value === 'Infinity') { return Infinity; }\n\
+     if (value.value === '-Infinity') { return -Infinity; }\n\
+     return value.value;\n\
+     case 'bigint': return BigInt(value.value);\n\
+     case 'date': return new Date(value.value);\n\
+     case 'regexp': return new RegExp(value.value.pattern, value.value.flags || '');\n\
+     case 'array': return value.value.map(__deserialize);\n\
+     case 'object': return Object.fromEntries(value.value.map(([key, item]) => [key, __deserialize(item)]));\n\
+     case 'map': return new Map(value.value.map(([key, item]) => [__deserialize(key), __deserialize(item)]));\n\
+     case 'set': return new Set(value.value.map(__deserialize));\n\
+     case 'channel': return typeof __ariesCreateBidiChannelDelegate === 'function'\n\
+     ? __ariesCreateBidiChannelDelegate(value.value)\n\
+     : undefined;\n\
+     default: return value.value;\n\
+     }\n\
+     };"
+}
+
+pub(super) fn bidi_script_message_ownership_from_str(
+    value: Option<&str>,
+) -> Result<DevToolsResultOwnership, InvalidBidiChannelArgument> {
+    match value {
+        None => Ok(DevToolsResultOwnership::None),
+        Some("root") => Ok(DevToolsResultOwnership::Root),
+        Some("none") => Ok(DevToolsResultOwnership::None),
+        Some(_) => Err(InvalidBidiChannelArgument),
+    }
+}
+
+pub(super) fn devtools_call_function_arguments(
+    command: &DevToolsCallFunctionCommand,
+) -> Vec<Value> {
+    command
+        .this_parameter
+        .iter()
+        .cloned()
+        .chain(command.arguments.iter().cloned())
+        .collect()
+}
+
+pub(super) fn devtools_call_function_cdp_arguments(
+    command: &DevToolsCallFunctionCommand,
+    deserialize_bidi_local_values: bool,
+) -> Vec<Value> {
+    let arguments = devtools_call_function_arguments(command);
+    if !deserialize_bidi_local_values {
+        return arguments
+            .into_iter()
+            .map(cdp_call_argument_from_devtools_argument)
+            .collect();
+    }
+
+    let mut remote_object_ids = Vec::new();
+    let mut context = BidiLocalValueDescriptorContext {
+        remote_object_ids: &mut remote_object_ids,
+        preload_channel_handoffs: None,
+        preload_channel_error: None,
+    };
+    let mut cdp_arguments = arguments
+        .into_iter()
+        .map(|argument| {
+            let descriptor =
+                bidi_local_value_descriptor_from_devtools_argument(&argument, &mut context)
+                    .or_else(|| cdp_value_from_devtools_argument(&argument))
+                    .or_else(|| {
+                        argument
+                            .as_object()
+                            .and_then(|map| map.get("value"))
+                            .cloned()
+                    })
+                    .unwrap_or(argument);
+            json!({ "value": descriptor })
+        })
+        .collect::<Vec<_>>();
+    drop(context);
+    cdp_arguments.extend(
+        remote_object_ids
+            .into_iter()
+            .map(|object_id| json!({ "objectId": object_id })),
+    );
+    cdp_arguments
+}
+
+pub(super) fn devtools_call_function_deserializes_bidi_local_values(
+    command: &DevToolsCallFunctionCommand,
+) -> bool {
+    matches!(command.context.protocol, FrontendProtocol::WebDriverBidi)
+        && command
+            .this_parameter
+            .iter()
+            .chain(command.arguments.iter())
+            .any(bidi_local_value_needs_js_deserialization)
+}
+
+pub(super) fn bidi_local_value_needs_js_deserialization(argument: &Value) -> bool {
+    bidi_local_value_needs_js_deserialization_nested(argument, false)
+}
+
+pub(super) fn bidi_local_value_needs_js_deserialization_nested(
+    argument: &Value,
+    nested: bool,
+) -> bool {
+    let Some(map) = argument.as_object() else {
+        return false;
+    };
+    if map.get("__ariesBidiChannelProxy").and_then(Value::as_bool) == Some(true) {
+        return true;
+    }
+    if bidi_remote_reference_object_id(map).is_some() {
+        return nested;
+    }
+    match map.get("type").and_then(Value::as_str) {
+        Some("date" | "map" | "regexp" | "set") => true,
+        Some("channel") => true,
+        Some("bigint") => nested,
+        Some("number") => {
+            nested
+                && map
+                    .get("value")
+                    .and_then(Value::as_str)
+                    .is_some_and(is_bidi_unserializable_number)
+        }
+        Some("array") => map
+            .get("value")
+            .and_then(Value::as_array)
+            .is_some_and(|values| {
+                values
+                    .iter()
+                    .any(|value| bidi_local_value_needs_js_deserialization_nested(value, true))
+            }),
+        Some("object") => map
+            .get("value")
+            .and_then(Value::as_array)
+            .is_some_and(|entries| {
+                entries.iter().any(|entry| {
+                    entry
+                        .as_array()
+                        .and_then(|pair| pair.get(1))
+                        .is_some_and(|value| {
+                            bidi_local_value_needs_js_deserialization_nested(value, true)
+                        })
+                })
+            }),
+        _ => false,
+    }
+}
+
+fn apply_devtools_script_request_options(
+    params: &mut Value,
+    user_gesture: bool,
+    file_prompt_handler: Option<&str>,
+    serialization_options: Option<&DevToolsSerializationOptions>,
+    uses_bidi_serialization: bool,
+) {
+    if user_gesture {
+        params["userGesture"] = Value::Bool(true);
+    }
+    if let Some(handler) = file_prompt_handler {
+        params[WEBDRIVER_BIDI_FILE_PROMPT_HANDLER_PARAM] = Value::String(handler.to_owned());
+    }
+    if let Some(options) = serialization_options {
+        params["serializationOptions"] = devtools_deep_serialization_options_json(options);
+    } else if uses_bidi_serialization {
+        params["serializationOptions"] = json!({ "serialization": "deep" });
+    }
+}
+
+pub(super) fn devtools_result_ownership_returns_by_value(
+    ownership: DevToolsResultOwnership,
+    preserve_remote_metadata: bool,
+) -> bool {
+    !preserve_remote_metadata && !matches!(ownership, DevToolsResultOwnership::Root)
+}
+
+pub(super) fn cdp_call_argument_from_devtools_argument(argument: Value) -> Value {
+    let Some(map) = argument.as_object() else {
+        return json!({ "value": argument });
+    };
+    if let Some(object_id) = bidi_remote_reference_object_id(map) {
+        return json!({ "objectId": object_id });
+    }
+    if map.get("type").and_then(Value::as_str) == Some("number")
+        && let Some(unserializable_value) = map.get("value").and_then(Value::as_str)
+        && is_bidi_unserializable_number(unserializable_value)
+    {
+        return json!({ "unserializableValue": unserializable_value });
+    }
+    if map.get("type").and_then(Value::as_str) == Some("bigint")
+        && let Some(value) = map.get("value").and_then(Value::as_str)
+    {
+        let unserializable_value = if value.ends_with('n') {
+            value.to_owned()
+        } else {
+            format!("{value}n")
+        };
+        return json!({ "unserializableValue": unserializable_value });
+    }
+    if let Some(value) = cdp_value_from_devtools_argument(&argument) {
+        return json!({ "value": value });
+    }
+    if let Some(value) = map.get("value") {
+        return json!({ "value": value.clone() });
+    }
+    if map.get("type").and_then(Value::as_str) == Some("null") {
+        return json!({ "value": null });
+    }
+    argument
+}
+
+pub(super) fn is_bidi_unserializable_number(value: &str) -> bool {
+    matches!(value, "NaN" | "-0" | "Infinity" | "-Infinity")
+}
+
+pub(super) fn bidi_remote_reference_object_id(
+    map: &serde_json::Map<String, Value>,
+) -> Option<&str> {
+    map.get("sharedId")
+        .or_else(|| map.get("handle"))
+        .and_then(Value::as_str)
+}
+
+pub(super) fn bidi_local_value_descriptor_from_devtools_argument(
+    argument: &Value,
+    context: &mut BidiLocalValueDescriptorContext<'_>,
+) -> Option<Value> {
+    let Some(map) = argument.as_object() else {
+        return Some(argument.clone());
+    };
+    if map.get("__ariesBidiChannelProxy").and_then(Value::as_bool) == Some(true) {
+        let object_id = map.get("handle")?.as_str()?;
+        let index = context.remote_object_ids.len();
+        context.remote_object_ids.push(object_id.to_owned());
+        return Some(json!({
+            "__ariesBidiChannelProxy": true,
+            "index": index,
+        }));
+    }
+    if let Some(object_id) = bidi_remote_reference_object_id(map) {
+        let index = context.remote_object_ids.len();
+        context.remote_object_ids.push(object_id.to_owned());
+        return Some(json!({
+            "__ariesBidiRemoteReference": true,
+            "index": index,
+        }));
+    }
+    let type_name = map.get("type").and_then(Value::as_str)?;
+    let descriptor_value = match type_name {
+        "undefined" | "null" => Value::Null,
+        "array" | "set" => Value::Array(
+            map.get("value")?
+                .as_array()?
+                .iter()
+                .map(|value| bidi_local_value_descriptor_from_devtools_argument(value, context))
+                .collect::<Option<Vec<_>>>()?,
+        ),
+        "object" => {
+            let mut entries = Vec::new();
+            for entry in map.get("value")?.as_array()? {
+                let pair = entry.as_array()?;
+                let [key, value] = pair.as_slice() else {
+                    return None;
+                };
+                entries.push(json!([
+                    key.as_str()?,
+                    bidi_local_value_descriptor_from_devtools_argument(value, context)?
+                ]));
+            }
+            Value::Array(entries)
+        }
+        "map" => {
+            let mut entries = Vec::new();
+            for entry in map.get("value")?.as_array()? {
+                let pair = entry.as_array()?;
+                let [key, value] = pair.as_slice() else {
+                    return None;
+                };
+                let key = key
+                    .as_str()
+                    .map(Value::from)
+                    .or_else(|| bidi_local_value_descriptor_from_devtools_argument(key, context))?;
+                entries.push(json!([
+                    key,
+                    bidi_local_value_descriptor_from_devtools_argument(value, context)?
+                ]));
+            }
+            Value::Array(entries)
+        }
+        "regexp" => {
+            let regexp = map.get("value")?.as_object()?;
+            json!({
+                "pattern": regexp.get("pattern")?.as_str()?,
+                "flags": regexp.get("flags").and_then(Value::as_str).unwrap_or_default(),
+            })
+        }
+        "channel" => {
+            let channel = map.get("value")?.as_object()?;
+            let mut descriptor = serde_json::Map::new();
+            descriptor.insert(
+                "channel".to_owned(),
+                json!(channel.get("channel")?.as_str()?),
+            );
+            if let Some(ownership) = channel.get("ownership").and_then(Value::as_str) {
+                descriptor.insert("ownership".to_owned(), json!(ownership));
+            }
+            if let Some(serialization_options) = channel.get("serializationOptions") {
+                descriptor.insert(
+                    "serializationOptions".to_owned(),
+                    serialization_options.clone(),
+                );
+            }
+            if let Some(handoffs) = context.preload_channel_handoffs.as_deref_mut() {
+                let handoff = match new_bidi_preload_channel_handoff(channel) {
+                    Ok(handoff) => handoff,
+                    Err(message) => {
+                        context.preload_channel_error = Some(message);
+                        return None;
+                    }
+                };
+                descriptor.insert("handoffId".to_owned(), json!(handoff.handoff_id));
+                descriptor.insert("handoffToken".to_owned(), json!(handoff.token));
+                handoffs.push(handoff);
+            }
+            Value::Object(descriptor)
+        }
+        "string" | "number" | "boolean" | "bigint" | "date" => map.get("value")?.clone(),
+        _ => return None,
+    };
+    Some(json!({
+        "__ariesBidiLocalValue": true,
+        "type": type_name,
+        "value": descriptor_value,
+    }))
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("NoDefaultExecutionContext")]
+struct MissingDefaultRuntimeContext;

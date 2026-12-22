@@ -1,0 +1,21 @@
+[package]
+license.workspace = true
+name = "aries-cookie-db"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+aries-cookie-jar = { path = "../aries-cookie-jar" }
+aries-sqlite = { path = "../../storage/aries-sqlite" }
+parking_lot = "0.12.5"
+rusqlite = { version = "0.40.2", features = ["bundled"] }
+time = "0.3"
+tracing = "0.1.41"
+
+[dev-dependencies]
+aries-cookie-jar = { path = "../aries-cookie-jar", features = ["test-support"] }
+tempfile = "3.23.0"
+url = "2.5.7"
+
+[lints]
+workspace = true

@@ -1,0 +1,1 @@
+import{t as e}from"./messages~OnboardingApp~AriesPage-C0ZObcal.js";var t=((t={},n={})=>(n.locale??e(),`Time settings`)),n=((t={},n={})=>(n.locale??e(),`This week`)),r=((t={},n={})=>(n.locale??e(),`Today`));export{n,t as r,r as t};

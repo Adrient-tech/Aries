@@ -1,0 +1,728 @@
+use std::collections::HashMap;
+
+#[cfg(feature = "devtools")]
+use aries_layout::RetainedLayoutWorld;
+use aries_layout::{
+    DocumentLayoutServices, FrozenLayoutTree, LayoutError, LayoutPoint, LayoutViewport,
+};
+
+use super::layout_snapshot::LatestLayoutTreeCache;
+use super::realtime_layout::AheadLayoutState;
+#[cfg(feature = "devtools")]
+use super::paint_worker::PaintWorkerState;
+#[cfg(feature = "devtools")]
+use super::layout_snapshot::PublishedFrameGeometry;
+use crate::{
+    css_resource_urls::{CompletedStylesheetWebFont, StylesheetLoadBlockingResource},
+    document_runtime::DomHandle,
+    layout_renderer::DocumentLayout,
+    script_vm::web_fonts::{
+        DocumentWebFontCompletion, DocumentWebFontState, PreparedStylesheetResourceLoad,
+    },
+    style_engine::{StyleViewport, StylesheetResourceGeneration, AriesStyleStyleEnvironment},
+};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct InferredFrameStyleViewportCacheKey {
+    pub(super) dom_version: u64,
+    pub(super) parent_style_epoch: u64,
+    pub(super) parent_viewport: StyleViewport,
+    pub(super) environment: AriesStyleStyleEnvironment,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CachedInferredFrameStyleViewport {
+    key: InferredFrameStyleViewportCacheKey,
+    viewport: StyleViewport,
+}
+
+/// Layout-facing state whose lifetime is bounded by exactly one main Document.
+///
+/// `ScriptVm` outlives `document.open()`, so the main-document owner
+/// transition replaces this value explicitly. The frozen publication composes
+/// geometry from the main and embedded Documents. Working worlds are indexed
+/// by their exact Document owners, and text services are scoped by Document.
+#[derive(Default)]
+pub(super) struct DocumentLayoutState {
+    web_fonts: DocumentWebFontState,
+    // Allocated only when a child has enabled font resource work. The existing
+    // child Parley service remains the sole owner of its registered fonts.
+    #[expect(
+        clippy::box_collection,
+        reason = "Keep the per-Page field pointer-sized when child font loading is unused"
+    )]
+    embedded_web_fonts: Option<Box<HashMap<DomHandle, DocumentWebFontState>>>,
+    visual_state_generation: u64,
+    pub(super) latest_layout: LatestLayoutTreeCache,
+    /// The layout thread and the layout it is measuring ahead of demand.
+    /// While a job runs it owns the main Document's font services; every
+    /// access to them joins the job first (`join_ahead_layout`).
+    pub(super) ahead: AheadLayoutState,
+    /// Hands animation-only frames to the `aries-paint` thread. While a job
+    /// runs, the retained world lives in the job, not in `latest_layout`.
+    #[cfg(feature = "devtools")]
+    pub(super) paint_worker: PaintWorkerState,
+    /// Last used content viewport published by each live iframe owner's
+    /// parent layout. the reference engine keeps the equivalent size on LocalFrameView; it is
+    /// separate from the single latest-tree slot because a later fresh layout
+    /// may replace that slot while the frame view remains live.
+    frame_viewports: HashMap<DomHandle, LayoutViewport>,
+    /// Authored-size fallback used before parent layout publishes an exact
+    /// iframe content viewport. The dependency key makes clean style reads
+    /// cheap without turning this into independently valid layout state.
+    inferred_frame_style_viewports: HashMap<DomHandle, CachedInferredFrameStyleViewport>,
+    #[cfg(test)]
+    inferred_frame_style_viewport_cache_hits: u64,
+    #[cfg(test)]
+    inferred_frame_style_viewport_cache_misses: u64,
+}
+
+impl DocumentLayoutState {
+    /// Both conditions are required: a request can own a slot before its
+    /// stylesheet generation is published, while an empty published manifest
+    /// still records reconciliation state that later mutations must advance.
+    pub(super) fn web_font_sidecar_is_pristine(
+        &self,
+        document: DomHandle,
+        main_document: DomHandle,
+    ) -> bool {
+        self.web_fonts_for_document(document, main_document)
+            .is_none_or(DocumentWebFontState::is_pristine)
+    }
+
+    pub(super) fn web_font_resources_are_current(
+        &self,
+        document: DomHandle,
+        main_document: DomHandle,
+        generation: StylesheetResourceGeneration,
+    ) -> bool {
+        self.web_fonts_for_document(document, main_document)
+            .is_some_and(|fonts| fonts.resources_are_current(generation))
+    }
+
+    pub(super) fn publish_web_font_resource_generation(
+        &mut self,
+        document: DomHandle,
+        main_document: DomHandle,
+        generation: StylesheetResourceGeneration,
+    ) {
+        let fonts = if document == main_document {
+            &mut self.web_fonts
+        } else {
+            self.embedded_web_fonts
+                .get_or_insert_with(Default::default)
+                .entry(document)
+                .or_default()
+        };
+        // An empty manifest needs a revision, but no text/layout service.
+        fonts.publish_resource_generation(generation);
+    }
+
+    fn web_fonts_for_document(
+        &self,
+        document: DomHandle,
+        main_document: DomHandle,
+    ) -> Option<&DocumentWebFontState> {
+        if document == main_document {
+            Some(&self.web_fonts)
+        } else {
+            self.embedded_web_fonts.as_ref()?.get(&document)
+        }
+    }
+
+    fn with_web_fonts_for_document<T>(
+        &mut self,
+        document: DomHandle,
+        main_document: DomHandle,
+        consume: impl FnOnce(&mut DocumentWebFontState, &mut DocumentLayoutServices) -> T,
+    ) -> T {
+        // A layout measured ahead of demand may hold this Document's services.
+        self.join_ahead_layout();
+        if document == main_document {
+            return consume(
+                &mut self.web_fonts,
+                self.latest_layout
+                    .main
+                    .services
+                    .get_mut()
+                    .get_or_insert_with(Default::default),
+            );
+        }
+        let fonts = self
+            .embedded_web_fonts
+            .get_or_insert_with(Default::default)
+            .entry(document)
+            .or_default();
+        let services = self
+            .latest_layout
+            .embedded
+            .entry(document)
+            .or_default()
+            .services
+            .get_mut()
+            .get_or_insert_with(Default::default);
+        consume(fonts, services)
+    }
+
+    pub(super) fn retire_embedded_document_fonts(&mut self, document: DomHandle) {
+        self.join_ahead_layout();
+        if let Some(fonts) = &mut self.embedded_web_fonts {
+            if fonts.remove(&document).is_some()
+                && let Some(slot) = self.latest_layout.embedded.get_mut(&document)
+            {
+                *slot.services.get_mut() = None;
+            }
+            if fonts.is_empty() {
+                self.embedded_web_fonts = None;
+            }
+        }
+    }
+
+    pub(super) const fn visual_state_generation(&self) -> u64 {
+        self.visual_state_generation
+    }
+
+    pub(super) fn mark_visual_state_dirty(&mut self) {
+        self.visual_state_generation = self.visual_state_generation.saturating_add(1);
+    }
+
+    pub(crate) fn with_services_for_document<T>(
+        &mut self,
+        document: DomHandle,
+        main_document: DomHandle,
+        consume: impl FnOnce(&mut DocumentLayoutServices, &mut HashMap<DomHandle, DocumentLayout>) -> T,
+    ) -> T {
+        // Joined for every Document: the embedded map is lent to nested
+        // passes, and a job may hold any one Document's services.
+        self.join_ahead_layout();
+        if document == main_document {
+            return consume(
+                self.latest_layout
+                    .main
+                    .services
+                    .get_mut()
+                    .get_or_insert_with(Default::default),
+                &mut self.latest_layout.embedded,
+            );
+        }
+
+        // Remove the exact child service while its recursive pass runs so the
+        // same map can lend distinct services to nested documents. Reinsert on
+        // every ordinary Result path; no pointer into the map escapes.
+        let mut services = self
+            .latest_layout
+            .embedded
+            .entry(document)
+            .or_default()
+            .services
+            .get_mut()
+            .take()
+            .unwrap_or_default();
+        let output = consume(&mut services, &mut self.latest_layout.embedded);
+        *self
+            .latest_layout
+            .embedded
+            .entry(document)
+            .or_default()
+            .services
+            .get_mut() = Some(services);
+        output
+    }
+
+    /// Waits for the layout thread's running job and takes the main
+    /// Document's font services back. The measured pass stays parked in
+    /// `ahead` for the next layout demand. Cheap when no job runs.
+    pub(super) fn join_ahead_layout(&mut self) {
+        if let Some((document, services)) = self.ahead.join(true) {
+            self.restore_services(document, services);
+        }
+    }
+
+    /// Takes a Document's font services for a job on the layout thread.
+    pub(super) fn take_services(
+        &mut self,
+        document: DomHandle,
+        main_document: DomHandle,
+    ) -> DocumentLayoutServices {
+        if document == main_document {
+            self.latest_layout.main.services.get_mut().take()
+        } else {
+            self.latest_layout
+                .embedded
+                .entry(document)
+                .or_default()
+                .services
+                .get_mut()
+                .take()
+        }
+        .unwrap_or_default()
+    }
+
+    /// Puts a Document's font services back after a job (or a refused
+    /// dispatch). The slot is empty while a job runs, because every access
+    /// joins first, so this never replaces live services. A child Document
+    /// that was retired meanwhile has no slot left; its services are dropped.
+    pub(super) fn restore_services(
+        &mut self,
+        document: DomHandle,
+        services: Box<DocumentLayoutServices>,
+    ) {
+        if self.latest_layout.is_main_document(document) {
+            *self.latest_layout.main.services.get_mut() = Some(*services);
+        } else if let Some(slot) = self.latest_layout.embedded.get_mut(&document) {
+            *slot.services.get_mut() = Some(*services);
+        }
+    }
+
+    pub(super) fn retain_live_embedded_document_services(
+        &mut self,
+        mut is_live: impl FnMut(DomHandle) -> bool,
+    ) {
+        self.join_ahead_layout();
+        self.latest_layout
+            .embedded
+            .retain(|document, slot| slot.published.is_some() || is_live(*document));
+        if let Some(fonts) = &mut self.embedded_web_fonts {
+            fonts.retain(|document, _| is_live(*document));
+            if fonts.is_empty() {
+                self.embedded_web_fonts = None;
+            }
+        }
+    }
+
+    pub(super) fn layout_resource_revision(&self, document: DomHandle, main: DomHandle) -> u64 {
+        self.document_layout(document, main)
+            .map_or(0, |slot| slot.resource_revision)
+    }
+
+    pub(super) fn document_layout(
+        &self,
+        document: DomHandle,
+        main: DomHandle,
+    ) -> Option<&DocumentLayout> {
+        if document == main {
+            Some(&self.latest_layout.main)
+        } else {
+            self.latest_layout.embedded.get(&document)
+        }
+    }
+
+    pub(super) fn document_layout_mut(
+        &mut self,
+        document: DomHandle,
+        main: DomHandle,
+    ) -> Option<&mut DocumentLayout> {
+        if document == main {
+            Some(&mut self.latest_layout.main)
+        } else {
+            self.latest_layout.embedded.get_mut(&document)
+        }
+    }
+
+    pub(super) fn clear_svg_viewports(&mut self) {
+        self.latest_layout.main.svg_viewports = None;
+        for slot in self.latest_layout.embedded.values_mut() {
+            slot.svg_viewports = None;
+        }
+    }
+
+    pub(super) fn invalidate_document_resources(&mut self, document: DomHandle, main: DomHandle) {
+        let slot = if document == main {
+            &mut self.latest_layout.main
+        } else {
+            self.latest_layout.embedded.entry(document).or_default()
+        };
+        slot.resource_revision = slot.resource_revision.saturating_add(1);
+    }
+
+    pub(super) fn latest_layout(
+        &self,
+        document: DomHandle,
+    ) -> Option<&FrozenLayoutTree<DomHandle>> {
+        self.latest_layout.get(document)
+    }
+
+    pub(super) fn append_svg_geometry(
+        &mut self,
+        document: DomHandle,
+        root: DomHandle,
+        scenes: crate::layout_renderer::SvgGeometry,
+    ) -> Result<(), LayoutError> {
+        self.latest_layout
+            .append_svg_geometry(document, root, scenes)
+    }
+
+    #[cfg(feature = "devtools")]
+    pub(super) fn frame_geometry(&self) -> Option<&std::rc::Rc<PublishedFrameGeometry>> {
+        self.latest_layout.frame_geometry()
+    }
+
+    #[cfg(feature = "devtools")]
+    pub(super) fn discard_screen_paint(&mut self) {
+        self.latest_layout.discard_paint();
+    }
+
+    /// `Some(true)` when the published layout gave `element` a box with
+    /// fixed-length width and height (see `has_fixed_length_size`).
+    pub(super) fn element_has_fixed_length_size(
+        &self,
+        document: DomHandle,
+        element: DomHandle,
+    ) -> Option<bool> {
+        self.latest_layout
+            .member(document)?
+            .work
+            .as_deref()?
+            .source_has_fixed_length_size(element)
+    }
+
+    /// The `dynamic-range-limit` keyword of `element` in the published layout.
+    pub(super) fn element_dynamic_range_limit(
+        &self,
+        document: DomHandle,
+        element: DomHandle,
+    ) -> Option<&'static str> {
+        self.latest_layout
+            .member(document)?
+            .work
+            .as_deref()?
+            .source_dynamic_range_limit(element)
+    }
+
+    /// Sources in the published layout of `document` that use `family`.
+    /// `None` when no retained world is available (a layout job holds it, or
+    /// nothing was laid out yet): the caller must relayout the document.
+    pub(super) fn font_family_layout_targets(
+        &self,
+        document: DomHandle,
+        family: &str,
+    ) -> Option<Vec<DomHandle>> {
+        Some(
+            self.latest_layout
+                .member(document)?
+                .work
+                .as_deref()?
+                .sources_using_font_family(family),
+        )
+    }
+
+    pub(super) fn discard_full_screen_paint(&mut self) {
+        self.latest_layout.discard_full_paint();
+    }
+
+    #[cfg(feature = "devtools")]
+    pub(super) fn retained_screen_paint(
+        &self,
+        document: DomHandle,
+    ) -> Option<(
+        &FrozenLayoutTree<DomHandle>,
+        &RetainedLayoutWorld<DomHandle>,
+    )> {
+        let member = self.latest_layout.member(document)?;
+        let retained = member.work.as_deref()?;
+        if !retained.has_paint() {
+            return None;
+        }
+        Some((&member.tree, retained))
+    }
+
+    pub(super) fn update_repaint_styles(
+        &mut self,
+        styles: Vec<(
+            DomHandle,
+            style::servo_arc::Arc<style::properties::ComputedValues>,
+        )>,
+    ) -> bool {
+        self.latest_layout
+            .main_mut()
+            .and_then(|member| member.work.as_deref_mut())
+            .is_some_and(|retained| retained.update_repaint_styles(styles))
+    }
+
+    /// Re-solve only these inline SVG roots at the next screen paint.
+    pub(super) fn refresh_inline_svgs(&mut self, roots: &[DomHandle]) -> bool {
+        let Some(member) = self.latest_layout.main_mut() else {
+            return false;
+        };
+        let Some(work) = member.work.as_deref_mut() else {
+            return false;
+        };
+        if !work.refresh_inline_svgs(std::sync::Arc::make_mut(&mut member.tree), roots) {
+            return false;
+        }
+        // Retained paint stays; the screen paint asks for the SVG image
+        // again and finds its cache entry gone.
+        self.mark_visual_state_dirty();
+        true
+    }
+
+    pub(super) fn update_screen_style_projection(
+        &mut self,
+        styles: Vec<(
+            DomHandle,
+            style::servo_arc::Arc<style::properties::ComputedValues>,
+        )>,
+        pseudo_styles: Vec<(
+            DomHandle,
+            aries_layout::LayoutPseudo,
+            style::servo_arc::Arc<style::properties::ComputedValues>,
+        )>,
+        scroll_offset: impl Fn(DomHandle) -> LayoutPoint,
+    ) -> bool {
+        let Some(member) = self.latest_layout.main_mut() else {
+            return false;
+        };
+        let Some(tree) = member
+            .work
+            .as_mut()
+            .and_then(|work| {
+                work.project_screen_styles(&member.tree, styles, pseudo_styles, scroll_offset)
+            })
+        else {
+            return false;
+        };
+        self.latest_layout.replace_projection(tree);
+        self.mark_visual_state_dirty();
+        true
+    }
+
+    pub(super) fn has_reusable_layout(&self) -> bool {
+        // A running paint job only starts from a reusable world and returns it.
+        #[cfg(feature = "devtools")]
+        if self.paint_worker.is_in_flight() {
+            return true;
+        }
+        self.latest_layout
+            .main()
+            .and_then(|member| member.work.as_deref())
+            .is_some_and(|work| work.can_reuse_layout())
+    }
+
+    #[cfg(all(test, feature = "devtools"))]
+    pub(super) fn has_retained_paint_for_test(&self) -> bool {
+        self.latest_layout
+            .main()
+            .and_then(|member| member.work.as_deref())
+            .is_some_and(|retained| retained.has_full_paint())
+    }
+
+    pub(super) fn clear_latest_layout(&mut self) {
+        // A result measured from the cleared publication cannot be used.
+        self.join_ahead_layout();
+        self.ahead.discard_done();
+        self.clear_svg_viewports();
+        self.latest_layout.clear();
+        self.mark_visual_state_dirty();
+    }
+
+    pub(super) fn frame_viewport(&self, frame: DomHandle) -> Option<LayoutViewport> {
+        self.frame_viewports.get(&frame).copied()
+    }
+
+    pub(super) fn retire_frame_viewport(&mut self, frame: DomHandle) {
+        self.frame_viewports.remove(&frame);
+        self.inferred_frame_style_viewports.remove(&frame);
+    }
+
+    pub(super) fn inferred_frame_style_viewport(
+        &mut self,
+        frame: DomHandle,
+        key: InferredFrameStyleViewportCacheKey,
+    ) -> Option<StyleViewport> {
+        let viewport = self
+            .inferred_frame_style_viewports
+            .get(&frame)
+            .filter(|cached| cached.key == key)
+            .map(|cached| cached.viewport);
+        #[cfg(test)]
+        if viewport.is_some() {
+            self.inferred_frame_style_viewport_cache_hits = self
+                .inferred_frame_style_viewport_cache_hits
+                .saturating_add(1);
+        } else {
+            self.inferred_frame_style_viewport_cache_misses = self
+                .inferred_frame_style_viewport_cache_misses
+                .saturating_add(1);
+        }
+        viewport
+    }
+
+    pub(super) fn publish_inferred_frame_style_viewport(
+        &mut self,
+        frame: DomHandle,
+        key: InferredFrameStyleViewportCacheKey,
+        viewport: StyleViewport,
+    ) {
+        self.inferred_frame_style_viewports
+            .insert(frame, CachedInferredFrameStyleViewport { key, viewport });
+    }
+
+    pub(super) fn update_frame_viewports(
+        &mut self,
+        updates: impl IntoIterator<Item = (DomHandle, Option<LayoutViewport>)>,
+    ) -> bool {
+        let mut changed = false;
+        for (frame, viewport) in updates {
+            match viewport {
+                Some(viewport) => {
+                    if self.frame_viewports.get(&frame) != Some(&viewport) {
+                        self.frame_viewports.insert(frame, viewport);
+                        changed = true;
+                    }
+                }
+                None => {
+                    changed |= self.frame_viewports.remove(&frame).is_some();
+                }
+            }
+        }
+        changed
+    }
+
+    pub(super) fn retain_live_frame_viewports(
+        &mut self,
+        mut is_live: impl FnMut(DomHandle) -> bool,
+    ) {
+        self.frame_viewports.retain(|frame, _| is_live(*frame));
+        self.inferred_frame_style_viewports
+            .retain(|frame, _| is_live(*frame));
+    }
+
+    #[cfg(test)]
+    pub(super) fn inferred_frame_style_viewport_cache_observability(&self) -> (u64, u64, usize) {
+        (
+            self.inferred_frame_style_viewport_cache_hits,
+            self.inferred_frame_style_viewport_cache_misses,
+            self.inferred_frame_style_viewports.len(),
+        )
+    }
+
+    #[cfg(test)]
+    pub(super) fn latest_layout_observability(
+        &self,
+    ) -> Option<(DomHandle, aries_layout::LayoutTreeRetentionMetrics)> {
+        self.latest_layout.observability()
+    }
+
+    pub(super) fn retain_active_slots<'a>(
+        &mut self,
+        document: DomHandle,
+        main_document: DomHandle,
+        resources: impl IntoIterator<Item = &'a StylesheetLoadBlockingResource>,
+    ) -> bool {
+        self.join_ahead_layout();
+        if document == main_document {
+            return self.web_fonts.retain_active_slots(
+                resources,
+                self.latest_layout
+                    .main
+                    .services
+                    .get_mut()
+                    .get_or_insert_with(Default::default),
+            );
+        }
+        let mut resources = resources.into_iter().peekable();
+        if resources.peek().is_some() {
+            return self.with_web_fonts_for_document(document, main_document, |fonts, services| {
+                fonts.retain_active_slots(resources, services)
+            });
+        }
+        if let Some(fonts) = self
+            .embedded_web_fonts
+            .as_mut()
+            .and_then(|fonts| fonts.get_mut(&document))
+            && let Some(services) = self
+                .latest_layout
+                .embedded
+                .get_mut(&document)
+                .and_then(|slot| slot.services.get_mut().as_mut())
+        {
+            return fonts.retain_active_slots(resources, services);
+        }
+        false
+    }
+
+    pub(super) fn admit(
+        &mut self,
+        document: DomHandle,
+        main_document: DomHandle,
+        resource: StylesheetLoadBlockingResource,
+    ) -> PreparedStylesheetResourceLoad {
+        // Ready faces are revisited by read-only font projections.
+        self.with_web_fonts_for_document(document, main_document, |fonts, services| {
+            fonts.admit(resource, services)
+        })
+    }
+
+    pub(super) fn observe_font(
+        &mut self,
+        document: DomHandle,
+        main_document: DomHandle,
+        font: &crate::css_resource_urls::StylesheetWebFont,
+    ) -> crate::font_loading::FontFaceLoad {
+        let fonts = if document == main_document {
+            &mut self.web_fonts
+        } else {
+            self.embedded_web_fonts
+                .get_or_insert_with(Default::default)
+                .entry(document)
+                .or_default()
+        };
+        fonts.observe(font)
+    }
+
+    pub(super) fn complete(
+        &mut self,
+        document: DomHandle,
+        main_document: DomHandle,
+        terminal: CompletedStylesheetWebFont,
+    ) -> DocumentWebFontCompletion {
+        // A stale completion must not recreate an already-retired sidecar.
+        if self
+            .web_fonts_for_document(document, main_document)
+            .is_none()
+        {
+            return DocumentWebFontCompletion::Stale;
+        }
+        let completion =
+            self.with_web_fonts_for_document(document, main_document, |fonts, services| {
+                fonts.complete(terminal, services)
+            });
+        if !matches!(&completion, DocumentWebFontCompletion::Stale) {
+            self.mark_visual_state_dirty();
+        }
+        completion
+    }
+
+    /// W14 font-display: whether the block-period set changed since last asked.
+    pub(super) fn take_font_block_dirty(
+        &self,
+        document: DomHandle,
+        main_document: DomHandle,
+    ) -> bool {
+        self.web_fonts_for_document(document, main_document)
+            .is_some_and(DocumentWebFontState::take_block_dirty)
+    }
+
+    pub(super) fn web_fonts_have_pending_requests(
+        &self,
+        document: DomHandle,
+        main_document: DomHandle,
+    ) -> bool {
+        self.web_fonts_for_document(document, main_document)
+            .is_some_and(DocumentWebFontState::has_pending_requests)
+    }
+
+    #[cfg(test)]
+    pub(super) fn web_font_counts(&self) -> (usize, usize, usize) {
+        (
+            self.web_fonts.slot_count(),
+            self.web_fonts.ready_slot_count(),
+            self.latest_layout
+                .main
+                .services
+                .borrow()
+                .as_ref()
+                .map_or(0, DocumentLayoutServices::web_font_count),
+        )
+    }
+}

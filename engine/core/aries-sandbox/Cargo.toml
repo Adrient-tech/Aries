@@ -1,0 +1,14 @@
+[package]
+license.workspace = true
+name = "aries-sandbox"
+version = "0.1.0"
+edition = "2024"
+description = "Linux process sandbox for Aries: Landlock filesystem rules and a seccomp syscall filter."
+
+# Raw Linux syscalls through libc. No landlock/seccompiler crates, so nothing
+# new enters the dependency tree besides libc (already used by aries-process-signal).
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
+[lints]
+workspace = true

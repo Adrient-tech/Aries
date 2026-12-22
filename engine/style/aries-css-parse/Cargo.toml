@@ -1,0 +1,17 @@
+[package]
+license.workspace = true
+name = "aries-css-parse"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+unicode-case-mapping = "1.0"
+cssparser = "0.38"
+euclid = "0.22"
+aries_style = { workspace = true }
+aries_style_static_prefs = { workspace = true }
+style_traits = { package = "aries_style_traits", path = "../../../vendor/aries-style/style_traits" }
+url = "2"
+
+[lints]
+workspace = true

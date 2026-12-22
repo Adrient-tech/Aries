@@ -1,0 +1,16 @@
+[package]
+license.workspace = true
+name = "aries-web-mime"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+aries-header-field = { path = "../aries-header-field" }
+content_disposition = "0.4.0"
+data-url = "0.3.2"
+http = "1"
+mime = "0.3"
+aries-content-type = { path = "../aries-content-type" }
+
+[lints]
+workspace = true

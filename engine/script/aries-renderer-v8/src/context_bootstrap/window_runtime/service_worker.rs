@@ -1,0 +1,2792 @@
+use super::*;
+mod objects;
+use crate::context_bootstrap::navigator_runtime::{
+    SERVICE_WORKER_OWNER_TOKEN_SLOT, service_worker_container_for_client,
+    service_worker_owner_token_value,
+};
+use crate::document_runtime::DomHandle;
+use crate::native_bridge::OwnerDispatchScope;
+use crate::service_worker_runtime::{
+    ServiceWorkerClientUrlError, ServiceWorkerNavigationPreloadState,
+    ServiceWorkerNavigationPreloadStateError, ServiceWorkerObjectInfo,
+    ServiceWorkerRegistrationError, ServiceWorkerRegistrationId,
+    ServiceWorkerRegistrationObjectInfo, ServiceWorkerRegistrationSnapshot,
+    ServiceWorkerVersionLifecycleState, ServiceWorkerVersionSnapshot,
+    resolve_service_worker_script_url, service_worker_scope_url,
+};
+use crate::types::ServiceWorkerRegistrationResult;
+use crate::util::{get_private_object, get_private_value, set_private_value};
+use crate::web_api_interfaces;
+use crate::webidl;
+use aries_webapi::events::fallback::PlainEventDeclaration;
+use aries_webapi::worker_options::service_worker::ServiceWorkerRegistrationOptions;
+use aries_webapi_declare::{WebApiObject, WebApiObjectDeclaration};
+use objects::{Binding, Registration, RegistrationAttributes, Worker};
+pub(crate) use objects::{
+    PublishedWorker as PublishedServiceWorker, WindowObjects as ServiceWorkerWindowObjects,
+};
+use std::rc::Rc;
+
+const SERVICE_WORKER_REGISTRATION_SCOPE_SLOT: &str = "__ariesServiceWorkerRegistrationScope";
+const SERVICE_WORKER_REGISTRATION_ID_SLOT: &str = "__ariesServiceWorkerRegistrationId";
+const SERVICE_WORKER_REGISTRATION_CONTAINER_SLOT: &str = "__ariesServiceWorkerRegistrationContainer";
+const SERVICE_WORKER_SYNC_MANAGER_SCOPE_SLOT: &str = "__ariesServiceWorkerSyncManagerScope";
+const SERVICE_WORKER_PERIODIC_SYNC_MANAGER_SCOPE_SLOT: &str =
+    "__ariesServiceWorkerPeriodicSyncManagerScope";
+const SERVICE_WORKER_PUSH_MANAGER_SCOPE_SLOT: &str = "__ariesServiceWorkerPushManagerScope";
+const SERVICE_WORKER_PUSH_SUBSCRIPTION_SCOPE_SLOT: &str =
+    "__ariesServiceWorkerPushSubscriptionScope";
+const SERVICE_WORKER_NAVIGATION_PRELOAD_MANAGER_SCOPE_SLOT: &str =
+    "__ariesServiceWorkerNavigationPreloadManagerScope";
+const SERVICE_WORKER_WORKER_VERSION_ID_SLOT: &str = "__ariesServiceWorkerVersionId";
+const SERVICE_WORKER_CONTAINER_ONMESSAGE_SLOT: &str = "__ariesServiceWorkerContainerOnmessage";
+const SERVICE_WORKER_CONTAINER_ONMESSAGEERROR_SLOT: &str =
+    "__ariesServiceWorkerContainerOnmessageerror";
+const SERVICE_WORKER_CONTAINER_ONCONTROLLERCHANGE_SLOT: &str =
+    "__ariesServiceWorkerContainerOncontrollerchange";
+const SERVICE_WORKER_ACTIVE_VIEWS_SLOT: &str = "__ariesServiceWorkerActiveViews";
+const SERVICE_WORKER_CONTAINER_READY_RESOLVER_SLOT: &str =
+    "__ariesServiceWorkerContainerReadyResolver";
+
+#[derive(WebApiObject)]
+#[webapi(interface = web_api_interfaces::ServiceWorkerRegistration)]
+struct ServiceWorkerRegistrationObjectDeclaration<'scope> {
+    #[webapi(
+        accessor_property = "onupdatefound",
+        getter = simple_event_target_handler_getter_callback,
+        setter = simple_event_target_handler_setter_callback,
+        data = v8str(scope, "onupdatefound"),
+        setter_data = v8str(scope, "onupdatefound"),
+        enumerable
+    )]
+    onupdatefound: (),
+
+    #[webapi(data_property, readonly)]
+    scope: String,
+
+    #[webapi(accessor_property = "updateViaCache", getter = service_worker_update_via_cache_getter_callback)]
+    update_via_cache: (),
+
+    #[webapi(accessor_property, getter = service_worker_registration_installing_getter_callback)]
+    installing: (),
+
+    #[webapi(accessor_property, getter = service_worker_registration_waiting_getter_callback)]
+    waiting: (),
+
+    #[webapi(accessor_property, getter = service_worker_registration_active_getter_callback)]
+    active: (),
+
+    #[webapi(
+        method,
+        returns_promise,
+        receiver = web_api_interfaces::ServiceWorkerRegistration::is_instance,
+        callback = navigator_service_worker_update_callback,
+        length = 0
+    )]
+    update: (),
+
+    #[webapi(method, callback = navigator_service_worker_unregister_callback, length = 0)]
+    unregister: (),
+
+    #[webapi(
+        method = "showNotification",
+        returns_promise,
+        callback = service_worker_registration_show_notification_callback,
+        length = 1
+    )]
+    show_notification: (),
+
+    #[webapi(
+        method = "getNotifications",
+        returns_promise,
+        callback = service_worker_registration_get_notifications_callback,
+        length = 0
+    )]
+    get_notifications: (),
+
+    #[webapi(data_property, readonly)]
+    sync: Option<v8::Local<'scope, v8::Object>>,
+
+    #[webapi(data_property = "periodicSync", readonly)]
+    periodic_sync: Option<v8::Local<'scope, v8::Object>>,
+
+    #[webapi(data_property = "pushManager", readonly)]
+    push_manager: Option<v8::Local<'scope, v8::Object>>,
+
+    #[webapi(data_property = "navigationPreload", readonly)]
+    navigation_preload: Option<v8::Local<'scope, v8::Object>>,
+}
+
+#[derive(WebApiObject)]
+#[webapi(plain)]
+struct ServiceWorkerNavigationPreloadStateDeclaration {
+    #[webapi(data_property, enumerable)]
+    enabled: bool,
+
+    #[webapi(data_property = "headerValue", enumerable)]
+    header_value: String,
+}
+
+#[derive(WebApiObject)]
+#[webapi(interface = web_api_interfaces::SyncManager)]
+struct ServiceWorkerSyncManagerDeclaration {
+    #[webapi(
+        method = "register",
+        callback = service_worker_sync_manager_register_callback,
+        length = 1
+    )]
+    register: (),
+
+    #[webapi(
+        method = "getTags",
+        callback = service_worker_sync_manager_get_tags_callback,
+        length = 0
+    )]
+    get_tags: (),
+}
+
+#[derive(WebApiObject)]
+#[webapi(interface = web_api_interfaces::PeriodicSyncManager)]
+struct ServiceWorkerPeriodicSyncManagerDeclaration {
+    #[webapi(
+        method = "register",
+        callback = service_worker_periodic_sync_manager_register_callback,
+        length = 1
+    )]
+    register: (),
+
+    #[webapi(
+        method = "getTags",
+        callback = service_worker_periodic_sync_manager_get_tags_callback,
+        length = 0
+    )]
+    get_tags: (),
+
+    #[webapi(
+        method = "unregister",
+        callback = service_worker_periodic_sync_manager_unregister_callback,
+        length = 1
+    )]
+    unregister: (),
+}
+
+#[derive(WebApiObject)]
+#[webapi(interface = web_api_interfaces::PushManager)]
+struct ServiceWorkerPushManagerDeclaration {
+    #[webapi(
+        method = "subscribe",
+        callback = service_worker_push_manager_subscribe_callback,
+        length = 0
+    )]
+    subscribe: (),
+
+    #[webapi(
+        method = "getSubscription",
+        callback = service_worker_push_manager_get_subscription_callback,
+        length = 0
+    )]
+    get_subscription: (),
+
+    #[webapi(
+        method = "permissionState",
+        callback = service_worker_push_manager_permission_state_callback,
+        length = 0
+    )]
+    permission_state: (),
+}
+
+#[derive(WebApiObject)]
+#[webapi(interface = web_api_interfaces::NavigationPreloadManager)]
+struct ServiceWorkerNavigationPreloadManagerDeclaration {
+    #[webapi(
+        method,
+        callback = service_worker_navigation_preload_manager_enable_callback,
+        length = 0
+    )]
+    enable: (),
+
+    #[webapi(
+        method,
+        callback = service_worker_navigation_preload_manager_disable_callback,
+        length = 0
+    )]
+    disable: (),
+
+    #[webapi(
+        method = "setHeaderValue",
+        callback = service_worker_navigation_preload_manager_set_header_value_callback,
+        length = 1
+    )]
+    set_header_value: (),
+
+    #[webapi(
+        method = "getState",
+        callback = service_worker_navigation_preload_manager_get_state_callback,
+        length = 0
+    )]
+    get_state: (),
+}
+
+#[derive(WebApiObject)]
+#[webapi(interface = web_api_interfaces::ServiceWorker)]
+struct ServiceWorkerObjectDeclaration {
+    #[webapi(
+        accessor_property = "onstatechange",
+        getter = simple_event_target_handler_getter_callback,
+        setter = simple_event_target_handler_setter_callback,
+        data = v8str(scope, "onstatechange"),
+        setter_data = v8str(scope, "onstatechange"),
+        enumerable
+    )]
+    onstatechange: (),
+    #[webapi(
+        accessor_property = "onerror",
+        getter = simple_event_target_handler_getter_callback,
+        setter = simple_event_target_handler_setter_callback,
+        data = v8str(scope, "onerror"),
+        setter_data = v8str(scope, "onerror"),
+        enumerable
+    )]
+    onerror: (),
+
+    #[webapi(data_property = "scriptURL", readonly)]
+    script_url: String,
+
+    #[webapi(accessor_property, getter = service_worker_state_getter_callback)]
+    state: (),
+
+    #[webapi(method = "postMessage", callback = service_worker_post_message_callback, length = 1)]
+    post_message: (),
+}
+
+fn bind_declared_service_worker_object<'s, D>(
+    scope: &mut v8::PinScope<'s, '_>,
+    declaration: &D,
+) -> v8::Local<'s, v8::Object>
+where
+    D: WebApiObjectDeclaration<'s>,
+{
+    match declaration.bind(scope) {
+        Ok(object) => object,
+        Err(_) => {
+            let object = v8::Object::new(scope);
+            let _ = declaration.initialize(scope, object);
+            object
+        }
+    }
+}
+
+#[derive(webidl::WebIdlArgs)]
+#[webidl(prefix = "ServiceWorkerContainer.getRegistration")]
+struct ServiceWorkerGetRegistrationArgs {
+    #[webidl(name = "clientURL", converter = "usv_string", default = "")]
+    client_url: String,
+}
+
+pub(in crate::context_bootstrap) fn navigator_service_worker_register_callback<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: v8::FunctionCallbackArguments<'s>,
+    mut rv: v8::ReturnValue<'s, v8::Value>,
+) {
+    if args.length() == 0 {
+        throw_type_error(
+            scope,
+            "Failed to execute 'register' on 'ServiceWorkerContainer': 1 argument required, but only 0 present.",
+        );
+        return;
+    }
+    // Convert the union argument before the options dictionary. The Trusted
+    // Types sink algorithm runs only after all WebIDL argument conversion.
+    let script_argument = args.get(0);
+    let script_argument = match v8::Local::<v8::Object>::try_from(script_argument) {
+        Ok(object) if web_api_interfaces::TrustedScriptURL::is_instance(scope, object) => {
+            script_argument
+        }
+        _ => {
+            let Some(script) = script_argument.to_string(scope) else {
+                return;
+            };
+            script.into()
+        }
+    };
+    let Some(options) = service_worker_registration_options(scope, &args) else {
+        return;
+    };
+    // The container owns registration promises and rejection values, including
+    // calls through a register method borrowed from another Window.
+    let Some(context) = args.this().get_creation_context(scope) else {
+        return;
+    };
+    let scope = &mut v8::ContextScope::new(scope, context);
+    let Some(host_ptr) = context_host_ptr_from_global_bridge(scope) else {
+        let Some(resolver) = v8::PromiseResolver::new(scope) else {
+            return;
+        };
+        let promise = resolver.get_promise(scope);
+        reject_service_worker_promise(scope, resolver, "failed to get native bridge");
+        rv.set(promise.into());
+        return;
+    };
+    let owner = service_worker_container_owner_scope(scope, args.this());
+    let Some(request_context) =
+        (unsafe { &mut *host_ptr }).service_worker_window_request_context(owner)
+    else {
+        let Some(resolver) = v8::PromiseResolver::new(scope) else {
+            return;
+        };
+        let promise = resolver.get_promise(scope);
+        reject_service_worker_promise_with_type_error(
+            scope,
+            resolver,
+            "service worker document is no longer current",
+        );
+        rv.set(promise.into());
+        return;
+    };
+    let Some(requirements) =
+        (unsafe { &*host_ptr }).trusted_types_for_script_requirements_for_owner(owner)
+    else {
+        let Some(resolver) = v8::PromiseResolver::new(scope) else {
+            return;
+        };
+        let promise = resolver.get_promise(scope);
+        reject_service_worker_promise_with_type_error(
+            scope,
+            resolver,
+            "service worker document is no longer current",
+        );
+        rv.set(promise.into());
+        return;
+    };
+    let Some(script) = crate::context_bootstrap::trusted_script_url_string_or_throw(
+        scope,
+        script_argument,
+        requirements,
+        "ServiceWorkerContainer register",
+        "register",
+    ) else {
+        return;
+    };
+    let Some(resolver) = v8::PromiseResolver::new(scope) else {
+        return;
+    };
+    let promise = resolver.get_promise(scope);
+    let Some(script_url) =
+        resolve_service_worker_script_url(request_context.document_url(), &script)
+    else {
+        reject_service_worker_promise_with_type_error(
+            scope,
+            resolver,
+            "failed to resolve service worker script URL",
+        );
+        rv.set(promise.into());
+        return;
+    };
+    let scope_url = match service_worker_scope_url(
+        request_context.document_url(),
+        &script_url,
+        options.requested_scope.as_deref(),
+    ) {
+        Some(scope_url) => scope_url,
+        None => {
+            reject_service_worker_promise_with_type_error(
+                scope,
+                resolver,
+                "failed to resolve service worker scope URL",
+            );
+            rv.set(promise.into());
+            return;
+        }
+    };
+    if script_url.scheme() == "file" || scope_url.scheme() == "file" {
+        reject_service_worker_promise_with_type_error(
+            scope,
+            resolver,
+            "The ServiceWorker script and scope URLs must use HTTP or HTTPS.",
+        );
+        rv.set(promise.into());
+        return;
+    }
+    let host = unsafe { &mut *host_ptr };
+    let Some(request_client) = host
+        .document_resource_loader_for_window_owner(request_context.owner().window_document_owner())
+        .map(|loader| loader.request_client().clone())
+    else {
+        reject_service_worker_promise(
+            scope,
+            resolver,
+            "The ServiceWorker registration Document is no longer active.",
+        );
+        rv.set(promise.into());
+        return;
+    };
+    if !request_context.registration_urls_match_origin(&script_url, &scope_url) {
+        reject_service_worker_promise_with_dom_exception(
+            scope,
+            resolver,
+            "The script and scope must have the document's origin.",
+            "SecurityError",
+        );
+        rv.set(promise.into());
+        return;
+    }
+    if host
+        .check_service_worker_registration_csp_for_owner(scope, owner, &script_url)
+        .blocks_request()
+    {
+        reject_service_worker_promise_with_dom_exception(
+            scope,
+            resolver,
+            "The ServiceWorker script URL violates the document's Content Security Policy.",
+            "SecurityError",
+        );
+        rv.set(promise.into());
+        return;
+    }
+    let (request_id, document_owner, completion_tx) = host
+        .register_pending_service_worker_registration(
+            scope,
+            resolver,
+            request_context.owner(),
+            args.this(),
+        );
+    host.start_service_worker_runtime(
+        script_url,
+        scope_url,
+        options.script_kind,
+        options.update_via_cache,
+        &request_context,
+        request_client,
+        request_id,
+        document_owner,
+        completion_tx,
+    );
+    rv.set(promise.into());
+}
+
+pub(crate) fn settle_service_worker_registration_completion<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    resolver: v8::Local<'s, v8::PromiseResolver>,
+    container: v8::Local<'s, v8::Object>,
+    result: ServiceWorkerRegistrationResult,
+) {
+    let value = match result {
+        ServiceWorkerRegistrationResult::Register(Err(error)) => {
+            reject_service_worker_registration_promise(scope, resolver, error);
+            return;
+        }
+        ServiceWorkerRegistrationResult::Register(Ok(snapshot))
+        | ServiceWorkerRegistrationResult::Matching(Some(snapshot)) => {
+            publish_service_worker_registration(scope, container, &snapshot).into()
+        }
+        ServiceWorkerRegistrationResult::Matching(None) => v8::undefined(scope).into(),
+        ServiceWorkerRegistrationResult::All(snapshots) => {
+            let registrations = v8::Array::new(scope, snapshots.len() as i32);
+            for (index, snapshot) in snapshots.iter().enumerate() {
+                let registration = publish_service_worker_registration(scope, container, snapshot);
+                let _ = registrations.set_index(scope, index as u32, registration.into());
+            }
+            registrations.into()
+        }
+    };
+    let _ = resolver.resolve(scope, value);
+}
+
+pub(crate) fn settle_service_worker_ready_completion<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    resolver: v8::Local<'s, v8::PromiseResolver>,
+    container: v8::Local<'s, v8::Object>,
+    info: ServiceWorkerRegistrationObjectInfo,
+) {
+    let registration = publish_service_worker_registration(scope, container, &info);
+    let _ = resolver.resolve(scope, registration.into());
+}
+
+/// Whether one internal ServiceWorker event-dispatch pass entered callback
+/// code.
+///
+/// The dispatch helper reports only the body fact. It does not decide when
+/// the surrounding scheduler task performs its microtask checkpoint or
+/// callback follow-up.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ServiceWorkerInternalEventCallbackDispatchEffect {
+    CallbackBodyDispatched,
+    NoCallbackBodyDispatched,
+}
+
+impl ServiceWorkerInternalEventCallbackDispatchEffect {
+    fn merge(self, other: Self) -> Self {
+        if matches!(self, Self::CallbackBodyDispatched)
+            || matches!(other, Self::CallbackBodyDispatched)
+        {
+            Self::CallbackBodyDispatched
+        } else {
+            Self::NoCallbackBodyDispatched
+        }
+    }
+}
+
+pub(crate) fn dispatch_service_worker_lifecycle_notification(
+    scope: &mut v8::PinScope<'_, '_>,
+    host_ptr: *mut crate::native_bridge::PageScriptHost,
+    window: crate::window_document_identity::WindowIdentity,
+    objects: Rc<ServiceWorkerWindowObjects>,
+    change: crate::types::ServiceWorkerRegistrationChange,
+) -> ServiceWorkerInternalEventCallbackDispatchEffect {
+    use crate::types::ServiceWorkerLifecycleClientEvent;
+
+    let mut callback_effect =
+        ServiceWorkerInternalEventCallbackDispatchEffect::NoCallbackBodyDispatched;
+    let registration = objects.registration(change.registration_id);
+    if let Some(registration) = &registration
+        && (change.attributes.is_some() || change.cleared)
+    {
+        objects.refresh_registration(registration, change.attributes.as_ref());
+    }
+    for change in &change.worker_states {
+        if let Some(worker) = objects.worker_for_state_change(change) {
+            worker.record.apply_state_change(change);
+        }
+    }
+
+    // One publication updates all views before any author callback runs.
+    let containers = unsafe { &*host_ptr }.service_worker_containers_for_window(scope, window);
+    for (realm, container) in containers {
+        if !unsafe { &*host_ptr }.window_execution_context_identity_is_current(realm) {
+            continue;
+        }
+        let Some(context) = container.get_creation_context(scope) else {
+            continue;
+        };
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let owner = realm.dispatch_scope();
+        let previous_owner_context = owner.enter(scope);
+        let retained_views = retained_service_worker_views(scope, container);
+        for event in &change.events {
+            let (target, event_type, terminal) = match event {
+                ServiceWorkerLifecycleClientEvent::UpdateFound => (
+                    registration
+                        .as_ref()
+                        .and_then(|registration| registration.views.in_realm(scope, context)),
+                    "updatefound",
+                    false,
+                ),
+                ServiceWorkerLifecycleClientEvent::WorkerStateChanged(change) => {
+                    let Some(worker) = objects
+                        .worker(change.version_id)
+                        .filter(|worker| worker.record.applied_state_change(change))
+                    else {
+                        continue;
+                    };
+                    (
+                        worker.views.in_realm(scope, context),
+                        "statechange",
+                        change.state == ServiceWorkerVersionLifecycleState::Redundant,
+                    )
+                }
+            };
+            if let Some(target) = target {
+                callback_effect = callback_effect.merge(dispatch_service_worker_simple_event(
+                    scope, target, event_type,
+                ));
+                if terminal && let Some(views) = retained_views {
+                    let _ = views.delete(scope, target.into());
+                }
+            }
+        }
+        if change.cleared
+            && let Some(views) = retained_views
+            && let Some(target) = registration
+                .as_ref()
+                .and_then(|registration| registration.views.in_realm(scope, context))
+        {
+            let _ = views.delete(scope, target.into());
+        }
+        owner.restore(scope, previous_owner_context);
+    }
+    if change.cleared {
+        objects.forget_registration(change.registration_id);
+    }
+    objects.forget_unused_workers();
+    callback_effect
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ServiceWorkerClientMessageDispatchEffect {
+    MessageDispatched {
+        callback_effect: ServiceWorkerClientMessageCallbackDispatchEffect,
+    },
+    MessageErrorDispatched {
+        callback_effect: ServiceWorkerClientMessageCallbackDispatchEffect,
+    },
+    /// The exact Window client remained current, but dispatch could not
+    /// produce an event target/event pair. This deliberately does not claim
+    /// whether the container was absent or event construction failed.
+    CurrentTargetProducedNoDispatchableEvent,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ServiceWorkerClientMessageCallbackDispatchEffect {
+    /// At least one ordered handler/listener was registered for this event
+    /// type when dispatch began.
+    CallbackDispatched,
+    /// The event target and event were valid, but dispatch began without a
+    /// matching ordered handler/listener.
+    CurrentTargetHadNoCallback,
+}
+
+impl ServiceWorkerClientMessageDispatchEffect {
+    const fn dispatched(self) -> bool {
+        matches!(
+            self,
+            Self::MessageDispatched { .. } | Self::MessageErrorDispatched { .. }
+        )
+    }
+}
+
+pub(crate) fn publish_service_worker_client_message_source(
+    scope: &mut v8::PinScope<'_, '_>,
+    owner: OwnerDispatchScope,
+    info: &ServiceWorkerObjectInfo,
+) -> Option<std::sync::Arc<PublishedServiceWorker>> {
+    let container = service_worker_container_for_owner(scope, owner)?;
+    Some(
+        ensure_container_objects(scope, container)
+            .accept_worker_info(info)
+            .record
+            .clone(),
+    )
+}
+
+pub(crate) fn dispatch_service_worker_client_message_body(
+    scope: &mut v8::PinScope<'_, '_>,
+    owner: crate::native_bridge::OwnerDispatchScope,
+    completion: crate::types::ServiceWorkerClientMessageCompletion,
+) -> ServiceWorkerClientMessageDispatchEffect {
+    let Some(container) = service_worker_container_for_owner(scope, owner) else {
+        return ServiceWorkerClientMessageDispatchEffect::CurrentTargetProducedNoDispatchableEvent;
+    };
+    let Some(context) = container.get_creation_context(scope) else {
+        return ServiceWorkerClientMessageDispatchEffect::CurrentTargetProducedNoDispatchableEvent;
+    };
+    let scope = &mut v8::ContextScope::new(scope, context);
+    let previous_owner_context = owner.enter(scope);
+    let effect =
+        dispatch_service_worker_client_message_in_owner_scope(scope, container, completion);
+    if effect.dispatched() {
+        owner.defer_restore(scope, previous_owner_context);
+    } else {
+        owner.restore(scope, previous_owner_context);
+    }
+    effect
+}
+
+fn dispatch_service_worker_client_message_in_owner_scope<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    container: v8::Local<'s, v8::Object>,
+    completion: crate::types::ServiceWorkerClientMessageCompletion,
+) -> ServiceWorkerClientMessageDispatchEffect {
+    let source = completion.published_source.as_ref().and_then(|published| {
+        let objects = objects::container_objects(scope, container)?;
+        let worker = objects.worker(completion.source_version_id)?;
+        std::sync::Arc::ptr_eq(&worker.record, published).then_some(worker)
+    });
+    let Some(source) = source else {
+        return ServiceWorkerClientMessageDispatchEffect::CurrentTargetProducedNoDispatchableEvent;
+    };
+    let source = service_worker_view(scope, container, source);
+    if !crate::context_bootstrap::runtime_message_allowed_for_current_target(
+        scope,
+        &completion.payload,
+    ) {
+        return if let Some(callback_effect) =
+            dispatch_service_worker_client_messageerror(scope, container, source.into())
+        {
+            ServiceWorkerClientMessageDispatchEffect::MessageErrorDispatched { callback_effect }
+        } else {
+            ServiceWorkerClientMessageDispatchEffect::CurrentTargetProducedNoDispatchableEvent
+        };
+    }
+    let Some((data, ports)) =
+        crate::context_bootstrap::structured_deserialize_value_for_message_event(
+            scope,
+            &completion.payload,
+        )
+    else {
+        return if let Some(callback_effect) =
+            dispatch_service_worker_client_messageerror(scope, container, source.into())
+        {
+            ServiceWorkerClientMessageDispatchEffect::MessageErrorDispatched { callback_effect }
+        } else {
+            ServiceWorkerClientMessageDispatchEffect::CurrentTargetProducedNoDispatchableEvent
+        };
+    };
+    let event = new_service_worker_message_event(
+        scope,
+        "message",
+        data,
+        completion
+            .source_script_url
+            .origin()
+            .ascii_serialization()
+            .as_str(),
+        source.into(),
+        ports,
+    );
+    if let Some(event) = event {
+        let callback_effect =
+            service_worker_client_message_callback_dispatch_effect(scope, container, "message");
+        let _ = dispatch_simple_event_target_event(scope, container, "message", event);
+        return ServiceWorkerClientMessageDispatchEffect::MessageDispatched { callback_effect };
+    }
+    ServiceWorkerClientMessageDispatchEffect::CurrentTargetProducedNoDispatchableEvent
+}
+
+fn dispatch_service_worker_client_messageerror<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    container: v8::Local<'s, v8::Object>,
+    source: v8::Local<'s, v8::Value>,
+) -> Option<ServiceWorkerClientMessageCallbackDispatchEffect> {
+    let origin = crate::context_bootstrap::current_runtime_message_origin(scope)
+        .unwrap_or_else(|| "null".to_owned());
+    let event = new_service_worker_message_event(
+        scope,
+        "messageerror",
+        v8::null(scope).into(),
+        &origin,
+        source,
+        v8::Array::new(scope, 0),
+    );
+    if let Some(event) = event {
+        let callback_effect = service_worker_client_message_callback_dispatch_effect(
+            scope,
+            container,
+            "messageerror",
+        );
+        let _ = dispatch_simple_event_target_event(scope, container, "messageerror", event);
+        return Some(callback_effect);
+    }
+    None
+}
+
+fn service_worker_client_message_callback_dispatch_effect<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    container: v8::Local<'s, v8::Object>,
+    event_type: &str,
+) -> ServiceWorkerClientMessageCallbackDispatchEffect {
+    if crate::context_bootstrap::simple_object_event_listeners_snapshot(
+        scope, container, event_type,
+    )
+    .is_empty()
+    {
+        ServiceWorkerClientMessageCallbackDispatchEffect::CurrentTargetHadNoCallback
+    } else {
+        ServiceWorkerClientMessageCallbackDispatchEffect::CallbackDispatched
+    }
+}
+
+pub(crate) fn dispatch_service_worker_controller_change(
+    scope: &mut v8::PinScope<'_, '_>,
+    host_ptr: *mut crate::native_bridge::PageScriptHost,
+    owner: crate::native_bridge::ServiceWorkerWindowOwner,
+) -> ServiceWorkerInternalEventCallbackDispatchEffect {
+    let window = owner.window_document_owner().window_identity();
+    let host = unsafe { &*host_ptr };
+    let containers = host.service_worker_containers_for_window(scope, window);
+    let mut effect = ServiceWorkerInternalEventCallbackDispatchEffect::NoCallbackBodyDispatched;
+    for (realm, container) in containers {
+        if !unsafe { &*host_ptr }.service_worker_observation_is_current(owner, realm) {
+            continue;
+        }
+        let Some(context) = container.get_creation_context(scope) else {
+            continue;
+        };
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let owner = owner.dispatch_scope();
+        let previous_owner_context = owner.enter(scope);
+        effect = effect.merge(dispatch_service_worker_simple_event(
+            scope,
+            container,
+            "controllerchange",
+        ));
+        owner.defer_restore(scope, previous_owner_context);
+    }
+    effect
+}
+
+pub(crate) fn dispatch_worker_service_worker_controller_change(scope: &mut v8::PinScope<'_, '_>) {
+    if let Some(container) = service_worker_container_for_owner(scope, OwnerDispatchScope::Top) {
+        dispatch_service_worker_simple_event(scope, container, "controllerchange");
+    }
+}
+
+fn service_worker_container_for_owner<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    owner: crate::native_bridge::OwnerDispatchScope,
+) -> Option<v8::Local<'s, v8::Object>> {
+    let client = match owner {
+        crate::native_bridge::OwnerDispatchScope::Top => scope.get_current_context().global(scope),
+        crate::native_bridge::OwnerDispatchScope::Child(handle) => {
+            let host_ptr = context_host_ptr_from_global_bridge(scope)?;
+            unsafe { &mut *host_ptr }.child_browsing_context_window_wrapper(scope, handle)?
+        }
+        crate::native_bridge::OwnerDispatchScope::LightweightPopup(popup_id) => {
+            let host_ptr = context_host_ptr_from_global_bridge(scope)?;
+            unsafe { &*host_ptr }.lightweight_popup_window(scope, popup_id)?
+        }
+    };
+    service_worker_container_for_client(scope, client)
+}
+
+pub(in crate::context_bootstrap) fn navigator_service_worker_message_handler_getter_callback<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: v8::FunctionCallbackArguments<'s>,
+    mut rv: v8::ReturnValue<'s, v8::Value>,
+) {
+    let value = get_private_value(scope, args.this(), SERVICE_WORKER_CONTAINER_ONMESSAGE_SLOT)
+        .unwrap_or_else(|| v8::null(scope).into());
+    rv.set(value);
+}
+
+pub(in crate::context_bootstrap) fn navigator_service_worker_message_handler_setter_callback<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: v8::FunctionCallbackArguments<'s>,
+    _rv: v8::ReturnValue<'_, v8::Value>,
+) {
+    simple_object_event_set_handler(
+        scope,
+        args.this(),
+        "message",
+        SERVICE_WORKER_CONTAINER_ONMESSAGE_SLOT,
+        args.get(0),
+    );
+}
+
+pub(in crate::context_bootstrap) fn navigator_service_worker_messageerror_handler_getter_callback<
+    's,
+>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: v8::FunctionCallbackArguments<'s>,
+    mut rv: v8::ReturnValue<'s, v8::Value>,
+) {
+    let value = get_private_value(
+        scope,
+        args.this(),
+        SERVICE_WORKER_CONTAINER_ONMESSAGEERROR_SLOT,
+    )
+    .unwrap_or_else(|| v8::null(scope).into());
+    rv.set(value);
+}
+
+pub(in crate::context_bootstrap) fn navigator_service_worker_messageerror_handler_setter_callback<
+    's,
+>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: v8::FunctionCallbackArguments<'s>,
+    _rv: v8::ReturnValue<'_, v8::Value>,
+) {
+    simple_object_event_set_handler(
+        scope,
+        args.this(),
+        "messageerror",
+        SERVICE_WORKER_CONTAINER_ONMESSAGEERROR_SLOT,
+        args.get(0),
+    );
+}
+
+pub(in crate::context_bootstrap) fn navigator_service_worker_controllerchange_handler_getter_callback<
+    's,
+>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: v8::FunctionCallbackArguments<'s>,
+    mut rv: v8::ReturnValue<'s, v8::Value>,
+) {
+    let value = get_private_value(
+        scope,
+        args.this(),
+        SERVICE_WORKER_CONTAINER_ONCONTROLLERCHANGE_SLOT,
+    )
+    .unwrap_or_else(|| v8::null(scope).into());
+    rv.set(value);
+}
+
+pub(in crate::context_bootstrap) fn navigator_service_worker_controllerchange_handler_setter_callback<
+    's,
+>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: v8::FunctionCallbackArguments<'s>,
+    _rv: v8::ReturnValue<'_, v8::Value>,
+) {
+    simple_object_event_set_handler(
+        scope,
+        args.this(),
+        "controllerchange",
+        SERVICE_WORKER_CONTAINER_ONCONTROLLERCHANGE_SLOT,
+        args.get(0),
+    );
+}
+
+pub(in crate::context_bootstrap) fn navigator_service_worker_get_registration_callback<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: v8::FunctionCallbackArguments<'s>,
+    mut rv: v8::ReturnValue<'s, v8::Value>,
+) {
+    let Some(parsed) = webidl::parse_args::<ServiceWorkerGetRegistrationArgs>(scope, &args) else {
+        return;
+    };
+    let Some(resolver) = v8::PromiseResolver::new(scope) else {
+        return;
+    };
+    let promise = resolver.get_promise(scope);
+    let Some(host_ptr) = context_host_ptr_from_global_bridge(scope) else {
+        let _ = resolver.resolve(scope, v8::undefined(scope).into());
+        rv.set(promise.into());
+        return;
+    };
+    let host = unsafe { &mut *host_ptr };
+    let Some(request_context) = service_worker_lookup_request_context(scope, host, args.this())
+    else {
+        let _ = resolver.resolve(scope, v8::undefined(scope).into());
+        rv.set(promise.into());
+        return;
+    };
+    let client_url =
+        match host.service_worker_get_registration_url(scope, &request_context, &parsed.client_url)
+        {
+            Ok(client_url) => client_url,
+            Err(ServiceWorkerClientUrlError::Invalid) => {
+                reject_service_worker_promise_with_type_error(
+                    scope,
+                    resolver,
+                    "Failed to parse the client URL.",
+                );
+                rv.set(promise.into());
+                return;
+            }
+            Err(ServiceWorkerClientUrlError::CrossOrigin) => {
+                reject_service_worker_promise_with_dom_exception(
+                    scope,
+                    resolver,
+                    "The client URL must have the same origin as the document.",
+                    "SecurityError",
+                );
+                rv.set(promise.into());
+                return;
+            }
+        };
+    if !queue_service_worker_lookup(
+        scope,
+        host_ptr,
+        args.this(),
+        resolver,
+        &request_context,
+        Some(&client_url),
+    ) {
+        let _ = resolver.resolve(scope, v8::undefined(scope).into());
+    }
+    rv.set(promise.into());
+}
+
+pub(in crate::context_bootstrap) fn navigator_service_worker_get_registrations_callback<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: v8::FunctionCallbackArguments<'s>,
+    mut rv: v8::ReturnValue<'s, v8::Value>,
+) {
+    let Some(resolver) = v8::PromiseResolver::new(scope) else {
+        return;
+    };
+    let promise = resolver.get_promise(scope);
+    let queued = context_host_ptr_from_global_bridge(scope).is_some_and(|host_ptr| {
+        let host = unsafe { &mut *host_ptr };
+        let Some(request_context) = service_worker_lookup_request_context(scope, host, args.this())
+        else {
+            return false;
+        };
+        queue_service_worker_lookup(
+            scope,
+            host_ptr,
+            args.this(),
+            resolver,
+            &request_context,
+            None,
+        )
+    });
+    if !queued {
+        let registrations = v8::Array::new(scope, 0);
+        let _ = resolver.resolve(scope, registrations.into());
+    }
+    rv.set(promise.into());
+}
+
+fn service_worker_lookup_request_context<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    host: &mut crate::native_bridge::PageScriptHost,
+    receiver: v8::Local<'s, v8::Object>,
+) -> Option<crate::native_bridge::ServiceWorkerWindowRequestContext> {
+    let owner = service_worker_container_owner_scope(scope, receiver);
+    let context = receiver.get_creation_context(scope)?;
+    let scope = &mut v8::ContextScope::new(scope, context);
+    // Validate the receiver before looking up its client. A replaced iframe
+    // can reuse its dispatch scope with a different Window and storage key.
+    host.current_runtime_window_execution_context_identity_for_dispatch_scope(scope, owner)?;
+    host.service_worker_window_request_context(owner)
+}
+
+fn queue_service_worker_lookup<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    host_ptr: *mut crate::native_bridge::PageScriptHost,
+    receiver: v8::Local<'s, v8::Object>,
+    resolver: v8::Local<'s, v8::PromiseResolver>,
+    request_context: &crate::native_bridge::ServiceWorkerWindowRequestContext,
+    client_url: Option<&url::Url>,
+) -> bool {
+    // The receiver supplies the lookup settings; the Promise's realm owns the
+    // result and observes its registration. Lightweight popups share a concrete
+    // V8 context with the opener and keep their own native containers.
+    let context = scope.get_current_context();
+    let container = if receiver.get_creation_context(scope) == Some(context) {
+        receiver
+    } else {
+        let host = unsafe { &*host_ptr };
+        if !host
+            .window_execution_context_identity_for_access_check(context)
+            .is_some_and(|realm| host.window_execution_context_identity_is_current(realm))
+        {
+            return false;
+        }
+        let Some(container) = service_worker_container_for_client(scope, context.global(scope))
+        else {
+            return false;
+        };
+        container
+    };
+    let result_owner = service_worker_container_owner_scope(scope, container);
+    unsafe { &mut *host_ptr }.queue_service_worker_registration_lookup(
+        scope,
+        resolver,
+        request_context,
+        result_owner,
+        container,
+        client_url,
+    )
+}
+
+pub(in crate::context_bootstrap) fn navigator_service_worker_controller_getter_callback<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: v8::FunctionCallbackArguments<'s>,
+    mut rv: v8::ReturnValue<'s, v8::Value>,
+) {
+    let container = args.this();
+    if context_host_ptr_from_global_bridge(scope).is_some() {
+        let controller = objects::container_objects(scope, container)
+            .and_then(|objects| objects.controller.borrow().clone());
+        if let Some(worker) = controller {
+            rv.set(service_worker_view(scope, container, worker).into());
+        } else {
+            rv.set(v8::null(scope).into());
+        }
+        return;
+    }
+    let Some(state) = crate::worker::worker_service_worker_control_state(scope) else {
+        rv.set(v8::null(scope).into());
+        return;
+    };
+    let worker = if let Some(version_id) = state.active_version_id() {
+        let info = ServiceWorkerObjectInfo::new(ServiceWorkerVersionSnapshot::new(
+            version_id,
+            state.script_url().clone(),
+            ServiceWorkerVersionLifecycleState::Activated,
+        ));
+        ensure_container_objects(scope, container).accept_worker_info(&info)
+    } else {
+        Rc::new(Worker::standalone(
+            state.script_url().as_str(),
+            ServiceWorkerVersionLifecycleState::Activated,
+        ))
+    };
+    rv.set(service_worker_view(scope, container, worker).into());
+}
+
+fn service_worker_container_owner_scope<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    container: v8::Local<'s, v8::Object>,
+) -> OwnerDispatchScope {
+    service_worker_owner_scope_from_object(scope, container)
+}
+
+fn navigator_service_worker_update_callback<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: v8::FunctionCallbackArguments<'s>,
+    mut rv: v8::ReturnValue<'s, v8::Value>,
+) {
+    let caller_context = scope
+        .get_incumbent_context()
+        .unwrap_or_else(|| scope.get_current_context());
+    let Some(context) = args.this().get_creation_context(scope) else {
+        return;
+    };
+    let scope = &mut v8::ContextScope::new(scope, context);
+    let host_ptr = context_host_ptr_from_global_bridge(scope).filter(|&host_ptr| {
+        let host = unsafe { &*host_ptr };
+        host.window_execution_context_identity_for_v8_context(scope, context)
+            .is_some_and(|identity| host.window_execution_context_identity_is_current(identity))
+    });
+    let Some(host_ptr) = host_ptr else {
+        let error = crate::context_bootstrap::new_dom_exception_value(
+            scope,
+            "The ServiceWorker registration's Document is no longer active.",
+            "InvalidStateError",
+        );
+        // A retired Window's microtask queue can no longer run Promise reactions.
+        let scope = &mut v8::ContextScope::new(scope, caller_context);
+        let Some(resolver) = v8::PromiseResolver::new(scope) else {
+            return;
+        };
+        rv.set(resolver.get_promise(scope).into());
+        let _ = resolver.reject(scope, error);
+        return;
+    };
+
+    // A live registration owns the Promise even when its update method was borrowed.
+    let Some(resolver) = v8::PromiseResolver::new(scope) else {
+        return;
+    };
+    let promise = resolver.get_promise(scope);
+    rv.set(promise.into());
+
+    let (Some(registration_id), Some(Binding::Registration(registration))) = (
+        service_worker_registration_id_from_object(scope, args.this()),
+        objects::binding(scope, args.this()),
+    ) else {
+        reject_service_worker_promise_with_type_error(
+            scope,
+            resolver,
+            "Failed to execute 'update' on 'ServiceWorkerRegistration': registration identity is unavailable.",
+        );
+        return;
+    };
+    let Some(scope_url) = service_worker_registration_scope_from_this(scope, args.this()) else {
+        reject_service_worker_promise_with_type_error(
+            scope,
+            resolver,
+            "Failed to execute 'update' on 'ServiceWorkerRegistration': registration scope is unavailable.",
+        );
+        return;
+    };
+    let host = unsafe { &mut *host_ptr };
+    let owner = service_worker_owner_scope_from_object(scope, args.this());
+    let Some(request_context) = host.service_worker_window_request_context(owner) else {
+        reject_service_worker_promise_with_type_error(
+            scope,
+            resolver,
+            "Failed to execute 'update' on 'ServiceWorkerRegistration': service worker document is no longer current.",
+        );
+        return;
+    };
+    let Some(request_client) = host
+        .document_resource_loader_for_window_owner(request_context.owner().window_document_owner())
+        .map(|loader| loader.request_client().clone())
+    else {
+        reject_service_worker_promise_with_type_error(
+            scope,
+            resolver,
+            "Failed to execute 'update' on 'ServiceWorkerRegistration': The ServiceWorker registration Document is no longer active.",
+        );
+        return;
+    };
+    let Some(container) = get_private_object(
+        scope,
+        args.this(),
+        SERVICE_WORKER_REGISTRATION_CONTAINER_SLOT,
+    ) else {
+        reject_service_worker_promise_with_type_error(
+            scope,
+            resolver,
+            "Failed to execute 'update' on 'ServiceWorkerRegistration': registration container is unavailable.",
+        );
+        return;
+    };
+    let (request_id, document_owner, completion_tx) = host
+        .register_pending_service_worker_registration(
+            scope,
+            resolver,
+            request_context.owner(),
+            container,
+        );
+    host.update_service_worker_registration(
+        registration_id,
+        scope_url,
+        &registration.storage_key,
+        &request_context,
+        request_client,
+        request_id,
+        document_owner,
+        completion_tx,
+    );
+}
+
+fn navigator_service_worker_unregister_callback<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: v8::FunctionCallbackArguments<'s>,
+    mut rv: v8::ReturnValue<'s, v8::Value>,
+) {
+    let Some(resolver) = v8::PromiseResolver::new(scope) else {
+        return;
+    };
+    let promise = resolver.get_promise(scope);
+    let scope_url = service_worker_registration_scope_from_this(scope, args.this());
+    let Some(host_ptr) = context_host_ptr_from_global_bridge(scope) else {
+        settle_service_worker_unregister_completion(scope, resolver, false);
+        rv.set(promise.into());
+        return;
+    };
+    let host = unsafe { &mut *host_ptr };
+    let owner = service_worker_owner_scope_from_object(scope, args.this());
+    let Some(request_context) = host.service_worker_window_request_context(owner) else {
+        settle_service_worker_unregister_completion(scope, resolver, false);
+        rv.set(promise.into());
+        return;
+    };
+    let (request_id, document_owner, completion_tx) =
+        host.register_pending_service_worker_unregister(scope, resolver, request_context.owner());
+    let start = match (scope_url.as_ref(), objects::binding(scope, args.this())) {
+        (Some(scope_url), Some(Binding::Registration(registration))) => host
+            .unregister_service_worker_scope(
+                scope_url,
+                registration.storage_key.clone(),
+                request_id,
+                document_owner,
+                completion_tx.clone(),
+            ),
+        (None, _) => host.unregister_service_worker_control(
+            &request_context,
+            request_id,
+            document_owner,
+            completion_tx.clone(),
+        ),
+        _ => crate::service_worker_runtime::ServiceWorkerUnregisterStart::Completed(false),
+    };
+    if let crate::service_worker_runtime::ServiceWorkerUnregisterStart::Completed(removed) = start {
+        // A synchronous runtime clear may already have queued lifecycle
+        // notifications. Let them reach the Window before resolving the job.
+        let _ = completion_tx.send_service_worker_unregister(
+            crate::types::ServiceWorkerUnregisterCompletion {
+                request_id,
+                document_owner,
+                result: removed,
+            },
+        );
+    }
+    rv.set(promise.into());
+}
+
+fn service_worker_registration_show_notification_callback<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: v8::FunctionCallbackArguments<'s>,
+    mut rv: v8::ReturnValue<'s, v8::Value>,
+) {
+    let Some(resolver) = v8::PromiseResolver::new(scope) else {
+        return;
+    };
+    let promise = resolver.get_promise(scope);
+    rv.set(promise.into());
+
+    let Some((title, options)) =
+        crate::context_bootstrap::notification_options_payload(scope, &args)
+    else {
+        return;
+    };
+    let Some(scope_url) = service_worker_registration_scope_from_this(scope, args.this()) else {
+        reject_service_worker_promise_with_type_error(
+            scope,
+            resolver,
+            "Failed to execute 'showNotification' on 'ServiceWorkerRegistration': registration scope is unavailable.",
+        );
+        return;
+    };
+    let Some(host_ptr) = context_host_ptr_from_global_bridge(scope) else {
+        reject_service_worker_promise(
+            scope,
+            resolver,
+            "failed to get native bridge for showNotification",
+        );
+        return;
+    };
+    let host = unsafe { &*host_ptr };
+    if host.permission_state("notifications") != "granted" {
+        reject_service_worker_promise_with_type_error(
+            scope,
+            resolver,
+            "Failed to execute 'showNotification' on 'ServiceWorkerRegistration': notification permission has not been granted.",
+        );
+        return;
+    }
+    if !host.show_service_worker_notification(
+        &scope_url,
+        title,
+        options.tag,
+        options.metadata,
+        options.actions,
+        options.data,
+    ) {
+        reject_service_worker_promise_with_type_error(
+            scope,
+            resolver,
+            "Failed to execute 'showNotification' on 'ServiceWorkerRegistration': no active Service Worker registration is available.",
+        );
+        return;
+    }
+    let _ = resolver.resolve(scope, v8::undefined(scope).into());
+}
+
+fn service_worker_registration_get_notifications_callback<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: v8::FunctionCallbackArguments<'s>,
+    mut rv: v8::ReturnValue<'s, v8::Value>,
+) {
+    let Some(resolver) = v8::PromiseResolver::new(scope) else {
+        return;
+    };
+    let promise = resolver.get_promise(scope);
+    rv.set(promise.into());
+
+    let Some(tag) = crate::context_bootstrap::notification_get_options_tag(scope, args.get(0))
+    else {
+        return;
+    };
+    let Some(scope_url) = service_worker_registration_scope_from_this(scope, args.this()) else {
+        reject_service_worker_promise_with_type_error(
+            scope,
+            resolver,
+            "Failed to execute 'getNotifications' on 'ServiceWorkerRegistration': registration scope is unavailable.",
+        );
+        return;
+    };
+    let Some(host_ptr) = context_host_ptr_from_global_bridge(scope) else {
+        reject_service_worker_promise(
+            scope,
+            resolver,
+            "failed to get native bridge for getNotifications",
+        );
+        return;
+    };
+    let host = unsafe { &*host_ptr };
+    let notifications = host.service_worker_notifications(&scope_url, tag.as_deref());
+    let array = v8::Array::new(scope, notifications.len() as i32);
+    for (index, notification) in notifications.iter().enumerate() {
+        if let Some(object) =
+            crate::context_bootstrap::build_notification_object_from_snapshot(scope, notification)
+        {
+            let _ = array.set_index(scope, index as u32, object.into());
+        }
+    }
+    let _ = resolver.resolve(scope, array.into());
+}
+
+fn service_worker_navigation_preload_manager_enable_callback<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: v8::FunctionCallbackArguments<'s>,
+    rv: v8::ReturnValue<'s, v8::Value>,
+) {
+    service_worker_navigation_preload_manager_set_enabled(scope, args, rv, true);
+}
+
+fn service_worker_navigation_preload_manager_disable_callback<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: v8::FunctionCallbackArguments<'s>,
+    rv: v8::ReturnValue<'s, v8::Value>,
+) {
+    service_worker_navigation_preload_manager_set_enabled(scope, args, rv, false);
+}
+
+fn service_worker_navigation_preload_manager_set_enabled<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: v8::FunctionCallbackArguments<'s>,
+    mut rv: v8::ReturnValue<'s, v8::Value>,
+    enabled: bool,
+) {
+    let Some(resolver) = v8::PromiseResolver::new(scope) else {
+        return;
+    };
+    let promise = resolver.get_promise(scope);
+    rv.set(promise.into());
+
+    let Some(scope_url) =
+        service_worker_navigation_preload_manager_scope_from_this(scope, args.this())
+    else {
+        reject_service_worker_promise_with_type_error(
+            scope,
+            resolver,
+            "Failed to execute navigation preload operation: registration scope is unavailable.",
+        );
+        return;
+    };
+    let Some(host_ptr) = context_host_ptr_from_global_bridge(scope) else {
+        reject_service_worker_promise(
+            scope,
+            resolver,
+            "failed to get native bridge for navigation preload",
+        );
+        return;
+    };
+    let host = unsafe { &*host_ptr };
+    match host.set_service_worker_navigation_preload_enabled(&scope_url, enabled) {
+        Ok(()) => {
+            let _ = resolver.resolve(scope, v8::undefined(scope).into());
+        }
+        Err(error) => reject_service_worker_navigation_preload_state_error(scope, resolver, error),
+    }
+}
+
+fn service_worker_navigation_preload_manager_set_header_value_callback<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: v8::FunctionCallbackArguments<'s>,
+    mut rv: v8::ReturnValue<'s, v8::Value>,
+) {
+    let Some(resolver) = v8::PromiseResolver::new(scope) else {
+        return;
+    };
+    let promise = resolver.get_promise(scope);
+    rv.set(promise.into());
+
+    let header_value = match service_worker_navigation_preload_header_value(scope, &args) {
+        Ok(header_value) => header_value,
+        Err(error) => {
+            reject_service_worker_promise_with_type_error(scope, resolver, &error.to_string());
+            return;
+        }
+    };
+    if !service_worker_navigation_preload_valid_header_value(&header_value) {
+        reject_service_worker_promise_with_type_error(
+            scope,
+            resolver,
+            "The string provided to setHeaderValue is not a valid HTTP header field value.",
+        );
+        return;
+    }
+    let Some(scope_url) =
+        service_worker_navigation_preload_manager_scope_from_this(scope, args.this())
+    else {
+        reject_service_worker_promise_with_type_error(
+            scope,
+            resolver,
+            "Failed to execute 'setHeaderValue' on 'NavigationPreloadManager': registration scope is unavailable.",
+        );
+        return;
+    };
+    let Some(host_ptr) = context_host_ptr_from_global_bridge(scope) else {
+        reject_service_worker_promise(
+            scope,
+            resolver,
+            "failed to get native bridge for NavigationPreloadManager.setHeaderValue",
+        );
+        return;
+    };
+    let host = unsafe { &*host_ptr };
+    match host.set_service_worker_navigation_preload_header_value(&scope_url, header_value) {
+        Ok(()) => {
+            let _ = resolver.resolve(scope, v8::undefined(scope).into());
+        }
+        Err(error) => reject_service_worker_navigation_preload_state_error(scope, resolver, error),
+    }
+}
+
+fn service_worker_navigation_preload_manager_get_state_callback<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: v8::FunctionCallbackArguments<'s>,
+    mut rv: v8::ReturnValue<'s, v8::Value>,
+) {
+    let Some(resolver) = v8::PromiseResolver::new(scope) else {
+        return;
+    };
+    let promise = resolver.get_promise(scope);
+    rv.set(promise.into());
+
+    let Some(scope_url) =
+        service_worker_navigation_preload_manager_scope_from_this(scope, args.this())
+    else {
+        reject_service_worker_promise_with_type_error(
+            scope,
+            resolver,
+            "Failed to execute 'getState' on 'NavigationPreloadManager': registration scope is unavailable.",
+        );
+        return;
+    };
+    let Some(host_ptr) = context_host_ptr_from_global_bridge(scope) else {
+        reject_service_worker_promise(
+            scope,
+            resolver,
+            "failed to get native bridge for NavigationPreloadManager.getState",
+        );
+        return;
+    };
+    let host = unsafe { &*host_ptr };
+    let Some(state) = host.service_worker_navigation_preload_state(&scope_url) else {
+        reject_service_worker_navigation_preload_state_error(
+            scope,
+            resolver,
+            ServiceWorkerNavigationPreloadStateError::InvalidState,
+        );
+        return;
+    };
+    let state_object = build_service_worker_navigation_preload_state_object(scope, &state);
+    let _ = resolver.resolve(scope, state_object.into());
+}
+
+fn service_worker_sync_manager_register_callback<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: v8::FunctionCallbackArguments<'s>,
+    mut rv: v8::ReturnValue<'s, v8::Value>,
+) {
+    let Some(resolver) = v8::PromiseResolver::new(scope) else {
+        return;
+    };
+    let promise = resolver.get_promise(scope);
+    rv.set(promise.into());
+
+    let Some(tag) = webidl::required_argument::<webidl::DomString>(
+        scope,
+        &args,
+        0,
+        webidl::Context::argument("SyncManager.register", 1),
+        "Failed to execute 'register' on 'SyncManager': 1 argument required, but only 0 present.",
+    ) else {
+        return;
+    };
+    let Some(scope_url) = service_worker_sync_manager_scope_from_this(scope, args.this()) else {
+        reject_service_worker_promise_with_type_error(
+            scope,
+            resolver,
+            "Failed to execute 'register' on 'SyncManager': registration scope is unavailable.",
+        );
+        return;
+    };
+    let Some(host_ptr) = context_host_ptr_from_global_bridge(scope) else {
+        reject_service_worker_promise(
+            scope,
+            resolver,
+            "failed to get native bridge for background sync",
+        );
+        return;
+    };
+    if service_worker_background_sync_permission_state(scope) != "granted" {
+        reject_service_worker_promise_with_dom_exception(
+            scope,
+            resolver,
+            "Background Sync permission has not been granted.",
+            "NotAllowedError",
+        );
+        return;
+    }
+    let host = unsafe { &*host_ptr };
+    if !host.register_service_worker_sync(&scope_url, tag.0) {
+        reject_service_worker_promise_with_type_error(
+            scope,
+            resolver,
+            "Failed to execute 'register' on 'SyncManager': no active Service Worker registration is available.",
+        );
+        return;
+    }
+    let _ = resolver.resolve(scope, v8::undefined(scope).into());
+}
+
+fn service_worker_sync_manager_get_tags_callback<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: v8::FunctionCallbackArguments<'s>,
+    mut rv: v8::ReturnValue<'s, v8::Value>,
+) {
+    let Some(resolver) = v8::PromiseResolver::new(scope) else {
+        return;
+    };
+    let promise = resolver.get_promise(scope);
+    rv.set(promise.into());
+
+    let Some(scope_url) = service_worker_sync_manager_scope_from_this(scope, args.this()) else {
+        reject_service_worker_promise_with_type_error(
+            scope,
+            resolver,
+            "Failed to execute 'getTags' on 'SyncManager': registration scope is unavailable.",
+        );
+        return;
+    };
+    let Some(host_ptr) = context_host_ptr_from_global_bridge(scope) else {
+        reject_service_worker_promise(
+            scope,
+            resolver,
+            "failed to get native bridge for background sync",
+        );
+        return;
+    };
+    let host = unsafe { &*host_ptr };
+    let tags = host.service_worker_sync_tags(&scope_url);
+    let array = v8::Array::new(scope, tags.len() as i32);
+    for (index, tag) in tags.iter().enumerate() {
+        if let Some(value) = v8_string(scope, tag) {
+            let _ = array.set_index(scope, index as u32, value.into());
+        }
+    }
+    let _ = resolver.resolve(scope, array.into());
+}
+
+fn service_worker_periodic_sync_manager_register_callback<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: v8::FunctionCallbackArguments<'s>,
+    mut rv: v8::ReturnValue<'s, v8::Value>,
+) {
+    let Some(resolver) = v8::PromiseResolver::new(scope) else {
+        return;
+    };
+    let promise = resolver.get_promise(scope);
+    rv.set(promise.into());
+
+    let Some(tag) = webidl::required_argument::<webidl::DomString>(
+        scope,
+        &args,
+        0,
+        webidl::Context::argument("PeriodicSyncManager.register", 1),
+        "Failed to execute 'register' on 'PeriodicSyncManager': 1 argument required, but only 0 present.",
+    ) else {
+        return;
+    };
+    let Some(options) = service_worker_periodic_sync_options(scope, args.get(1)) else {
+        return;
+    };
+    let Some(scope_url) = service_worker_periodic_sync_manager_scope_from_this(scope, args.this())
+    else {
+        reject_service_worker_promise_with_type_error(
+            scope,
+            resolver,
+            "Failed to execute 'register' on 'PeriodicSyncManager': registration scope is unavailable.",
+        );
+        return;
+    };
+    let Some(host_ptr) = context_host_ptr_from_global_bridge(scope) else {
+        reject_service_worker_promise(
+            scope,
+            resolver,
+            "failed to get native bridge for periodic background sync",
+        );
+        return;
+    };
+    if service_worker_periodic_sync_permission_state(scope) != "granted" {
+        reject_service_worker_promise_with_dom_exception(
+            scope,
+            resolver,
+            "Periodic Background Sync permission has not been granted.",
+            "NotAllowedError",
+        );
+        return;
+    }
+    let host = unsafe { &*host_ptr };
+    if !host.register_service_worker_periodic_sync(&scope_url, tag.0, options.min_interval) {
+        reject_service_worker_promise_with_dom_exception(
+            scope,
+            resolver,
+            "Registration failed - no active Service Worker",
+            "InvalidStateError",
+        );
+        return;
+    }
+    let _ = resolver.resolve(scope, v8::undefined(scope).into());
+}
+
+fn service_worker_periodic_sync_manager_get_tags_callback<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: v8::FunctionCallbackArguments<'s>,
+    mut rv: v8::ReturnValue<'s, v8::Value>,
+) {
+    let Some(resolver) = v8::PromiseResolver::new(scope) else {
+        return;
+    };
+    let promise = resolver.get_promise(scope);
+    rv.set(promise.into());
+
+    let Some(scope_url) = service_worker_periodic_sync_manager_scope_from_this(scope, args.this())
+    else {
+        reject_service_worker_promise_with_type_error(
+            scope,
+            resolver,
+            "Failed to execute 'getTags' on 'PeriodicSyncManager': registration scope is unavailable.",
+        );
+        return;
+    };
+    let Some(host_ptr) = context_host_ptr_from_global_bridge(scope) else {
+        reject_service_worker_promise(
+            scope,
+            resolver,
+            "failed to get native bridge for periodic background sync",
+        );
+        return;
+    };
+    let host = unsafe { &*host_ptr };
+    let tags = host.service_worker_periodic_sync_tags(&scope_url);
+    let array = v8::Array::new(scope, tags.len() as i32);
+    for (index, tag) in tags.iter().enumerate() {
+        if let Some(value) = v8_string(scope, tag) {
+            let _ = array.set_index(scope, index as u32, value.into());
+        }
+    }
+    let _ = resolver.resolve(scope, array.into());
+}
+
+fn service_worker_periodic_sync_manager_unregister_callback<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: v8::FunctionCallbackArguments<'s>,
+    mut rv: v8::ReturnValue<'s, v8::Value>,
+) {
+    let Some(resolver) = v8::PromiseResolver::new(scope) else {
+        return;
+    };
+    let promise = resolver.get_promise(scope);
+    rv.set(promise.into());
+
+    let Some(tag) = webidl::required_argument::<webidl::DomString>(
+        scope,
+        &args,
+        0,
+        webidl::Context::argument("PeriodicSyncManager.unregister", 1),
+        "Failed to execute 'unregister' on 'PeriodicSyncManager': 1 argument required, but only 0 present.",
+    ) else {
+        return;
+    };
+    let Some(scope_url) = service_worker_periodic_sync_manager_scope_from_this(scope, args.this())
+    else {
+        reject_service_worker_promise_with_type_error(
+            scope,
+            resolver,
+            "Failed to execute 'unregister' on 'PeriodicSyncManager': registration scope is unavailable.",
+        );
+        return;
+    };
+    if let Some(host_ptr) = context_host_ptr_from_global_bridge(scope) {
+        let host = unsafe { &*host_ptr };
+        let _ = host.unregister_service_worker_periodic_sync(&scope_url, &tag.0);
+    }
+    let _ = resolver.resolve(scope, v8::undefined(scope).into());
+}
+
+use aries_webapi::worker_options::service_worker::service_worker_periodic_sync_options;
+
+fn service_worker_background_sync_permission_state(scope: &mut v8::PinScope<'_, '_>) -> String {
+    let Some(host_ptr) = context_host_ptr_from_global_bridge(scope) else {
+        return "prompt".to_owned();
+    };
+    let host = unsafe { &*host_ptr };
+    if !aries_url::is_potentially_trustworthy_url(host.document_url()) {
+        return "denied".to_owned();
+    }
+    match host.permission_state("background-sync") {
+        "granted" => "granted",
+        "denied" => "denied",
+        _ => "prompt",
+    }
+    .to_owned()
+}
+
+fn service_worker_periodic_sync_permission_state(scope: &mut v8::PinScope<'_, '_>) -> String {
+    let Some(host_ptr) = context_host_ptr_from_global_bridge(scope) else {
+        return "prompt".to_owned();
+    };
+    let host = unsafe { &*host_ptr };
+    if !aries_url::is_potentially_trustworthy_url(host.document_url()) {
+        return "denied".to_owned();
+    }
+    match host.permission_state("periodic-background-sync") {
+        "granted" => "granted",
+        "denied" => "denied",
+        _ => "prompt",
+    }
+    .to_owned()
+}
+
+fn service_worker_periodic_sync_manager_scope_from_this(
+    scope: &mut v8::PinScope<'_, '_>,
+    this: v8::Local<'_, v8::Object>,
+) -> Option<url::Url> {
+    let value =
+        object_own_hidden_value(scope, this, SERVICE_WORKER_PERIODIC_SYNC_MANAGER_SCOPE_SLOT)?;
+    let scope_string = value.to_string(scope)?.to_rust_string_lossy(scope);
+    url::Url::parse(&scope_string).ok()
+}
+
+fn service_worker_navigation_preload_manager_scope_from_this(
+    scope: &mut v8::PinScope<'_, '_>,
+    this: v8::Local<'_, v8::Object>,
+) -> Option<url::Url> {
+    let value = object_own_hidden_value(
+        scope,
+        this,
+        SERVICE_WORKER_NAVIGATION_PRELOAD_MANAGER_SCOPE_SLOT,
+    )?;
+    let scope_string = value.to_string(scope)?.to_rust_string_lossy(scope);
+    url::Url::parse(&scope_string).ok()
+}
+
+use aries_webapi::worker_options::service_worker::service_worker_navigation_preload_header_value;
+
+fn service_worker_navigation_preload_valid_header_value(value: &str) -> bool {
+    value
+        .chars()
+        .all(|ch| ch as u32 <= 0xff && !matches!(ch, '\0' | '\r' | '\n'))
+}
+
+fn service_worker_push_manager_subscribe_callback<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: v8::FunctionCallbackArguments<'s>,
+    mut rv: v8::ReturnValue<'s, v8::Value>,
+) {
+    let Some(resolver) = v8::PromiseResolver::new(scope) else {
+        return;
+    };
+    let promise = resolver.get_promise(scope);
+    rv.set(promise.into());
+
+    if service_worker_push_permission_state(scope) != "granted" {
+        reject_service_worker_promise_with_dom_exception(
+            scope,
+            resolver,
+            "Push permission has not been granted.",
+            "NotAllowedError",
+        );
+        return;
+    }
+    let Some(scope_url) = service_worker_push_manager_scope_from_this(scope, args.this()) else {
+        reject_service_worker_promise_with_type_error(
+            scope,
+            resolver,
+            "Failed to execute 'subscribe' on 'PushManager': registration scope is unavailable.",
+        );
+        return;
+    };
+    let Some(host_ptr) = context_host_ptr_from_global_bridge(scope) else {
+        reject_service_worker_promise(
+            scope,
+            resolver,
+            "failed to get native bridge for PushManager.subscribe",
+        );
+        return;
+    };
+    let user_visible_only = service_worker_push_subscribe_user_visible_only(scope, args.get(0));
+    let host = unsafe { &*host_ptr };
+    let Some(subscription) = host.subscribe_service_worker_push(&scope_url, user_visible_only)
+    else {
+        reject_service_worker_promise_with_type_error(
+            scope,
+            resolver,
+            "Failed to execute 'subscribe' on 'PushManager': no active Service Worker registration is available.",
+        );
+        return;
+    };
+    let value = build_service_worker_push_subscription_object(scope, &scope_url, &subscription)
+        .map(v8::Local::into)
+        .unwrap_or_else(|| v8::null(scope).into());
+    let _ = resolver.resolve(scope, value);
+}
+
+fn service_worker_push_manager_get_subscription_callback<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: v8::FunctionCallbackArguments<'s>,
+    mut rv: v8::ReturnValue<'s, v8::Value>,
+) {
+    let Some(resolver) = v8::PromiseResolver::new(scope) else {
+        return;
+    };
+    let promise = resolver.get_promise(scope);
+    rv.set(promise.into());
+
+    let Some(scope_url) = service_worker_push_manager_scope_from_this(scope, args.this()) else {
+        reject_service_worker_promise_with_type_error(
+            scope,
+            resolver,
+            "Failed to execute 'getSubscription' on 'PushManager': registration scope is unavailable.",
+        );
+        return;
+    };
+    let Some(host_ptr) = context_host_ptr_from_global_bridge(scope) else {
+        reject_service_worker_promise(
+            scope,
+            resolver,
+            "failed to get native bridge for PushManager.getSubscription",
+        );
+        return;
+    };
+    let host = unsafe { &*host_ptr };
+    let value = host
+        .service_worker_push_subscription(&scope_url)
+        .and_then(|subscription| {
+            build_service_worker_push_subscription_object(scope, &scope_url, &subscription)
+        })
+        .map(v8::Local::into)
+        .unwrap_or_else(|| v8::null(scope).into());
+    let _ = resolver.resolve(scope, value);
+}
+
+fn service_worker_push_manager_permission_state_callback<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    _args: v8::FunctionCallbackArguments<'s>,
+    mut rv: v8::ReturnValue<'s, v8::Value>,
+) {
+    let Some(resolver) = v8::PromiseResolver::new(scope) else {
+        return;
+    };
+    let promise = resolver.get_promise(scope);
+    rv.set(promise.into());
+    let state = service_worker_push_permission_state(scope);
+    let value = v8_string(scope, &state)
+        .map(v8::Local::into)
+        .unwrap_or_else(|| v8::undefined(scope).into());
+    let _ = resolver.resolve(scope, value);
+}
+
+fn service_worker_push_permission_state(scope: &mut v8::PinScope<'_, '_>) -> String {
+    let Some(host_ptr) = context_host_ptr_from_global_bridge(scope) else {
+        return "prompt".to_owned();
+    };
+    let host = unsafe { &*host_ptr };
+    if !aries_url::is_potentially_trustworthy_url(host.document_url()) {
+        return "denied".to_owned();
+    }
+    match host.permission_state("notifications") {
+        "granted" => "granted",
+        "denied" => "denied",
+        _ => "prompt",
+    }
+    .to_owned()
+}
+
+fn service_worker_push_subscribe_user_visible_only(
+    scope: &mut v8::PinScope<'_, '_>,
+    value: v8::Local<'_, v8::Value>,
+) -> bool {
+    let Ok(options) = v8::Local::<v8::Object>::try_from(value) else {
+        return false;
+    };
+    options
+        .get(scope, v8str(scope, "userVisibleOnly").into())
+        .is_some_and(|value| value.boolean_value(scope))
+}
+
+pub(crate) fn settle_service_worker_unregister_completion<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    resolver: v8::Local<'s, v8::PromiseResolver>,
+    removed: bool,
+) {
+    let _ = resolver.resolve(scope, v8::Boolean::new(scope, removed).into());
+}
+
+fn reject_service_worker_promise(
+    scope: &mut v8::PinScope<'_, '_>,
+    resolver: v8::Local<'_, v8::PromiseResolver>,
+    message: &str,
+) {
+    let message = v8_string(scope, message).unwrap_or_else(|| v8_string(scope, "").unwrap());
+    let error = v8::Exception::error(scope, message);
+    let _ = resolver.reject(scope, error);
+}
+
+fn reject_service_worker_promise_with_type_error(
+    scope: &mut v8::PinScope<'_, '_>,
+    resolver: v8::Local<'_, v8::PromiseResolver>,
+    message: &str,
+) {
+    let message = v8_string(scope, message).unwrap_or_else(|| v8_string(scope, "").unwrap());
+    let error = v8::Exception::type_error(scope, message);
+    let _ = resolver.reject(scope, error);
+}
+
+fn reject_service_worker_promise_with_dom_exception(
+    scope: &mut v8::PinScope<'_, '_>,
+    resolver: v8::Local<'_, v8::PromiseResolver>,
+    message: &str,
+    name: &str,
+) {
+    let error = crate::context_bootstrap::new_dom_exception_value(scope, message, name);
+    let _ = resolver.reject(scope, error);
+}
+
+fn reject_service_worker_registration_promise(
+    scope: &mut v8::PinScope<'_, '_>,
+    resolver: v8::Local<'_, v8::PromiseResolver>,
+    error: ServiceWorkerRegistrationError,
+) {
+    if error.kind.rejects_as_type_error_for_update() {
+        reject_service_worker_promise_with_type_error(scope, resolver, &error.message);
+    } else {
+        reject_service_worker_promise_with_dom_exception(
+            scope,
+            resolver,
+            &error.message,
+            error.kind.dom_exception_name(),
+        );
+    }
+}
+
+fn reject_service_worker_navigation_preload_state_error(
+    scope: &mut v8::PinScope<'_, '_>,
+    resolver: v8::Local<'_, v8::PromiseResolver>,
+    error: ServiceWorkerNavigationPreloadStateError,
+) {
+    match error {
+        ServiceWorkerNavigationPreloadStateError::InvalidState => {
+            reject_service_worker_promise_with_dom_exception(
+                scope,
+                resolver,
+                "Registration failed - no active Service Worker",
+                "InvalidStateError",
+            );
+        }
+        ServiceWorkerNavigationPreloadStateError::StorageFailure => {
+            reject_service_worker_promise_with_type_error(
+                scope,
+                resolver,
+                "Failed to persist navigation preload state.",
+            );
+        }
+    }
+}
+
+fn service_worker_registration_options<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: &v8::FunctionCallbackArguments<'s>,
+) -> Option<ServiceWorkerRegistrationOptions> {
+    let context = webidl::Context::argument("ServiceWorkerContainer.register", 2);
+    match webidl::dictionary_arg(args, 1, context) {
+        Ok(Some(options)) => {
+            match webidl::parse_dictionary_object::<ServiceWorkerRegistrationOptions>(
+                scope, options,
+            ) {
+                Ok(options) => Some(options),
+                Err(error) => {
+                    webidl::throw_error(scope, &error);
+                    None
+                }
+            }
+        }
+        Ok(None) => Some(ServiceWorkerRegistrationOptions::default()),
+        Err(error) => {
+            webidl::throw_error(scope, &error);
+            None
+        }
+    }
+}
+
+fn registration_record<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    registration: v8::Local<'s, v8::Object>,
+) -> Option<Rc<Registration>> {
+    match objects::binding(scope, registration)? {
+        Binding::Registration(record) => Some(record),
+        _ => None,
+    }
+}
+
+fn service_worker_update_via_cache_getter_callback<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: v8::FunctionCallbackArguments<'s>,
+    mut rv: v8::ReturnValue<'s, v8::Value>,
+) {
+    if let Some(record) = registration_record(scope, args.this()) {
+        rv.set(v8str(scope, record.attributes.borrow().update_via_cache).into());
+    }
+}
+
+fn service_worker_registration_installing_getter_callback<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: v8::FunctionCallbackArguments<'s>,
+    mut rv: v8::ReturnValue<'s, v8::Value>,
+) {
+    rv.set(service_worker_registration_worker(
+        scope,
+        args.this(),
+        |attrs| attrs.installing.clone(),
+    ));
+}
+
+fn service_worker_registration_waiting_getter_callback<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: v8::FunctionCallbackArguments<'s>,
+    mut rv: v8::ReturnValue<'s, v8::Value>,
+) {
+    rv.set(service_worker_registration_worker(
+        scope,
+        args.this(),
+        |attrs| attrs.waiting.clone(),
+    ));
+}
+
+fn service_worker_registration_active_getter_callback<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: v8::FunctionCallbackArguments<'s>,
+    mut rv: v8::ReturnValue<'s, v8::Value>,
+) {
+    rv.set(service_worker_registration_worker(
+        scope,
+        args.this(),
+        |attrs| attrs.active.clone(),
+    ));
+}
+
+fn service_worker_registration_worker<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    registration: v8::Local<'s, v8::Object>,
+    phase: impl FnOnce(&RegistrationAttributes) -> Option<Rc<Worker>>,
+) -> v8::Local<'s, v8::Value> {
+    let worker = registration_record(scope, registration)
+        .and_then(|record| phase(&record.attributes.borrow()));
+    if let Some(worker) = worker
+        && let Some(container) = get_private_object(
+            scope,
+            registration,
+            SERVICE_WORKER_REGISTRATION_CONTAINER_SLOT,
+        )
+    {
+        return service_worker_view(scope, container, worker).into();
+    }
+    v8::null(scope).into()
+}
+
+fn build_service_worker_registration_object<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    container: v8::Local<'s, v8::Object>,
+    snapshot: &ServiceWorkerRegistrationSnapshot,
+    record: Rc<Registration>,
+) -> v8::Local<'s, v8::Object> {
+    ensure_service_worker_constructor(scope, "ServiceWorkerRegistration");
+    let scope_url = snapshot.scope_url().as_str();
+    let sync_manager = build_service_worker_sync_manager(scope, scope_url);
+    let periodic_sync_manager = build_service_worker_periodic_sync_manager(scope, scope_url);
+    let push_manager = build_service_worker_push_manager(scope, scope_url);
+    let navigation_preload = build_service_worker_navigation_preload_manager(scope, scope_url);
+    let declaration = ServiceWorkerRegistrationObjectDeclaration::new(
+        scope_url.to_owned(),
+        sync_manager,
+        periodic_sync_manager,
+        push_manager,
+        navigation_preload,
+    );
+    let registration = bind_declared_service_worker_object(scope, &declaration);
+    set_private_value(
+        scope,
+        registration,
+        SERVICE_WORKER_REGISTRATION_CONTAINER_SLOT,
+        container.into(),
+    );
+    let registration_id = v8::BigInt::new_from_u64(scope, snapshot.registration_id().as_u64());
+    set_private_value(
+        scope,
+        registration,
+        SERVICE_WORKER_REGISTRATION_ID_SLOT,
+        registration_id.into(),
+    );
+    mark_service_worker_registration_event_target(scope, registration);
+    if let Some(scope_value) = v8_string(scope, scope_url) {
+        define_non_enumerable_value_property(
+            scope,
+            registration,
+            SERVICE_WORKER_REGISTRATION_SCOPE_SLOT,
+            scope_value.into(),
+        );
+    }
+    let owner = service_worker_container_owner_scope(scope, container);
+    service_worker_worker_set_owner_scope(scope, registration, owner);
+    record
+        .views
+        .attach(scope, registration, Binding::Registration(record.clone()));
+    retain_service_worker_view(scope, container, registration);
+    registration
+}
+
+fn publish_service_worker_registration<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    container: v8::Local<'s, v8::Object>,
+    info: &ServiceWorkerRegistrationObjectInfo,
+) -> v8::Local<'s, v8::Object> {
+    let context = container
+        .get_creation_context(scope)
+        .expect("an accepted registration result must have a live container realm");
+    let scope = &mut v8::ContextScope::new(scope, context);
+    let record = ensure_container_objects(scope, container).initialize_registration(info);
+    if let Some(registration) = record.views.in_realm(scope, context) {
+        return registration;
+    }
+    build_service_worker_registration_object(scope, container, &info.snapshot, record)
+}
+
+fn build_service_worker_sync_manager<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    scope_url: &str,
+) -> Option<v8::Local<'s, v8::Object>> {
+    let declaration = ServiceWorkerSyncManagerDeclaration::new();
+    let sync_manager = bind_declared_service_worker_object(scope, &declaration);
+    let scope_value = v8_string(scope, scope_url)?;
+    define_non_enumerable_value_property(
+        scope,
+        sync_manager,
+        SERVICE_WORKER_SYNC_MANAGER_SCOPE_SLOT,
+        scope_value.into(),
+    );
+    Some(sync_manager)
+}
+
+fn build_service_worker_periodic_sync_manager<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    scope_url: &str,
+) -> Option<v8::Local<'s, v8::Object>> {
+    let declaration = ServiceWorkerPeriodicSyncManagerDeclaration::new();
+    let periodic_sync_manager = bind_declared_service_worker_object(scope, &declaration);
+    let scope_value = v8_string(scope, scope_url)?;
+    define_non_enumerable_value_property(
+        scope,
+        periodic_sync_manager,
+        SERVICE_WORKER_PERIODIC_SYNC_MANAGER_SCOPE_SLOT,
+        scope_value.into(),
+    );
+    Some(periodic_sync_manager)
+}
+
+fn build_service_worker_push_manager<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    scope_url: &str,
+) -> Option<v8::Local<'s, v8::Object>> {
+    let declaration = ServiceWorkerPushManagerDeclaration::new();
+    let push_manager = bind_declared_service_worker_object(scope, &declaration);
+    let scope_value = v8_string(scope, scope_url)?;
+    define_non_enumerable_value_property(
+        scope,
+        push_manager,
+        SERVICE_WORKER_PUSH_MANAGER_SCOPE_SLOT,
+        scope_value.into(),
+    );
+    Some(push_manager)
+}
+
+fn build_service_worker_navigation_preload_manager<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    scope_url: &str,
+) -> Option<v8::Local<'s, v8::Object>> {
+    ensure_service_worker_constructor(scope, "NavigationPreloadManager");
+    let declaration = ServiceWorkerNavigationPreloadManagerDeclaration::new();
+    let navigation_preload = bind_declared_service_worker_object(scope, &declaration);
+    let scope_value = v8_string(scope, scope_url)?;
+    define_non_enumerable_value_property(
+        scope,
+        navigation_preload,
+        SERVICE_WORKER_NAVIGATION_PRELOAD_MANAGER_SCOPE_SLOT,
+        scope_value.into(),
+    );
+    Some(navigation_preload)
+}
+
+fn build_service_worker_navigation_preload_state_object<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    state: &ServiceWorkerNavigationPreloadState,
+) -> v8::Local<'s, v8::Object> {
+    let declaration = ServiceWorkerNavigationPreloadStateDeclaration::new(
+        state.enabled,
+        state.header_value.clone(),
+    );
+    bind_declared_service_worker_object(scope, &declaration)
+}
+
+fn build_service_worker_push_subscription_object<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    scope_url: &url::Url,
+    snapshot: &crate::service_worker_runtime::ServiceWorkerPushSubscriptionSnapshot,
+) -> Option<v8::Local<'s, v8::Object>> {
+    let subscription = aries_webapi::push_values::new_subscription(
+        scope,
+        &snapshot.endpoint,
+        snapshot.user_visible_only,
+        service_worker_push_subscription_unsubscribe_callback,
+    )?;
+    let scope_value = v8_string(scope, scope_url.as_str())?;
+    define_non_enumerable_value_property(
+        scope,
+        subscription,
+        SERVICE_WORKER_PUSH_SUBSCRIPTION_SCOPE_SLOT,
+        scope_value.into(),
+    );
+    Some(subscription)
+}
+
+fn service_worker_push_subscription_unsubscribe_callback<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: v8::FunctionCallbackArguments<'s>,
+    mut rv: v8::ReturnValue<'s, v8::Value>,
+) {
+    let Some(resolver) = v8::PromiseResolver::new(scope) else {
+        return;
+    };
+    let promise = resolver.get_promise(scope);
+    rv.set(promise.into());
+    let Some(scope_url) = service_worker_push_subscription_scope_from_this(scope, args.this())
+    else {
+        reject_service_worker_promise_with_type_error(
+            scope,
+            resolver,
+            "Failed to execute 'unsubscribe' on 'PushSubscription': registration scope is unavailable.",
+        );
+        return;
+    };
+    let Some(host_ptr) = context_host_ptr_from_global_bridge(scope) else {
+        reject_service_worker_promise(
+            scope,
+            resolver,
+            "failed to get native bridge for PushSubscription.unsubscribe",
+        );
+        return;
+    };
+    let host = unsafe { &*host_ptr };
+    let unsubscribed = host.unsubscribe_service_worker_push(&scope_url);
+    let _ = resolver.resolve(scope, v8::Boolean::new(scope, unsubscribed).into());
+}
+
+fn service_worker_registration_scope_from_this(
+    scope: &mut v8::PinScope<'_, '_>,
+    registration: v8::Local<'_, v8::Object>,
+) -> Option<url::Url> {
+    let value =
+        object_own_hidden_value(scope, registration, SERVICE_WORKER_REGISTRATION_SCOPE_SLOT)?;
+    let scope_string = value.to_string(scope)?.to_rust_string_lossy(scope);
+    url::Url::parse(&scope_string).ok()
+}
+
+fn service_worker_registration_id_from_object<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    registration: v8::Local<'s, v8::Object>,
+) -> Option<ServiceWorkerRegistrationId> {
+    let value = get_private_value(scope, registration, SERVICE_WORKER_REGISTRATION_ID_SLOT)?;
+    let id = v8::Local::<v8::BigInt>::try_from(value).ok()?;
+    let (id, lossless) = id.u64_value();
+    lossless.then(|| ServiceWorkerRegistrationId::from_u64_for_binding(id))
+}
+
+fn service_worker_sync_manager_scope_from_this(
+    scope: &mut v8::PinScope<'_, '_>,
+    sync_manager: v8::Local<'_, v8::Object>,
+) -> Option<url::Url> {
+    let value =
+        object_own_hidden_value(scope, sync_manager, SERVICE_WORKER_SYNC_MANAGER_SCOPE_SLOT)?;
+    let scope_string = value.to_string(scope)?.to_rust_string_lossy(scope);
+    url::Url::parse(&scope_string).ok()
+}
+
+fn service_worker_push_manager_scope_from_this(
+    scope: &mut v8::PinScope<'_, '_>,
+    push_manager: v8::Local<'_, v8::Object>,
+) -> Option<url::Url> {
+    let value =
+        object_own_hidden_value(scope, push_manager, SERVICE_WORKER_PUSH_MANAGER_SCOPE_SLOT)?;
+    let scope_string = value.to_string(scope)?.to_rust_string_lossy(scope);
+    url::Url::parse(&scope_string).ok()
+}
+
+fn service_worker_push_subscription_scope_from_this(
+    scope: &mut v8::PinScope<'_, '_>,
+    subscription: v8::Local<'_, v8::Object>,
+) -> Option<url::Url> {
+    let value = object_own_hidden_value(
+        scope,
+        subscription,
+        SERVICE_WORKER_PUSH_SUBSCRIPTION_SCOPE_SLOT,
+    )?;
+    let scope_string = value.to_string(scope)?.to_rust_string_lossy(scope);
+    url::Url::parse(&scope_string).ok()
+}
+
+fn service_worker_state_getter_callback<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: v8::FunctionCallbackArguments<'s>,
+    mut rv: v8::ReturnValue<'s, v8::Value>,
+) {
+    if let Some(Binding::Worker(worker)) = objects::binding(scope, args.this()) {
+        rv.set(v8str(scope, worker.record.state().as_str()).into());
+    }
+}
+
+fn service_worker_view<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    container: v8::Local<'s, v8::Object>,
+    record: Rc<Worker>,
+) -> v8::Local<'s, v8::Object> {
+    let context = container
+        .get_creation_context(scope)
+        .expect("live ServiceWorker container realm");
+    if let Some(worker) = record.views.in_realm(scope, context) {
+        return worker;
+    }
+    let scope = &mut v8::ContextScope::new(scope, context);
+    ensure_service_worker_constructor(scope, "ServiceWorker");
+    let declaration = ServiceWorkerObjectDeclaration::new(record.record.script_url().to_owned());
+    let worker = bind_declared_service_worker_object(scope, &declaration);
+    mark_service_worker_worker_event_target(scope, worker);
+    if let Some(version_id) = record.record.version_id() {
+        service_worker_worker_set_version_id(scope, worker, version_id);
+    }
+    let owner = service_worker_container_owner_scope(scope, container);
+    service_worker_worker_set_owner_scope(scope, worker, owner);
+    if record.record.state() != ServiceWorkerVersionLifecycleState::Redundant {
+        retain_service_worker_view(scope, container, worker);
+    }
+    record
+        .views
+        .attach(scope, worker, Binding::Worker(record.clone()));
+    worker
+}
+
+fn retained_service_worker_views<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    container: v8::Local<'s, v8::Object>,
+) -> Option<v8::Local<'s, v8::Map>> {
+    get_private_value(scope, container, SERVICE_WORKER_ACTIVE_VIEWS_SLOT)
+        .and_then(|value| v8::Local::<v8::Map>::try_from(value).ok())
+}
+
+fn retain_service_worker_view<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    container: v8::Local<'s, v8::Object>,
+    view: v8::Local<'s, v8::Object>,
+) {
+    let views = retained_service_worker_views(scope, container).unwrap_or_else(|| {
+        let views = v8::Map::new(scope);
+        set_private_value(
+            scope,
+            container,
+            SERVICE_WORKER_ACTIVE_VIEWS_SLOT,
+            views.into(),
+        );
+        views
+    });
+    let _ = views.set(scope, view.into(), view.into());
+}
+
+pub(crate) fn retire_service_worker_container<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    container: v8::Local<'s, v8::Object>,
+) {
+    if let Some(objects) = objects::container_objects(scope, container) {
+        objects.set_controller(None);
+    }
+    let undefined = v8::undefined(scope);
+    set_private_value(
+        scope,
+        container,
+        SERVICE_WORKER_ACTIVE_VIEWS_SLOT,
+        undefined.into(),
+    );
+}
+
+fn ensure_container_objects<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    container: v8::Local<'s, v8::Object>,
+) -> Rc<ServiceWorkerWindowObjects> {
+    objects::container_objects(scope, container).unwrap_or_else(|| {
+        let objects = Rc::new(ServiceWorkerWindowObjects::default());
+        objects::bind_container(scope, container, objects.clone());
+        objects
+    })
+}
+
+fn ensure_service_worker_constructor(scope: &mut v8::PinScope<'_, '_>, name: &'static str) {
+    if crate::util::global_constructor_object(scope, name).is_some() {
+        return;
+    }
+    let global = scope.get_current_context().global(scope);
+    let template = v8::FunctionTemplate::builder(illegal_constructor_callback)
+        .length(0)
+        .build(scope);
+    template.set_class_name(v8str(scope, name));
+    let Some(constructor) = template.get_function(scope) else {
+        return;
+    };
+    let _ = define_global_value(scope, global, name, constructor.into());
+    if let Some(prototype) = constructor
+        .get(scope, v8str(scope, "prototype").into())
+        .and_then(|value| v8::Local::<v8::Object>::try_from(value).ok())
+    {
+        let _ = prototype.define_own_property(
+            scope,
+            v8::Symbol::get_to_string_tag(scope).into(),
+            v8str(scope, name).into(),
+            v8::PropertyAttribute::DONT_ENUM,
+        );
+    }
+}
+
+pub(crate) fn initialize_service_worker_container<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    container: v8::Local<'s, v8::Object>,
+) {
+    if get_private_value(
+        scope,
+        container,
+        SERVICE_WORKER_CONTAINER_READY_RESOLVER_SLOT,
+    )
+    .is_some()
+    {
+        return;
+    }
+    ensure_service_worker_constructor(scope, "ServiceWorker");
+    ensure_service_worker_constructor(scope, "ServiceWorkerRegistration");
+    let Some(resolver) = v8::PromiseResolver::new(scope) else {
+        return;
+    };
+    set_private_value(
+        scope,
+        container,
+        SERVICE_WORKER_CONTAINER_READY_RESOLVER_SLOT,
+        resolver.into(),
+    );
+    let promise = resolver.get_promise(scope);
+    let _ = container.define_own_property(
+        scope,
+        v8str(scope, "ready").into(),
+        promise.into(),
+        v8::PropertyAttribute::NONE,
+    );
+    attach_service_worker_container(scope, container, Some(resolver));
+}
+
+pub(crate) fn rebind_service_worker_container<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    container: v8::Local<'s, v8::Object>,
+) {
+    let resolver = get_private_value(
+        scope,
+        container,
+        SERVICE_WORKER_CONTAINER_READY_RESOLVER_SLOT,
+    )
+    .map(|value| {
+        // SAFETY: initialization stores only the original PromiseResolver in this slot.
+        unsafe { v8::Local::<v8::PromiseResolver>::cast_unchecked(value) }
+    })
+    .filter(|resolver| resolver.get_promise(scope).state() == v8::PromiseState::Pending);
+    attach_service_worker_container(scope, container, resolver);
+}
+
+fn attach_service_worker_container<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    container: v8::Local<'s, v8::Object>,
+    ready: Option<v8::Local<'s, v8::PromiseResolver>>,
+) {
+    let Some(host_ptr) = context_host_ptr_from_global_bridge(scope) else {
+        return;
+    };
+    let owner = service_worker_container_owner_scope(scope, container);
+    let host = unsafe { &mut *host_ptr };
+    let Some(context) = host.service_worker_window_request_context(owner) else {
+        return;
+    };
+    let Some(objects) = host.track_service_worker_container(scope, container, &context) else {
+        return;
+    };
+    let previous = objects::container_objects(scope, container);
+    if previous
+        .as_ref()
+        .is_none_or(|previous| !Rc::ptr_eq(previous, &objects))
+    {
+        retire_service_worker_container(scope, container);
+        objects::bind_container(scope, container, objects);
+    }
+    if let Some(ready) = ready {
+        host.install_pending_service_worker_ready(scope, ready, context, container);
+        host.watch_pending_service_worker_ready();
+    }
+}
+
+pub(in crate::context_bootstrap) fn refresh_lightweight_popup_service_worker_container<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    container: v8::Local<'s, v8::Object>,
+) {
+    let Some(host_ptr) = context_host_ptr_from_global_bridge(scope) else {
+        return;
+    };
+    let host = unsafe { &mut *host_ptr };
+    let owner = service_worker_container_owner_scope(scope, container);
+    let Some(context) = host.service_worker_window_request_context(owner) else {
+        return;
+    };
+    let window = context.owner().window_document_owner().window_identity();
+    let Some(bound) = objects::container_objects(scope, container) else {
+        rebind_service_worker_container(scope, container);
+        return;
+    };
+    if host
+        .service_worker_objects_for_window(window)
+        .is_none_or(|current| !Rc::ptr_eq(&current, &bound))
+    {
+        set_private_value(
+            scope,
+            container,
+            SERVICE_WORKER_CONTAINER_READY_RESOLVER_SLOT,
+            v8::undefined(scope).into(),
+        );
+        initialize_service_worker_container(scope, container);
+    }
+}
+
+fn mark_service_worker_registration_event_target<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    registration: v8::Local<'s, v8::Object>,
+) {
+    initialize_simple_event_target(scope, registration);
+}
+
+fn mark_service_worker_worker_event_target<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    worker: v8::Local<'s, v8::Object>,
+) {
+    initialize_simple_event_target(scope, worker);
+}
+
+fn service_worker_post_message_callback<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: v8::FunctionCallbackArguments<'s>,
+    _rv: v8::ReturnValue<'_, v8::Value>,
+) {
+    if args.length() == 0 {
+        throw_type_error(
+            scope,
+            "Failed to execute 'postMessage' on 'ServiceWorker': 1 argument required, but only 0 present.",
+        );
+        return;
+    }
+    let Some(version_id) = service_worker_worker_version_id_value(scope, args.this()) else {
+        return;
+    };
+    let transfer_arg = (args.length() > 1).then(|| args.get(1));
+    let Some(payload) = crate::context_bootstrap::structured_serialize_value_for_post_message(
+        scope,
+        args.get(0),
+        transfer_arg,
+        "ServiceWorker",
+    ) else {
+        return;
+    };
+    let Some(host_ptr) = context_host_ptr_from_global_bridge(scope) else {
+        return;
+    };
+    let owner = service_worker_worker_owner_scope(scope, args.this());
+    let _ = unsafe { &*host_ptr }.dispatch_service_worker_message(version_id, owner, payload);
+}
+
+fn service_worker_worker_set_version_id<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    worker: v8::Local<'s, v8::Object>,
+    version_id: crate::service_worker_runtime::ServiceWorkerVersionId,
+) {
+    if let Some(value) = v8_string(scope, &version_id.as_u64().to_string()) {
+        define_non_enumerable_value_property(
+            scope,
+            worker,
+            SERVICE_WORKER_WORKER_VERSION_ID_SLOT,
+            value.into(),
+        );
+    }
+}
+
+pub(in crate::context_bootstrap) fn service_worker_object_set_owner_scope<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    object: v8::Local<'s, v8::Object>,
+    owner: OwnerDispatchScope,
+) {
+    let owner_token = service_worker_owner_token_value(scope, owner);
+    set_private_value(scope, object, SERVICE_WORKER_OWNER_TOKEN_SLOT, owner_token);
+}
+
+fn service_worker_worker_set_owner_scope<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    worker: v8::Local<'s, v8::Object>,
+    owner: OwnerDispatchScope,
+) {
+    service_worker_object_set_owner_scope(scope, worker, owner);
+}
+
+fn service_worker_worker_owner_scope<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    worker: v8::Local<'s, v8::Object>,
+) -> OwnerDispatchScope {
+    service_worker_owner_scope_from_object(scope, worker)
+}
+
+fn service_worker_owner_scope_from_object<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    object: v8::Local<'s, v8::Object>,
+) -> OwnerDispatchScope {
+    let Some(token) = get_private_value(scope, object, SERVICE_WORKER_OWNER_TOKEN_SLOT)
+        .and_then(|value| value.to_string(scope))
+        .map(|value| value.to_rust_string_lossy(scope))
+    else {
+        return OwnerDispatchScope::Top;
+    };
+    if let Some(raw) = token.strip_prefix("child:")
+        && let Ok(index) = raw.parse::<usize>()
+    {
+        return OwnerDispatchScope::Child(DomHandle::new(index));
+    }
+    if let Some(raw) = token.strip_prefix("popup:")
+        && let Ok(popup_id) = raw.parse::<u64>()
+        && popup_id != 0
+    {
+        return OwnerDispatchScope::LightweightPopup(popup_id);
+    }
+    OwnerDispatchScope::Top
+}
+
+fn service_worker_worker_version_id(
+    scope: &mut v8::PinScope<'_, '_>,
+    worker: v8::Local<'_, v8::Object>,
+) -> Option<String> {
+    object_own_hidden_value(scope, worker, SERVICE_WORKER_WORKER_VERSION_ID_SLOT)
+        .and_then(|value| value.to_string(scope))
+        .map(|value| value.to_rust_string_lossy(scope))
+}
+
+fn service_worker_worker_version_id_value(
+    scope: &mut v8::PinScope<'_, '_>,
+    worker: v8::Local<'_, v8::Object>,
+) -> Option<crate::service_worker_runtime::ServiceWorkerVersionId> {
+    let raw = service_worker_worker_version_id(scope, worker)?
+        .parse::<u64>()
+        .ok()?;
+    Some(crate::service_worker_runtime::ServiceWorkerVersionId::from_u64_for_binding(raw))
+}
+
+fn dispatch_service_worker_simple_event<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    target: v8::Local<'s, v8::Object>,
+    event_type: &'static str,
+) -> ServiceWorkerInternalEventCallbackDispatchEffect {
+    let callback_effect = if crate::context_bootstrap::simple_object_event_listeners_snapshot(
+        scope, target, event_type,
+    )
+    .is_empty()
+    {
+        ServiceWorkerInternalEventCallbackDispatchEffect::NoCallbackBodyDispatched
+    } else {
+        ServiceWorkerInternalEventCallbackDispatchEffect::CallbackBodyDispatched
+    };
+    let event = v8::Object::new(scope);
+    let _ = PlainEventDeclaration::new(v8str(scope, event_type)).initialize(scope, event);
+    dispatch_simple_event_target_event(scope, target, event_type, event);
+    callback_effect
+}
+
+fn new_service_worker_message_event<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    event_type: &str,
+    data: v8::Local<'s, v8::Value>,
+    origin: &str,
+    source: v8::Local<'s, v8::Value>,
+    ports: v8::Local<'s, v8::Array>,
+) -> Option<v8::Local<'s, v8::Object>> {
+    crate::context_bootstrap::construct_original_message_event(
+        scope,
+        event_type,
+        data,
+        origin,
+        &[],
+        source,
+        ports,
+    )
+}

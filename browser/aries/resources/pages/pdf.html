@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>PDF</title>
+    <link rel="stylesheet" href="./internal.css" />
+    <style>
+      body { background: #3a3a40; }
+      #bar { position: sticky; top: 0; display: flex; gap: 8px; align-items: center; padding: 8px 12px; background: var(--bg); border-bottom: 1px solid var(--line); z-index: 1; }
+      #pages { display: flex; flex-direction: column; align-items: center; gap: 12px; padding: 16px; }
+      canvas { background: #fff; max-width: 100%; box-shadow: 0 2px 10px #0006; }
+      #msg { padding: 24px; color: #fff; text-align: center; }
+    </style>
+    <script src="./aries-bridge.js"></script>
+  </head>
+  <body>
+    <div id="bar">
+      <button id="out">−</button><span id="zoom">100%</span><button id="in">+</button>
+      <span id="count" style="color:var(--muted)"></span>
+    </div>
+    <div id="msg">Loading…</div>
+    <div id="pages"></div>
+    <script type="module" src="./pdf-viewer.js"></script>
+  </body>
+</html>

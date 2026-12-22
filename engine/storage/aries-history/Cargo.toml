@@ -1,0 +1,13 @@
+[package]
+license.workspace = true
+name = "aries-history"
+version = "0.1.0"
+edition = "2024"
+description = "Native Window history records and state for Aries"
+
+[dependencies]
+aries-session-history = { path = "../aries-session-history" }
+aries-structured-clone = { path = "../../script/aries-structured-clone" }
+
+[lints]
+workspace = true

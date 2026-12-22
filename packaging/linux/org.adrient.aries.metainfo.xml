@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>org.adrient.aries</id>
+  <name>Aries</name>
+  <summary>A light, fast web browser with built-in AI, by Adrient</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT OR Apache-2.0</project_license>
+  <developer_name>Adrient</developer_name>
+  <url type="homepage">https://adrient.com</url>
+  <url type="vcs-browser">https://github.com/Adrient-tech/Aries</url>
+  <launchable type="desktop-id">org.adrient.aries.desktop</launchable>
+  <description>
+    <p>Aries is a light, fast browser by Adrient with an AI panel that can read and act on pages with your permission.</p>
+  </description>
+  <provides>
+    <binary>aries</binary>
+  </provides>
+  <categories>
+    <category>Network</category>
+    <category>WebBrowser</category>
+  </categories>
+</component>

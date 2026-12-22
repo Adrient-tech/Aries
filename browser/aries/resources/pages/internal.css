@@ -1,0 +1,14 @@
+/* Shared look of the plain aries:// information pages. */
+:root { color-scheme: light dark; --bg: #fff; --fg: #1b1b1f; --muted: #6b6b76; --line: #0002; --card: #00000008; }
+@media (prefers-color-scheme: dark) { :root { --bg: #17171a; --fg: #ececf1; --muted: #9a9aa6; --line: #fff2; --card: #ffffff0d; } }
+html, body { margin: 0; background: var(--bg); color: var(--fg); font: 14px/1.5 system-ui, sans-serif; }
+main { max-width: 860px; margin: 0 auto; padding: 32px 24px 64px; }
+h1 { font-size: 22px; margin: 0 0 4px; }
+h2 { font-size: 15px; margin: 28px 0 8px; }
+p.sub { color: var(--muted); margin: 0 0 20px; }
+table { width: 100%; border-collapse: collapse; }
+td, th { text-align: left; vertical-align: top; padding: 7px 10px; border-top: 1px solid var(--line); word-break: break-all; }
+td:first-child, th:first-child { width: 34%; color: var(--muted); word-break: normal; }
+pre { background: var(--card); padding: 10px 12px; border-radius: 10px; overflow: auto; white-space: pre-wrap; max-height: 320px; }
+button, input { font: inherit; color: inherit; background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 6px 12px; }
+.error { color: #c0392b; }

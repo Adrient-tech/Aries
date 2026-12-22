@@ -1,0 +1,46 @@
+[package]
+license.workspace = true
+name = "aries-webapi"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+media-ext = []
+
+[dependencies]
+brotlic = "0.8.2"
+flate2 = { version = "1.1.9", default-features = false, features = ["zlib"] }
+aries-streams = { path = "../aries-streams" }
+aries-file-api = { path = "../aries-file-api" }
+encoding_rs = "0.8"
+parking_lot = "0.12"
+aries-websocket-types = { path = "../../core/aries-types/aries-websocket-types" }
+aries-indexeddb-types = { path = "../../core/aries-types/aries-indexeddb-types" }
+base64 = "0.22"
+aries-browser-profile = { path = "../../storage/aries-browser-profile" }
+aries-time = { path = "../../core/aries-time" }
+aries-web-mime = { path = "../../net/aries-web-mime" }
+http = "1"
+serde_json = "1.0.145"
+aries-fetch-types = { path = "../../core/aries-types/aries-fetch-types" }
+anyhow = "1.0.100"
+aries-url = { path = "../../net/aries-url" }
+aries-webidl-callback = { path = "../aries-webidl-callback" }
+cssparser = "0.38"
+aries-web-errors = { path = "../aries-web-errors" }
+aries-canvas = { path = "../../paint/aries-canvas" }
+aries-geometry = { path = "../../core/aries-geometry" }
+aries-svg = { path = "../../paint/aries-svg" }
+aries-v8-util = { path = "../aries-v8-util" }
+aries-webapi-declare = { path = "../aries-webapi-declare" }
+aries-webidl = { path = "../aries-webidl" }
+strum = { version = "0.28", features = ["derive"] }
+v8 = "152.2.0"
+url = "2.5.7"
+
+[dev-dependencies]
+fastrand = "2.3.0"
+aries-v8-test-util = { path = "../aries-v8-test-util" }
+
+[lints]
+workspace = true

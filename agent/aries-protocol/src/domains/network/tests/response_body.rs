@@ -1,0 +1,2305 @@
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
+use aries_core::page::{
+    ScriptNetworkOutputItem, SubresourceBodyFinished, SubresourceNetworkRequestHandle,
+    SubresourceRequestInitiatorType, SubresourceRequestSnapshot, SubresourceResourceType,
+    SubresourceResponseBody, SubresourceResponseStarted,
+};
+
+use crate::domains::network::{
+    NetworkBacklogProjectionContext, NetworkPreparedOutputs, PendingSubresourceNetworkActivity,
+    PendingSubresourceNetworkActivitySession, TargetNetworkBacklogRequestIdResolver,
+    TargetNetworkOutputQueue, TargetSubresourcePlanOutput,
+    emit_pending_network_backlog_activity_background_events,
+    start_observed_main_document_navigation_progress_background_events,
+};
+
+use super::*;
+
+fn bidi_network_context(session_id: &str) -> crate::automation::AutomationContext {
+    crate::automation::AutomationContext {
+        protocol: crate::automation::FrontendProtocol::WebDriverBidi,
+        session_id: Some(crate::automation::DevToolsSessionId::from(session_id)),
+        target_id: None,
+        browser_context_id: None,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn get_response_body_respects_recorded_session_visibility() {
+    let mut ctx = TestContext::new();
+    let mut bc = BrowserContext::new("BID-1".into());
+    bc.set_active_target_id("TID-1".to_owned());
+    bc.attach_active_session("SID-primary".to_owned());
+    bc.active_page_target_mut()
+        .runtime_slot
+        .enable_primary_network_events();
+    assert!(bc.assign_attached_session_to_target("TID-1", "SID-attached".to_owned()));
+    bc.enable_attached_network_events("SID-attached");
+    bc.record_captured_response_body(
+        "REQ-aux-only".to_owned(),
+        "aux-only body".to_owned(),
+        [Some("SID-attached".to_owned())],
+    );
+    ctx.with_fixture(|conn| conn.install_browser_context_fixture_for_test(bc));
+
+    ctx.process_async(json!({
+        "id": 7_280,
+        "method": "Network.getResponseBody",
+        "sessionId": "SID-primary",
+        "params": { "requestId": "REQ-aux-only" }
+    }))
+    .await;
+    ctx.expect_error(7_280, -32000, "No resource with given identifier found");
+
+    ctx.process_async(json!({
+        "id": 7_281,
+        "method": "Network.getResponseBody",
+        "sessionId": "SID-attached",
+        "params": { "requestId": "REQ-aux-only" }
+    }))
+    .await;
+    ctx.expect_result(
+        7_281,
+        json!({ "body": "aux-only body", "base64Encoded": false }),
+        Some("SID-attached"),
+    );
+}
+#[tokio::test(flavor = "multi_thread")]
+async fn get_response_body_requires_calling_session_network_listener() {
+    let mut ctx = TestContext::new();
+    let mut bc = BrowserContext::new("BID-1".into());
+    bc.set_active_target_id("TID-1".to_owned());
+    bc.attach_active_session("SID-primary".to_owned());
+    bc.active_page_target_mut()
+        .runtime_slot
+        .enable_primary_network_events();
+    assert!(bc.assign_attached_session_to_target("TID-1", "SID-attached".to_owned()));
+    bc.record_captured_response_body(
+        "REQ-shared".to_owned(),
+        "shared body".to_owned(),
+        [
+            Some("SID-primary".to_owned()),
+            Some("SID-attached".to_owned()),
+        ],
+    );
+    ctx.with_fixture(|conn| conn.install_browser_context_fixture_for_test(bc));
+
+    ctx.process_async(json!({
+        "id": 7_282,
+        "method": "Network.getResponseBody",
+        "sessionId": "SID-attached",
+        "params": { "requestId": "REQ-shared" }
+    }))
+    .await;
+    ctx.expect_error(7_282, -32000, "No resource with given identifier found");
+
+    ctx.process_async(json!({
+        "id": 7_283,
+        "method": "Network.enable",
+        "sessionId": "SID-attached",
+        "params": {}
+    }))
+    .await;
+    ctx.expect_result(7_283, json!({}), Some("SID-attached"));
+
+    ctx.process_async(json!({
+        "id": 7_284,
+        "method": "Network.getResponseBody",
+        "sessionId": "SID-attached",
+        "params": { "requestId": "REQ-shared" }
+    }))
+    .await;
+    ctx.expect_result(
+        7_284,
+        json!({ "body": "shared body", "base64Encoded": false }),
+        Some("SID-attached"),
+    );
+}
+#[tokio::test(flavor = "multi_thread")]
+async fn get_response_body_reports_pending_body_as_existing_without_data() {
+    let mut ctx = TestContext::new();
+    let mut bc = BrowserContext::new_with_page_for_test("BID-1", "TID-1");
+    bc.active_page_target_mut()
+        .runtime_slot
+        .enable_primary_network_events();
+    bc.record_pending_response_body("REQ-pending".to_owned(), [None::<String>]);
+    ctx.with_fixture(|conn| conn.install_browser_context_fixture_for_test(bc));
+
+    ctx.process_async(json!({
+        "id": 7_281,
+        "method": "Network.getResponseBody",
+        "params": { "requestId": "REQ-pending" }
+    }))
+    .await;
+    ctx.expect_error(
+        7_281,
+        -32000,
+        "No data found for resource with given identifier",
+    );
+}
+#[tokio::test(flavor = "multi_thread")]
+async fn get_response_body_ready_body_replaces_pending_body() {
+    let mut ctx = TestContext::new();
+    let mut bc = BrowserContext::new_with_page_for_test("BID-1", "TID-1");
+    bc.active_page_target_mut()
+        .runtime_slot
+        .enable_primary_network_events();
+    bc.record_pending_response_body("REQ-ready".to_owned(), [None::<String>]);
+    bc.record_captured_response_body(
+        "REQ-ready".to_owned(),
+        "ready body".to_owned(),
+        [None::<String>],
+    );
+    ctx.with_fixture(|conn| conn.install_browser_context_fixture_for_test(bc));
+
+    ctx.process_async(json!({
+        "id": 7_282,
+        "method": "Network.getResponseBody",
+        "params": { "requestId": "REQ-ready" }
+    }))
+    .await;
+    ctx.expect_result(
+        7_282,
+        json!({ "body": "ready body", "base64Encoded": false }),
+        None,
+    );
+}
+#[tokio::test(flavor = "multi_thread")]
+async fn get_response_body_rejects_bodies_over_materialization_limit() {
+    let mut config = FetchConfig::default();
+    config.set_connection_limits(None, None, Some(4));
+    let mut ctx = TestContext::from_conn(CdpConnection::new_with_fetch_config(config));
+    let mut bc = BrowserContext::new_with_page_for_test("BID-1", "TID-1");
+    bc.active_page_target_mut()
+        .runtime_slot
+        .enable_primary_network_events();
+    bc.record_captured_response_body("REQ-large".to_owned(), "hello".to_owned(), [None::<String>]);
+    ctx.with_fixture(|conn| conn.install_browser_context_fixture_for_test(bc));
+
+    ctx.process_async(json!({
+        "id": 7_282,
+        "method": "Network.getResponseBody",
+        "params": { "requestId": "REQ-large" }
+    }))
+    .await;
+    ctx.expect_error(
+        7_282,
+        -32000,
+        "response body is 5 bytes, exceeds CDP materialization limit of 4 bytes",
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn get_response_body_reports_default_single_resource_budget_eviction() {
+    let mut ctx = TestContext::new();
+    let mut bc = BrowserContext::new_with_page_for_test("BID-1", "TID-1");
+    bc.active_page_target_mut()
+        .runtime_slot
+        .enable_primary_network_events();
+    bc.record_captured_response_body_source(
+        "REQ-over-budget".to_owned(),
+        CapturedBody::from_bytes(vec![b'x'; 2_000_001]),
+        [None::<String>],
+    );
+    ctx.with_fixture(|conn| conn.install_browser_context_fixture_for_test(bc));
+
+    ctx.process_async(json!({
+        "id": 7_285,
+        "method": "Network.getResponseBody",
+        "params": { "requestId": "REQ-over-budget" }
+    }))
+    .await;
+    ctx.expect_error(
+        7_285,
+        -32000,
+        "Request content was evicted from inspector cache",
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn get_response_body_base64_encodes_non_utf8_captured_bytes() {
+    let mut ctx = TestContext::new();
+    let mut bc = BrowserContext::new_with_page_for_test("BID-1", "TID-1");
+    bc.active_page_target_mut()
+        .runtime_slot
+        .enable_primary_network_events();
+    bc.record_captured_response_body_source(
+        "REQ-binary".to_owned(),
+        CapturedBody::from_bytes(vec![0x00, 0xff, b'a']),
+        [None::<String>],
+    );
+    ctx.with_fixture(|conn| conn.install_browser_context_fixture_for_test(bc));
+
+    ctx.process_async(json!({
+        "id": 7_283,
+        "method": "Network.getResponseBody",
+        "params": { "requestId": "REQ-binary" }
+    }))
+    .await;
+    ctx.expect_result(
+        7_283,
+        json!({ "body": "AP9h", "base64Encoded": true }),
+        None,
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn get_request_post_data_matches_chromium_errors_and_binary_encoding() {
+    let mut ctx = TestContext::new();
+    let mut bc = BrowserContext::new_with_page_for_test("BID-1", "TID-1");
+    bc.active_page_target_mut()
+        .runtime_slot
+        .enable_primary_network_events();
+    bc.record_pending_response_body("REQ-get".to_owned(), [None::<String>]);
+    bc.record_pending_response_body("REQ-empty".to_owned(), [None::<String>]);
+    bc.active_page_target_mut()
+        .runtime_slot
+        .record_captured_request_body_with_collector_scope(
+            "REQ-empty".to_owned(),
+            bytes::Bytes::new(),
+            [None::<String>],
+            std::iter::empty::<String>(),
+            false,
+        );
+    bc.record_pending_response_body("REQ-binary".to_owned(), [None::<String>]);
+    bc.active_page_target_mut()
+        .runtime_slot
+        .record_captured_request_body_with_collector_scope(
+            "REQ-binary".to_owned(),
+            bytes::Bytes::from_static(&[0x00, 0xff, b'a']),
+            [None::<String>],
+            std::iter::empty::<String>(),
+            false,
+        );
+    ctx.with_fixture(|conn| conn.install_browser_context_fixture_for_test(bc));
+
+    ctx.process_async(json!({
+        "id": 7_284,
+        "method": "Network.getRequestPostData",
+        "params": { "requestId": "REQ-missing" }
+    }))
+    .await;
+    ctx.expect_error(7_284, -32000, "No resource with given id was found");
+
+    ctx.process_async(json!({
+        "id": 7_285,
+        "method": "Network.getRequestPostData",
+        "params": { "requestId": "REQ-get" }
+    }))
+    .await;
+    ctx.expect_error(7_285, -32000, "No post data available for the request");
+
+    ctx.process_async(json!({
+        "id": 7_286,
+        "method": "Network.getRequestPostData",
+        "params": { "requestId": "REQ-empty" }
+    }))
+    .await;
+    ctx.expect_error(7_286, -32000, "No post data available for the request");
+
+    ctx.process_async(json!({
+        "id": 7_287,
+        "method": "Network.getRequestPostData",
+        "params": { "requestId": "REQ-binary" }
+    }))
+    .await;
+    ctx.expect_result(
+        7_287,
+        json!({ "postData": "AP9h", "base64Encoded": true }),
+        None,
+    );
+}
+#[tokio::test(flavor = "multi_thread")]
+async fn get_response_body_returns_partial_body_after_staged_loading_failed() {
+    struct StableRequestIds;
+
+    impl TargetNetworkBacklogRequestIdResolver for StableRequestIds {
+        fn request_id_for_subresource_output(
+            &mut self,
+            output: &TargetSubresourcePlanOutput,
+        ) -> String {
+            output
+                .request_handle()
+                .map(|handle| format!("REQ-H{}", handle.get()))
+                .unwrap_or_else(|| format!("REQ-{}", output.index() + 1))
+        }
+
+        fn request_id_for_websocket_socket(&mut self, socket_id: u64) -> String {
+            format!("REQ-WS{socket_id}")
+        }
+    }
+
+    let mut ctx = TestContext::new();
+    let mut bc = BrowserContext::new("BID-1".into());
+    bc.set_active_target_id("TID-1".to_owned());
+    bc.attach_active_session("SID-1".to_owned());
+    bc.active_page_target_mut()
+        .runtime_slot
+        .enable_primary_network_events();
+    ctx.with_fixture(|conn| conn.install_browser_context_fixture_for_test(bc));
+
+    let handle = SubresourceNetworkRequestHandle::new(41);
+    let document_url = Url::parse("https://example.test/page").unwrap();
+    let request_url = Url::parse("https://example.test/sw-stream").unwrap();
+    let request = SubresourceRequestSnapshot::new(
+        handle,
+        Some("FRAME-1".to_owned()),
+        document_url,
+        request_url.clone(),
+        "GET".to_owned(),
+        Vec::new().into(),
+        None,
+        SubresourceResourceType::Fetch,
+        SubresourceRequestInitiatorType::Script,
+        None,
+    );
+    let response = SubresourceResponseStarted::new(
+        handle,
+        Vec::new(),
+        request_url.clone(),
+        200,
+        vec![("content-type".to_owned(), b"text/plain".to_vec())],
+        Vec::new(),
+    );
+    let body = SubresourceBodyFinished::failed_with_partial_body(
+        handle,
+        "net::ERR_ABORTED".to_owned(),
+        SubresourceResponseBody::from_bytes(b"partial body".to_vec()),
+    );
+    let items = vec![
+        ScriptNetworkOutputItem::SubresourceRequestStarted(Box::new(request)),
+        ScriptNetworkOutputItem::SubresourceResponseStarted(Box::new(response)),
+        ScriptNetworkOutputItem::SubresourceBodyFinished(Box::new(body)),
+    ];
+    let mut output_queue = TargetNetworkOutputQueue::default();
+    for item in &items {
+        output_queue.append_renderer_output_item_for_loader(item, "LOADER-1");
+    }
+    let activity = PendingSubresourceNetworkActivity::from_sessions(vec![
+        PendingSubresourceNetworkActivitySession::new(Some("SID-1".to_owned()), 0),
+    ])
+    .expect("test activity should contain one session");
+    let mut request_ids = StableRequestIds;
+    let backlog =
+        output_queue.backlog_prepared_delivery_for_activity(Some(activity), None, &mut request_ids);
+    let mut prepared_outputs = NetworkPreparedOutputs::default();
+    *prepared_outputs.backlog_mut() = backlog;
+
+    let mut emitted_events = Vec::new();
+    let owner = crate::conn::CommandOwnerScope::for_session("SID-1");
+    ctx.with_fixture(|conn| {
+        emit_pending_network_backlog_activity_background_events(
+            conn,
+            &mut emitted_events,
+            NetworkBacklogProjectionContext::for_owner(&owner)
+                .with_base_timestamp(Some(100.0))
+                .with_prepared_outputs(Some(&mut prepared_outputs)),
+        )
+    });
+    let emitted = emitted_events
+        .into_iter()
+        .filter_map(crate::conn::BackgroundProtocolEvent::into_wire_message)
+        .collect::<Vec<_>>();
+
+    let request = emitted
+        .iter()
+        .find(|message| message["method"] == json!("Network.requestWillBeSent"))
+        .expect("staged fetch request should emit requestWillBeSent");
+    assert_eq!(request["sessionId"], "SID-1");
+    assert_eq!(request["params"]["type"], "Fetch");
+    assert_eq!(request["params"]["request"]["url"], request_url.as_str());
+    let request_id = request["params"]["requestId"]
+        .as_str()
+        .expect("staged fetch request should have a request id")
+        .to_owned();
+
+    assert!(emitted.iter().any(|message| {
+        message["method"] == json!("Network.responseReceived")
+            && message["params"]["requestId"] == json!(request_id)
+            && message["params"]["response"]["status"] == json!(200)
+    }));
+    let failed = emitted
+        .iter()
+        .find(|message| {
+            message["method"] == json!("Network.loadingFailed")
+                && message["params"]["requestId"] == json!(request_id)
+        })
+        .expect("a failed stream should emit loadingFailed");
+    assert_eq!(failed["params"]["errorText"], json!("net::ERR_ABORTED"));
+    assert_eq!(failed["params"]["canceled"], json!(true));
+    assert!(
+        !emitted.iter().any(|message| {
+            message["method"] == json!("Network.loadingFinished")
+                && message["params"]["requestId"] == json!(request_id)
+        }),
+        "a failed stream must still emit loadingFailed rather than loadingFinished"
+    );
+
+    ctx.process_async(json!({
+        "id": 7_285,
+        "method": "Network.getResponseBody",
+        "sessionId": "SID-1",
+        "params": { "requestId": request_id }
+    }))
+    .await;
+    ctx.expect_result(
+        7_285,
+        json!({ "body": "partial body", "base64Encoded": false }),
+        Some("SID-1"),
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn get_request_post_data_respects_recorded_session_visibility() {
+    let mut ctx = TestContext::new();
+    let mut bc = BrowserContext::new("BID-1".into());
+    bc.set_active_target_id("TID-1".to_owned());
+    bc.attach_active_session("SID-primary".to_owned());
+    bc.active_page_target_mut()
+        .runtime_slot
+        .enable_primary_network_events();
+    assert!(bc.assign_attached_session_to_target("TID-1", "SID-attached".to_owned()));
+    bc.enable_attached_network_events("SID-attached");
+    bc.record_pending_response_body("REQ-aux-only".to_owned(), [Some("SID-attached".to_owned())]);
+    bc.active_page_target_mut()
+        .runtime_slot
+        .record_captured_request_body_with_collector_scope(
+            "REQ-aux-only".to_owned(),
+            bytes::Bytes::from_static(b"aux-only body"),
+            [Some("SID-attached".to_owned())],
+            std::iter::empty::<String>(),
+            false,
+        );
+    ctx.with_fixture(|conn| conn.install_browser_context_fixture_for_test(bc));
+
+    ctx.process_async(json!({
+        "id": 7_288,
+        "method": "Network.getRequestPostData",
+        "sessionId": "SID-primary",
+        "params": { "requestId": "REQ-aux-only" }
+    }))
+    .await;
+    ctx.expect_error(7_288, -32000, "No resource with given id was found");
+
+    ctx.process_async(json!({
+        "id": 7_289,
+        "method": "Network.getRequestPostData",
+        "sessionId": "SID-attached",
+        "params": { "requestId": "REQ-aux-only" }
+    }))
+    .await;
+    ctx.expect_result(
+        7_289,
+        json!({ "postData": "aux-only body", "base64Encoded": false }),
+        Some("SID-attached"),
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn get_request_post_data_returns_main_document_navigation_post_body() {
+    let mut ctx = TestContext::new();
+    let mut bc = BrowserContext::new("BID-1".into());
+    bc.set_active_target_id("TID-1".to_owned());
+    bc.attach_active_session("SID-1".to_owned());
+    bc.active_page_target_mut()
+        .runtime_slot
+        .enable_primary_network_events();
+    ctx.with_fixture(|conn| conn.install_browser_context_fixture_for_test(bc));
+
+    let requested_url = Url::parse("http://127.0.0.1:1/post").unwrap();
+    let navigation_state = NavigationDispatchState {
+        web_mcp_invocation: None,
+        navigation_initiator: None,
+        initial_document_environment: None,
+        auxiliary_document_response: None,
+        redirect_chain: Vec::new(),
+        redirect_headers: None,
+        reply_to: Some(crate::conn::NavigationReplyTarget::new(1, Some("SID-1"))),
+        target_owner: crate::conn::NavigationTargetOwner::for_target("BID-1", "TID-1"),
+        result_projection: crate::conn::NavigationResultProjection::Cdp(
+            json!({"frameId": "TID-1", "loaderId": LOADER_ID}),
+        ),
+        frame_id: "TID-1".to_owned(),
+        request_id: Some("REQ-main-post".to_owned()),
+        loader_id: LOADER_ID.to_owned(),
+        request_announced: false,
+        announced_redirects: 0,
+        requested_url,
+        request_method: "POST".to_owned(),
+        request_body: Some("username=alice&pw=s3cret".to_owned()),
+        request_body_bytes: Some(bytes::Bytes::from_static(b"username=alice&pw=s3cret")),
+        request_headers: Vec::new().into(),
+        request_load_policy: crate::conn::NavigationRequestLoadPolicy::DocumentInitiated,
+        timestamp: 0.0,
+        source_document_security: Default::default(),
+    };
+
+    let mut events = Vec::new();
+    ctx.with_fixture(|conn| {
+        start_observed_main_document_navigation_progress_background_events(
+            conn,
+            &mut events,
+            &navigation_state,
+            None,
+        )
+    });
+
+    ctx.process_async(json!({
+        "id": 7_290,
+        "method": "Network.getRequestPostData",
+        "sessionId": "SID-1",
+        "params": { "requestId": "REQ-main-post" }
+    }))
+    .await;
+    ctx.expect_result(
+        7_290,
+        json!({ "postData": "username=alice&pw=s3cret", "base64Encoded": false }),
+        Some("SID-1"),
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn get_request_post_data_uses_text_projection_while_bidi_collector_keeps_transport_bytes() {
+    let mut ctx = TestContext::new();
+    let mut bc = BrowserContext::new("BID-1".into());
+    bc.set_active_target_id("TID-1".to_owned());
+    bc.attach_active_session("SID-1".to_owned());
+    bc.active_page_target_mut()
+        .runtime_slot
+        .enable_primary_network_events();
+    ctx.with_fixture(|conn| conn.install_browser_context_fixture_for_test(bc));
+
+    let result = ctx
+        .execute_automation_command_through_renderer_fence_for_test(
+            crate::automation::AutomationCommand::AddNetworkDataCollector(
+                crate::automation::DevToolsAddNetworkDataCollectorCommand {
+                    context: crate::automation::AutomationContext {
+                        protocol: crate::automation::FrontendProtocol::WebDriverBidi,
+                        session_id: Some(crate::automation::DevToolsSessionId::from("SID-1")),
+                        target_id: None,
+                        browser_context_id: None,
+                    },
+                    collector_id: crate::automation::DevToolsNetworkDataCollectorId::from(
+                        "collector-multipart-request-bytes",
+                    ),
+                    data_types: vec![crate::automation::DevToolsNetworkDataType::Request],
+                    max_encoded_data_size: 1000,
+                    target_ids: Vec::new(),
+                    browser_context_ids: Vec::new(),
+                },
+            ),
+        )
+        .await;
+    assert!(matches!(
+        result,
+        Ok(crate::automation::AutomationResult::AddNetworkDataCollector(_))
+    ));
+
+    let multipart_text = "----AriesFormDataBoundary0000\r\nContent-Disposition: form-data; name=\"field\"\r\n\r\nvalue\r\n----AriesFormDataBoundary0000\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n";
+    let file_bytes: Vec<u8> = vec![0x00, 0xff, 0x01, 0xfe, b'a', b'b'];
+    let mut transport_bytes = multipart_text.as_bytes().to_vec();
+    transport_bytes.extend_from_slice(&file_bytes);
+    transport_bytes.extend_from_slice(b"\r\n----AriesFormDataBoundary0000--\r\n");
+    let transport_bytes = bytes::Bytes::from(transport_bytes);
+
+    let requested_url = Url::parse("http://127.0.0.1:1/upload").unwrap();
+    let navigation_state = NavigationDispatchState {
+        web_mcp_invocation: None,
+        navigation_initiator: None,
+        initial_document_environment: None,
+        auxiliary_document_response: None,
+        redirect_chain: Vec::new(),
+        redirect_headers: None,
+        reply_to: Some(crate::conn::NavigationReplyTarget::new(1, Some("SID-1"))),
+        target_owner: crate::conn::NavigationTargetOwner::for_target("BID-1", "TID-1"),
+        result_projection: crate::conn::NavigationResultProjection::Cdp(
+            json!({"frameId": "TID-1", "loaderId": LOADER_ID}),
+        ),
+        frame_id: "TID-1".to_owned(),
+        request_id: Some("REQ-multipart".to_owned()),
+        loader_id: LOADER_ID.to_owned(),
+        request_announced: false,
+        announced_redirects: 0,
+        requested_url,
+        request_method: "POST".to_owned(),
+        request_body: Some(multipart_text.to_owned()),
+        request_body_bytes: Some(transport_bytes.clone()),
+        request_headers: Vec::new().into(),
+        request_load_policy: crate::conn::NavigationRequestLoadPolicy::DocumentInitiated,
+        timestamp: 0.0,
+        source_document_security: Default::default(),
+    };
+
+    let mut events = Vec::new();
+    ctx.with_fixture(|conn| {
+        start_observed_main_document_navigation_progress_background_events(
+            conn,
+            &mut events,
+            &navigation_state,
+            None,
+        )
+    });
+
+    ctx.process_async(json!({
+        "id": 7_291,
+        "method": "Network.getRequestPostData",
+        "sessionId": "SID-1",
+        "params": { "requestId": "REQ-multipart" }
+    }))
+    .await;
+    ctx.expect_result(
+        7_291,
+        json!({ "postData": multipart_text, "base64Encoded": false }),
+        Some("SID-1"),
+    );
+
+    ctx.with_fixture(|conn| {
+        let collected = {
+            conn.network_data_collectors
+                .collected_body(
+                    "REQ-multipart",
+                    crate::automation::DevToolsNetworkDataType::Request,
+                )
+                .expect("BiDi collector should retain the request body")
+        };
+        assert_eq!(
+            collected
+                .body_bytes_limited(usize::MAX)
+                .expect("collected body"),
+            transport_bytes,
+            "the BiDi collector must keep the raw transport bytes including file payload"
+        );
+    });
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn get_network_data_returns_bidi_response_body_bytes() {
+    let mut ctx = TestContext::new();
+    let mut bc = BrowserContext::new("BID-1".into());
+    bc.set_active_target_id("TID-1".to_owned());
+    bc.attach_active_session("bidi-session-1".to_owned());
+    bc.active_page_target_mut()
+        .runtime_slot
+        .enable_primary_network_events();
+    ctx.with_fixture(|conn| conn.install_browser_context_fixture_for_test(bc));
+
+    let result = ctx
+        .execute_automation_command_through_renderer_fence_for_test(
+            crate::automation::AutomationCommand::AddNetworkDataCollector(
+                crate::automation::DevToolsAddNetworkDataCollectorCommand {
+                    context: bidi_network_context("bidi-session-1"),
+                    collector_id: crate::automation::DevToolsNetworkDataCollectorId::from(
+                        "collector-bidi-bytes",
+                    ),
+                    data_types: vec![
+                        crate::automation::DevToolsNetworkDataType::Response,
+                        crate::automation::DevToolsNetworkDataType::Request,
+                    ],
+                    max_encoded_data_size: 1000,
+                    target_ids: Vec::new(),
+                    browser_context_ids: Vec::new(),
+                },
+            ),
+        )
+        .await;
+    assert!(matches!(
+        result,
+        Ok(crate::automation::AutomationResult::AddNetworkDataCollector(_))
+    ));
+
+    let response_collector_ids = ctx.with_fixture(|conn| {
+        conn.network_data_collector_ids_for_session_owner_body(
+            Some("bidi-session-1"),
+            crate::automation::DevToolsNetworkDataType::Response,
+            "bidi body".len(),
+        )
+    });
+    ctx.with_fixture(|conn| {
+        conn.runtime_session_owner_slot_mut(Some("bidi-session-1"))
+            .expect("bidi session runtime slot")
+            .record_captured_response_body_source_with_collector_scope(
+                "REQ-bidi-text".to_owned(),
+                CapturedBody::from_string("bidi body".to_owned()),
+                [Some("bidi-session-1".to_owned())],
+                response_collector_ids,
+                false,
+            )
+    });
+
+    let binary_response = CapturedBody::from_bytes(vec![0x00, 0xff]);
+    let binary_response_collector_ids = ctx.with_fixture(|conn| {
+        conn.network_data_collector_ids_for_session_owner_body(
+            Some("bidi-session-1"),
+            crate::automation::DevToolsNetworkDataType::Response,
+            binary_response.len(),
+        )
+    });
+    ctx.with_fixture(|conn| {
+        conn.runtime_session_owner_slot_mut(Some("bidi-session-1"))
+            .expect("bidi session runtime slot")
+            .record_captured_response_body_source_with_collector_scope(
+                "REQ-bidi-binary".to_owned(),
+                binary_response,
+                [Some("bidi-session-1".to_owned())],
+                binary_response_collector_ids,
+                false,
+            )
+    });
+
+    let primary_response_collector_ids = ctx.with_fixture(|conn| {
+        conn.network_data_collector_ids_for_session_owner_body(
+            Some("bidi-session-1"),
+            crate::automation::DevToolsNetworkDataType::Response,
+            "primary body".len(),
+        )
+    });
+    ctx.with_fixture(|conn| {
+        conn.runtime_session_owner_slot_mut(Some("bidi-session-1"))
+            .expect("bidi session runtime slot")
+            .record_captured_response_body_source_with_collector_scope(
+                "REQ-bidi-primary".to_owned(),
+                CapturedBody::from_string("primary body".to_owned()),
+                [None::<String>],
+                primary_response_collector_ids,
+                false,
+            )
+    });
+
+    let request_collector_ids = ctx.with_fixture(|conn| {
+        conn.network_data_collector_ids_for_session_owner_body(
+            Some("bidi-session-1"),
+            crate::automation::DevToolsNetworkDataType::Request,
+            "bidi request body".len(),
+        )
+    });
+    ctx.with_fixture(|conn| {
+        conn.runtime_session_owner_slot_mut(Some("bidi-session-1"))
+            .expect("bidi session runtime slot")
+            .record_captured_request_body_with_collector_scope(
+                "REQ-bidi-request".to_owned(),
+                bytes::Bytes::from_static(b"bidi request body"),
+                [Some("bidi-session-1".to_owned())],
+                request_collector_ids,
+                false,
+            )
+    });
+
+    let binary_request = bytes::Bytes::from_static(&[0x00, 0xff, b'a']);
+    let binary_request_collector_ids = ctx.with_fixture(|conn| {
+        conn.network_data_collector_ids_for_session_owner_body(
+            Some("bidi-session-1"),
+            crate::automation::DevToolsNetworkDataType::Request,
+            binary_request.len(),
+        )
+    });
+    ctx.with_fixture(|conn| {
+        conn.runtime_session_owner_slot_mut(Some("bidi-session-1"))
+            .expect("bidi session runtime slot")
+            .record_captured_request_body_with_collector_scope(
+                "REQ-bidi-request-binary".to_owned(),
+                binary_request,
+                [Some("bidi-session-1".to_owned())],
+                binary_request_collector_ids,
+                false,
+            )
+    });
+
+    let (result, scheduler_events) = ctx
+        .execute_owned_automation_command_for_test(
+            crate::automation::AutomationCommand::GetNetworkData(
+                crate::automation::DevToolsGetNetworkDataCommand {
+                    context: crate::automation::AutomationContext {
+                        protocol: crate::automation::FrontendProtocol::WebDriverBidi,
+                        session_id: Some(crate::automation::DevToolsSessionId::from(
+                            "bidi-session-1",
+                        )),
+                        target_id: None,
+                        browser_context_id: None,
+                    },
+                    request_id: crate::automation::DevToolsRequestId::from("REQ-bidi-text"),
+                    data_type: crate::automation::DevToolsNetworkDataType::Response,
+                    collector: None,
+                    disown: false,
+                },
+            ),
+        )
+        .await
+        .into_parts();
+
+    assert!(scheduler_events.is_empty());
+    assert_eq!(
+        result,
+        Ok(crate::automation::AutomationResult::NetworkData(
+            crate::automation::DevToolsNetworkDataResult {
+                bytes_type: crate::automation::DevToolsNetworkDataBytesType::String,
+                value: "bidi body".to_owned(),
+            },
+        ))
+    );
+
+    let result = ctx
+        .execute_automation_command_through_renderer_fence_for_test(
+            crate::automation::AutomationCommand::GetNetworkData(
+                crate::automation::DevToolsGetNetworkDataCommand {
+                    context: crate::automation::AutomationContext {
+                        protocol: crate::automation::FrontendProtocol::WebDriverBidi,
+                        session_id: Some(crate::automation::DevToolsSessionId::from(
+                            "bidi-session-1",
+                        )),
+                        target_id: None,
+                        browser_context_id: None,
+                    },
+                    request_id: crate::automation::DevToolsRequestId::from("REQ-bidi-request"),
+                    data_type: crate::automation::DevToolsNetworkDataType::Request,
+                    collector: None,
+                    disown: false,
+                },
+            ),
+        )
+        .await;
+
+    assert_eq!(
+        result,
+        Ok(crate::automation::AutomationResult::NetworkData(
+            crate::automation::DevToolsNetworkDataResult {
+                bytes_type: crate::automation::DevToolsNetworkDataBytesType::String,
+                value: "bidi request body".to_owned(),
+            },
+        ))
+    );
+
+    let result = ctx
+        .execute_automation_command_through_renderer_fence_for_test(
+            crate::automation::AutomationCommand::GetNetworkData(
+                crate::automation::DevToolsGetNetworkDataCommand {
+                    context: crate::automation::AutomationContext {
+                        protocol: crate::automation::FrontendProtocol::WebDriverBidi,
+                        session_id: Some(crate::automation::DevToolsSessionId::from(
+                            "bidi-session-1",
+                        )),
+                        target_id: None,
+                        browser_context_id: None,
+                    },
+                    request_id: crate::automation::DevToolsRequestId::from(
+                        "REQ-bidi-request-binary",
+                    ),
+                    data_type: crate::automation::DevToolsNetworkDataType::Request,
+                    collector: None,
+                    disown: false,
+                },
+            ),
+        )
+        .await;
+
+    assert_eq!(
+        result,
+        Ok(crate::automation::AutomationResult::NetworkData(
+            crate::automation::DevToolsNetworkDataResult {
+                bytes_type: crate::automation::DevToolsNetworkDataBytesType::Base64,
+                value: "AP9h".to_owned(),
+            },
+        ))
+    );
+
+    let result = ctx
+        .execute_automation_command_through_renderer_fence_for_test(
+            crate::automation::AutomationCommand::GetNetworkData(
+                crate::automation::DevToolsGetNetworkDataCommand {
+                    context: crate::automation::AutomationContext {
+                        protocol: crate::automation::FrontendProtocol::WebDriverBidi,
+                        session_id: Some(crate::automation::DevToolsSessionId::from(
+                            "bidi-session-1",
+                        )),
+                        target_id: None,
+                        browser_context_id: None,
+                    },
+                    request_id: crate::automation::DevToolsRequestId::from("REQ-bidi-binary"),
+                    data_type: crate::automation::DevToolsNetworkDataType::Response,
+                    collector: None,
+                    disown: false,
+                },
+            ),
+        )
+        .await;
+
+    assert_eq!(
+        result,
+        Ok(crate::automation::AutomationResult::NetworkData(
+            crate::automation::DevToolsNetworkDataResult {
+                bytes_type: crate::automation::DevToolsNetworkDataBytesType::Base64,
+                value: "AP8=".to_owned(),
+            },
+        ))
+    );
+
+    let result = ctx
+        .execute_automation_command_through_renderer_fence_for_test(
+            crate::automation::AutomationCommand::GetNetworkData(
+                crate::automation::DevToolsGetNetworkDataCommand {
+                    context: crate::automation::AutomationContext {
+                        protocol: crate::automation::FrontendProtocol::WebDriverBidi,
+                        session_id: Some(crate::automation::DevToolsSessionId::from(
+                            "bidi-session-1",
+                        )),
+                        target_id: None,
+                        browser_context_id: None,
+                    },
+                    request_id: crate::automation::DevToolsRequestId::from("REQ-bidi-primary"),
+                    data_type: crate::automation::DevToolsNetworkDataType::Response,
+                    collector: None,
+                    disown: false,
+                },
+            ),
+        )
+        .await;
+
+    assert_eq!(
+        result,
+        Ok(crate::automation::AutomationResult::NetworkData(
+            crate::automation::DevToolsNetworkDataResult {
+                bytes_type: crate::automation::DevToolsNetworkDataBytesType::String,
+                value: "primary body".to_owned(),
+            },
+        ))
+    );
+
+    let result = ctx
+        .execute_automation_command_through_renderer_fence_for_test(
+            crate::automation::AutomationCommand::GetNetworkData(
+                crate::automation::DevToolsGetNetworkDataCommand {
+                    context: crate::automation::AutomationContext {
+                        protocol: crate::automation::FrontendProtocol::WebDriverBidi,
+                        session_id: Some(crate::automation::DevToolsSessionId::from(
+                            "bidi-session-2",
+                        )),
+                        target_id: None,
+                        browser_context_id: None,
+                    },
+                    request_id: crate::automation::DevToolsRequestId::from("REQ-bidi-text"),
+                    data_type: crate::automation::DevToolsNetworkDataType::Response,
+                    collector: None,
+                    disown: false,
+                },
+            ),
+        )
+        .await;
+
+    assert_eq!(
+        result,
+        Err(crate::automation::DevToolsError::new(
+            crate::automation::DevToolsErrorKind::NoSuchNetworkData,
+            "no such network data",
+        ))
+    );
+
+    let result = ctx
+        .execute_automation_command_through_renderer_fence_for_test(
+            crate::automation::AutomationCommand::GetNetworkData(
+                crate::automation::DevToolsGetNetworkDataCommand {
+                    context: crate::automation::AutomationContext {
+                        protocol: crate::automation::FrontendProtocol::WebDriverBidi,
+                        session_id: Some(crate::automation::DevToolsSessionId::from(
+                            "bidi-session-2",
+                        )),
+                        target_id: None,
+                        browser_context_id: None,
+                    },
+                    request_id: crate::automation::DevToolsRequestId::from("REQ-bidi-request"),
+                    data_type: crate::automation::DevToolsNetworkDataType::Request,
+                    collector: None,
+                    disown: false,
+                },
+            ),
+        )
+        .await;
+
+    assert_eq!(
+        result,
+        Err(crate::automation::DevToolsError::new(
+            crate::automation::DevToolsErrorKind::NoSuchNetworkData,
+            "no such network data",
+        ))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn network_data_collectors_gate_get_data_disown_and_remove() {
+    let mut ctx = TestContext::new();
+    let mut bc = BrowserContext::new("BID-1".into());
+    bc.set_active_target_id("TID-1".to_owned());
+    bc.attach_active_session("bidi-session-1".to_owned());
+    bc.record_captured_response_body(
+        "REQ-before-collector".to_owned(),
+        "pre collector body".to_owned(),
+        [Some("bidi-session-1".to_owned())],
+    );
+    ctx.with_fixture(|conn| conn.install_browser_context_fixture_for_test(bc));
+
+    for (collector, max_encoded_data_size) in [
+        ("collector-ok", 1000),
+        ("collector-disown-command", 1000),
+        ("collector-small", 1),
+    ] {
+        let result = ctx
+            .execute_automation_command_through_renderer_fence_for_test(
+                crate::automation::AutomationCommand::AddNetworkDataCollector(
+                    crate::automation::DevToolsAddNetworkDataCollectorCommand {
+                        context: bidi_network_context("bidi-session-1"),
+                        collector_id: crate::automation::DevToolsNetworkDataCollectorId::from(
+                            collector,
+                        ),
+                        data_types: vec![crate::automation::DevToolsNetworkDataType::Response],
+                        max_encoded_data_size,
+                        target_ids: Vec::new(),
+                        browser_context_ids: Vec::new(),
+                    },
+                ),
+            )
+            .await;
+        assert_eq!(
+            result,
+            Ok(
+                crate::automation::AutomationResult::AddNetworkDataCollector(
+                    crate::automation::DevToolsAddNetworkDataCollectorResult {
+                        collector_id: crate::automation::DevToolsNetworkDataCollectorId::from(
+                            collector,
+                        ),
+                    },
+                )
+            )
+        );
+    }
+
+    let body_text = "collector body";
+    let collector_ids = ctx.with_fixture(|conn| {
+        conn.network_data_collector_ids_for_session_owner_body(
+            Some("bidi-session-1"),
+            crate::automation::DevToolsNetworkDataType::Response,
+            body_text.len(),
+        )
+    });
+    ctx.with_fixture(|conn| {
+        conn.runtime_session_owner_slot_mut(Some("bidi-session-1"))
+            .expect("bidi session runtime slot")
+            .record_captured_response_body_source_with_collector_scope(
+                "REQ-collected".to_owned(),
+                CapturedBody::from_string(body_text.to_owned()),
+                [Some("bidi-session-1".to_owned())],
+                collector_ids,
+                false,
+            )
+    });
+
+    let result = ctx
+        .execute_automation_command_through_renderer_fence_for_test(
+            crate::automation::AutomationCommand::GetNetworkData(
+                crate::automation::DevToolsGetNetworkDataCommand {
+                    context: bidi_network_context("bidi-session-1"),
+                    request_id: crate::automation::DevToolsRequestId::from("REQ-before-collector"),
+                    data_type: crate::automation::DevToolsNetworkDataType::Response,
+                    collector: Some(crate::automation::DevToolsNetworkDataCollectorId::from(
+                        "collector-ok",
+                    )),
+                    disown: false,
+                },
+            ),
+        )
+        .await;
+    assert_eq!(
+        result,
+        Err(crate::automation::DevToolsError::new(
+            crate::automation::DevToolsErrorKind::NoSuchNetworkData,
+            "no such network data",
+        ))
+    );
+
+    let result = ctx
+        .execute_automation_command_through_renderer_fence_for_test(
+            crate::automation::AutomationCommand::GetNetworkData(
+                crate::automation::DevToolsGetNetworkDataCommand {
+                    context: bidi_network_context("bidi-session-1"),
+                    request_id: crate::automation::DevToolsRequestId::from("REQ-collected"),
+                    data_type: crate::automation::DevToolsNetworkDataType::Response,
+                    collector: Some(crate::automation::DevToolsNetworkDataCollectorId::from(
+                        "collector-ok",
+                    )),
+                    disown: false,
+                },
+            ),
+        )
+        .await;
+    assert_eq!(
+        result,
+        Ok(crate::automation::AutomationResult::NetworkData(
+            crate::automation::DevToolsNetworkDataResult {
+                bytes_type: crate::automation::DevToolsNetworkDataBytesType::String,
+                value: "collector body".to_owned(),
+            },
+        ))
+    );
+
+    let result = ctx
+        .execute_automation_command_through_renderer_fence_for_test(
+            crate::automation::AutomationCommand::GetNetworkData(
+                crate::automation::DevToolsGetNetworkDataCommand {
+                    context: bidi_network_context("bidi-session-1"),
+                    request_id: crate::automation::DevToolsRequestId::from("REQ-collected"),
+                    data_type: crate::automation::DevToolsNetworkDataType::Response,
+                    collector: Some(crate::automation::DevToolsNetworkDataCollectorId::from(
+                        "collector-small",
+                    )),
+                    disown: false,
+                },
+            ),
+        )
+        .await;
+    assert_eq!(
+        result,
+        Err(crate::automation::DevToolsError::new(
+            crate::automation::DevToolsErrorKind::NoSuchNetworkData,
+            "no such network data",
+        ))
+    );
+
+    let result = ctx
+        .execute_automation_command_through_renderer_fence_for_test(
+            crate::automation::AutomationCommand::DisownNetworkData(
+                crate::automation::DevToolsDisownNetworkDataCommand {
+                    context: bidi_network_context("bidi-session-1"),
+                    request_id: crate::automation::DevToolsRequestId::from("REQ-collected"),
+                    data_type: crate::automation::DevToolsNetworkDataType::Response,
+                    collector_id: crate::automation::DevToolsNetworkDataCollectorId::from(
+                        "collector-disown-command",
+                    ),
+                },
+            ),
+        )
+        .await;
+    assert_eq!(result, Ok(crate::automation::AutomationResult::Empty));
+
+    let result = ctx
+        .execute_automation_command_through_renderer_fence_for_test(
+            crate::automation::AutomationCommand::GetNetworkData(
+                crate::automation::DevToolsGetNetworkDataCommand {
+                    context: bidi_network_context("bidi-session-1"),
+                    request_id: crate::automation::DevToolsRequestId::from("REQ-collected"),
+                    data_type: crate::automation::DevToolsNetworkDataType::Response,
+                    collector: Some(crate::automation::DevToolsNetworkDataCollectorId::from(
+                        "collector-disown-command",
+                    )),
+                    disown: false,
+                },
+            ),
+        )
+        .await;
+    assert_eq!(
+        result,
+        Err(crate::automation::DevToolsError::new(
+            crate::automation::DevToolsErrorKind::NoSuchNetworkData,
+            "no such network data",
+        ))
+    );
+
+    let result = ctx
+        .execute_automation_command_through_renderer_fence_for_test(
+            crate::automation::AutomationCommand::GetNetworkData(
+                crate::automation::DevToolsGetNetworkDataCommand {
+                    context: bidi_network_context("bidi-session-1"),
+                    request_id: crate::automation::DevToolsRequestId::from("REQ-collected"),
+                    data_type: crate::automation::DevToolsNetworkDataType::Response,
+                    collector: None,
+                    disown: false,
+                },
+            ),
+        )
+        .await;
+    assert!(matches!(
+        result,
+        Ok(crate::automation::AutomationResult::NetworkData(_))
+    ));
+
+    let result = ctx
+        .execute_automation_command_through_renderer_fence_for_test(
+            crate::automation::AutomationCommand::GetNetworkData(
+                crate::automation::DevToolsGetNetworkDataCommand {
+                    context: bidi_network_context("bidi-session-1"),
+                    request_id: crate::automation::DevToolsRequestId::from("REQ-collected"),
+                    data_type: crate::automation::DevToolsNetworkDataType::Response,
+                    collector: Some(crate::automation::DevToolsNetworkDataCollectorId::from(
+                        "collector-ok",
+                    )),
+                    disown: true,
+                },
+            ),
+        )
+        .await;
+    assert!(matches!(
+        result,
+        Ok(crate::automation::AutomationResult::NetworkData(_))
+    ));
+
+    let result = ctx
+        .execute_automation_command_through_renderer_fence_for_test(
+            crate::automation::AutomationCommand::GetNetworkData(
+                crate::automation::DevToolsGetNetworkDataCommand {
+                    context: bidi_network_context("bidi-session-1"),
+                    request_id: crate::automation::DevToolsRequestId::from("REQ-collected"),
+                    data_type: crate::automation::DevToolsNetworkDataType::Response,
+                    collector: Some(crate::automation::DevToolsNetworkDataCollectorId::from(
+                        "collector-ok",
+                    )),
+                    disown: false,
+                },
+            ),
+        )
+        .await;
+    assert_eq!(
+        result,
+        Err(crate::automation::DevToolsError::new(
+            crate::automation::DevToolsErrorKind::NoSuchNetworkData,
+            "no such network data",
+        ))
+    );
+
+    let result = ctx
+        .execute_automation_command_through_renderer_fence_for_test(
+            crate::automation::AutomationCommand::GetNetworkData(
+                crate::automation::DevToolsGetNetworkDataCommand {
+                    context: bidi_network_context("bidi-session-1"),
+                    request_id: crate::automation::DevToolsRequestId::from("REQ-collected"),
+                    data_type: crate::automation::DevToolsNetworkDataType::Response,
+                    collector: None,
+                    disown: false,
+                },
+            ),
+        )
+        .await;
+    assert_eq!(
+        result,
+        Err(crate::automation::DevToolsError::new(
+            crate::automation::DevToolsErrorKind::NoSuchNetworkData,
+            "no such network data",
+        ))
+    );
+
+    let result = ctx
+        .execute_automation_command_through_renderer_fence_for_test(
+            crate::automation::AutomationCommand::RemoveNetworkDataCollector(
+                crate::automation::DevToolsRemoveNetworkDataCollectorCommand {
+                    context: bidi_network_context("bidi-session-1"),
+                    collector_id: crate::automation::DevToolsNetworkDataCollectorId::from(
+                        "collector-small",
+                    ),
+                },
+            ),
+        )
+        .await;
+    assert_eq!(result, Ok(crate::automation::AutomationResult::Empty));
+
+    let result = ctx
+        .execute_automation_command_through_renderer_fence_for_test(
+            crate::automation::AutomationCommand::RemoveNetworkDataCollector(
+                crate::automation::DevToolsRemoveNetworkDataCollectorCommand {
+                    context: bidi_network_context("bidi-session-1"),
+                    collector_id: crate::automation::DevToolsNetworkDataCollectorId::from(
+                        "collector-small",
+                    ),
+                },
+            ),
+        )
+        .await;
+    assert_eq!(
+        result,
+        Err(crate::automation::DevToolsError::new(
+            crate::automation::DevToolsErrorKind::NoSuchNetworkCollector,
+            "no such network collector",
+        ))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn network_data_collector_body_persists_after_target_artifact_cleanup() {
+    let mut ctx = TestContext::new();
+    let mut bc = BrowserContext::new("BID-1".into());
+    bc.set_active_target_id("TID-1".to_owned());
+    bc.attach_active_session("bidi-session-1".to_owned());
+    ctx.with_fixture(|conn| conn.install_browser_context_fixture_for_test(bc));
+
+    let collector_id = crate::automation::DevToolsNetworkDataCollectorId::from("collector-persist");
+    let result = ctx
+        .execute_automation_command_through_renderer_fence_for_test(
+            crate::automation::AutomationCommand::AddNetworkDataCollector(
+                crate::automation::DevToolsAddNetworkDataCollectorCommand {
+                    context: bidi_network_context("bidi-session-1"),
+                    collector_id: collector_id.clone(),
+                    data_types: vec![crate::automation::DevToolsNetworkDataType::Response],
+                    max_encoded_data_size: 1000,
+                    target_ids: Vec::new(),
+                    browser_context_ids: Vec::new(),
+                },
+            ),
+        )
+        .await;
+    assert!(matches!(
+        result,
+        Ok(crate::automation::AutomationResult::AddNetworkDataCollector(_))
+    ));
+
+    let request_id = "REQ-persist";
+    let data_type = crate::automation::DevToolsNetworkDataType::Response;
+    let body = CapturedBody::from_string("persistent collector body".to_owned());
+    let collector_ids = ctx.with_fixture(|conn| {
+        conn.network_data_collector_ids_for_session_owner_body(
+            Some("bidi-session-1"),
+            data_type,
+            body.len(),
+        )
+    });
+    ctx.with_fixture(|conn| {
+        conn.record_collected_network_data_body(
+            request_id.to_owned(),
+            data_type,
+            body.clone(),
+            collector_ids.iter().cloned(),
+            false,
+        )
+    });
+    ctx.with_fixture(|conn| {
+        conn.runtime_session_owner_slot_mut(Some("bidi-session-1"))
+            .expect("bidi session runtime slot")
+            .record_captured_response_body_source_with_collector_scope(
+                request_id.to_owned(),
+                body,
+                [Some("bidi-session-1".to_owned())],
+                collector_ids,
+                false,
+            )
+    });
+
+    fn get_collected_command(
+        request_id: &str,
+        data_type: crate::automation::DevToolsNetworkDataType,
+        collector_id: crate::automation::DevToolsNetworkDataCollectorId,
+        disown: bool,
+    ) -> crate::automation::AutomationCommand {
+        crate::automation::AutomationCommand::GetNetworkData(
+            crate::automation::DevToolsGetNetworkDataCommand {
+                context: bidi_network_context("bidi-session-1"),
+                request_id: crate::automation::DevToolsRequestId::from(request_id),
+                data_type,
+                collector: Some(collector_id),
+                disown,
+            },
+        )
+    }
+
+    let result = ctx
+        .execute_automation_command_through_renderer_fence_for_test(get_collected_command(
+            request_id,
+            data_type,
+            collector_id.clone(),
+            false,
+        ))
+        .await;
+    assert_eq!(
+        result,
+        Ok(crate::automation::AutomationResult::NetworkData(
+            crate::automation::DevToolsNetworkDataResult {
+                bytes_type: crate::automation::DevToolsNetworkDataBytesType::String,
+                value: "persistent collector body".to_owned(),
+            },
+        ))
+    );
+
+    ctx.with_fixture(|conn| {
+        conn.runtime_session_owner_slot_mut(Some("bidi-session-1"))
+            .expect("bidi session runtime slot")
+            .clear_network_body_artifacts()
+    });
+
+    let result = ctx
+        .execute_automation_command_through_renderer_fence_for_test(get_collected_command(
+            request_id,
+            data_type,
+            collector_id.clone(),
+            false,
+        ))
+        .await;
+    assert_eq!(
+        result,
+        Ok(crate::automation::AutomationResult::NetworkData(
+            crate::automation::DevToolsNetworkDataResult {
+                bytes_type: crate::automation::DevToolsNetworkDataBytesType::String,
+                value: "persistent collector body".to_owned(),
+            },
+        ))
+    );
+
+    let result = ctx
+        .execute_automation_command_through_renderer_fence_for_test(get_collected_command(
+            request_id,
+            data_type,
+            collector_id.clone(),
+            true,
+        ))
+        .await;
+    assert!(matches!(
+        result,
+        Ok(crate::automation::AutomationResult::NetworkData(_))
+    ));
+
+    let result = ctx
+        .execute_automation_command_through_renderer_fence_for_test(get_collected_command(
+            request_id,
+            data_type,
+            collector_id,
+            false,
+        ))
+        .await;
+    assert_eq!(
+        result,
+        Err(crate::automation::DevToolsError::new(
+            crate::automation::DevToolsErrorKind::NoSuchNetworkData,
+            "no such network data",
+        ))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn network_data_explicit_collector_prefers_collected_body_over_stale_target_artifact() {
+    let mut ctx = TestContext::new();
+    let mut bc = BrowserContext::new("BID-1".into());
+    bc.set_active_target_id("TID-1".to_owned());
+    bc.attach_active_session("bidi-session-1".to_owned());
+    ctx.with_fixture(|conn| conn.install_browser_context_fixture_for_test(bc));
+
+    let collector_id = crate::automation::DevToolsNetworkDataCollectorId::from("collector-shadow");
+    let data_type = crate::automation::DevToolsNetworkDataType::Response;
+    let result = ctx
+        .execute_automation_command_through_renderer_fence_for_test(
+            crate::automation::AutomationCommand::AddNetworkDataCollector(
+                crate::automation::DevToolsAddNetworkDataCollectorCommand {
+                    context: bidi_network_context("bidi-session-1"),
+                    collector_id: collector_id.clone(),
+                    data_types: vec![data_type],
+                    max_encoded_data_size: 1000,
+                    target_ids: Vec::new(),
+                    browser_context_ids: Vec::new(),
+                },
+            ),
+        )
+        .await;
+    assert!(matches!(
+        result,
+        Ok(crate::automation::AutomationResult::AddNetworkDataCollector(_))
+    ));
+
+    let request_id = "REQ-shadow";
+    let collected_body = CapturedBody::from_string("collector-owned body".to_owned());
+    let collector_ids = ctx.with_fixture(|conn| {
+        conn.network_data_collector_ids_for_session_owner_body(
+            Some("bidi-session-1"),
+            data_type,
+            collected_body.len(),
+        )
+    });
+    ctx.with_fixture(|conn| {
+        conn.record_collected_network_data_body(
+            request_id.to_owned(),
+            data_type,
+            collected_body,
+            collector_ids.iter().cloned(),
+            false,
+        )
+    });
+
+    ctx.with_fixture(|conn| {
+        conn.runtime_session_owner_slot_mut(Some("bidi-session-1"))
+            .expect("bidi session runtime slot")
+            .record_captured_response_body_source_with_collector_scope(
+                request_id.to_owned(),
+                CapturedBody::from_string("stale target artifact".to_owned()),
+                [Some("bidi-session-1".to_owned())],
+                std::iter::empty::<String>(),
+                false,
+            )
+    });
+
+    let result = ctx
+        .execute_automation_command_through_renderer_fence_for_test(
+            crate::automation::AutomationCommand::GetNetworkData(
+                crate::automation::DevToolsGetNetworkDataCommand {
+                    context: bidi_network_context("bidi-session-1"),
+                    request_id: crate::automation::DevToolsRequestId::from(request_id),
+                    data_type,
+                    collector: Some(collector_id),
+                    disown: false,
+                },
+            ),
+        )
+        .await;
+    assert_eq!(
+        result,
+        Ok(crate::automation::AutomationResult::NetworkData(
+            crate::automation::DevToolsNetworkDataResult {
+                bytes_type: crate::automation::DevToolsNetworkDataBytesType::String,
+                value: "collector-owned body".to_owned(),
+            },
+        ))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn network_data_explicit_collector_rejects_unconfigured_data_type() {
+    let mut ctx = TestContext::new();
+    let mut bc = BrowserContext::new("BID-1".into());
+    bc.set_active_target_id("TID-1".to_owned());
+    bc.attach_active_session("bidi-session-1".to_owned());
+    ctx.with_fixture(|conn| conn.install_browser_context_fixture_for_test(bc));
+
+    let collector_id =
+        crate::automation::DevToolsNetworkDataCollectorId::from("collector-request-only");
+    let result = ctx
+        .execute_automation_command_through_renderer_fence_for_test(
+            crate::automation::AutomationCommand::AddNetworkDataCollector(
+                crate::automation::DevToolsAddNetworkDataCollectorCommand {
+                    context: bidi_network_context("bidi-session-1"),
+                    collector_id: collector_id.clone(),
+                    data_types: vec![crate::automation::DevToolsNetworkDataType::Request],
+                    max_encoded_data_size: 1000,
+                    target_ids: Vec::new(),
+                    browser_context_ids: Vec::new(),
+                },
+            ),
+        )
+        .await;
+    assert!(matches!(
+        result,
+        Ok(crate::automation::AutomationResult::AddNetworkDataCollector(_))
+    ));
+
+    ctx.with_fixture(|conn| {
+        conn.runtime_session_owner_slot_mut(Some("bidi-session-1"))
+            .expect("bidi session runtime slot")
+            .record_captured_response_body_source_with_collector_scope(
+                "REQ-type-mismatch".to_owned(),
+                CapturedBody::from_string("response body".to_owned()),
+                [Some("bidi-session-1".to_owned())],
+                [collector_id.as_str().to_owned()],
+                true,
+            )
+    });
+
+    let result = ctx
+        .execute_automation_command_through_renderer_fence_for_test(
+            crate::automation::AutomationCommand::GetNetworkData(
+                crate::automation::DevToolsGetNetworkDataCommand {
+                    context: bidi_network_context("bidi-session-1"),
+                    request_id: crate::automation::DevToolsRequestId::from("REQ-type-mismatch"),
+                    data_type: crate::automation::DevToolsNetworkDataType::Response,
+                    collector: Some(collector_id),
+                    disown: false,
+                },
+            ),
+        )
+        .await;
+    assert_eq!(
+        result,
+        Err(crate::automation::DevToolsError::new(
+            crate::automation::DevToolsErrorKind::NoSuchNetworkData,
+            "no such network data",
+        ))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn network_data_without_collector_requires_matching_collected_data_type() {
+    let mut ctx = TestContext::new();
+    let mut bc = BrowserContext::new("BID-1".into());
+    bc.set_active_target_id("TID-1".to_owned());
+    bc.attach_active_session("bidi-session-1".to_owned());
+    ctx.with_fixture(|conn| conn.install_browser_context_fixture_for_test(bc));
+
+    let result = ctx
+        .execute_automation_command_through_renderer_fence_for_test(
+            crate::automation::AutomationCommand::AddNetworkDataCollector(
+                crate::automation::DevToolsAddNetworkDataCollectorCommand {
+                    context: bidi_network_context("bidi-session-1"),
+                    collector_id: crate::automation::DevToolsNetworkDataCollectorId::from(
+                        "collector-request-only",
+                    ),
+                    data_types: vec![crate::automation::DevToolsNetworkDataType::Request],
+                    max_encoded_data_size: 1000,
+                    target_ids: Vec::new(),
+                    browser_context_ids: Vec::new(),
+                },
+            ),
+        )
+        .await;
+    assert!(matches!(
+        result,
+        Ok(crate::automation::AutomationResult::AddNetworkDataCollector(_))
+    ));
+
+    let data_type = crate::automation::DevToolsNetworkDataType::Response;
+    ctx.with_fixture(|conn| {
+        assert!(
+            !conn.network_data_collection_is_gated_for_body(data_type),
+            "request-only collectors must not gate response bodies"
+        )
+    });
+    ctx.with_fixture(|conn| {
+        conn.runtime_session_owner_slot_mut(Some("bidi-session-1"))
+            .expect("bidi session runtime slot")
+            .record_captured_response_body_source_with_collector_scope(
+                "REQ-response-not-collected".to_owned(),
+                CapturedBody::from_string("response body".to_owned()),
+                [Some("bidi-session-1".to_owned())],
+                std::iter::empty::<String>(),
+                false,
+            )
+    });
+
+    let result = ctx
+        .execute_automation_command_through_renderer_fence_for_test(
+            crate::automation::AutomationCommand::GetNetworkData(
+                crate::automation::DevToolsGetNetworkDataCommand {
+                    context: bidi_network_context("bidi-session-1"),
+                    request_id: crate::automation::DevToolsRequestId::from(
+                        "REQ-response-not-collected",
+                    ),
+                    data_type,
+                    collector: None,
+                    disown: false,
+                },
+            ),
+        )
+        .await;
+    assert_eq!(
+        result,
+        Err(crate::automation::DevToolsError::new(
+            crate::automation::DevToolsErrorKind::NoSuchNetworkData,
+            "no such network data",
+        ))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn network_data_collector_membership_uses_recorded_target_scope() {
+    let mut ctx = TestContext::new();
+    let mut bc = BrowserContext::new("BID-1".into());
+    bc.set_active_target_id("TID-active".to_owned());
+    bc.attach_active_session("bidi-session-1".to_owned());
+    bc.insert_page_target_host(PageTargetHost::with_url(
+        "TID-other".to_owned(),
+        None,
+        "about:blank".to_owned(),
+    ));
+    ctx.with_fixture(|conn| conn.install_browser_context_fixture_for_test(bc));
+
+    for (collector, target_id) in [
+        ("collector-active", "TID-active"),
+        ("collector-other", "TID-other"),
+    ] {
+        let result = ctx
+            .execute_automation_command_through_renderer_fence_for_test(
+                crate::automation::AutomationCommand::AddNetworkDataCollector(
+                    crate::automation::DevToolsAddNetworkDataCollectorCommand {
+                        context: bidi_network_context("bidi-session-1"),
+                        collector_id: crate::automation::DevToolsNetworkDataCollectorId::from(
+                            collector,
+                        ),
+                        data_types: vec![crate::automation::DevToolsNetworkDataType::Response],
+                        max_encoded_data_size: 1000,
+                        target_ids: vec![crate::automation::DevToolsTargetId::from(target_id)],
+                        browser_context_ids: Vec::new(),
+                    },
+                ),
+            )
+            .await;
+        assert_eq!(
+            result,
+            Ok(
+                crate::automation::AutomationResult::AddNetworkDataCollector(
+                    crate::automation::DevToolsAddNetworkDataCollectorResult {
+                        collector_id: crate::automation::DevToolsNetworkDataCollectorId::from(
+                            collector,
+                        ),
+                    },
+                )
+            )
+        );
+    }
+
+    let body_text = "scoped body";
+    let collector_ids = ctx.with_fixture(|conn| {
+        conn.network_data_collector_ids_for_session_owner_body(
+            Some("bidi-session-1"),
+            crate::automation::DevToolsNetworkDataType::Response,
+            body_text.len(),
+        )
+    });
+    ctx.with_fixture(|conn| {
+        conn.runtime_session_owner_slot_mut(Some("bidi-session-1"))
+            .expect("bidi session runtime slot")
+            .record_captured_response_body_source_with_collector_scope(
+                "REQ-scoped".to_owned(),
+                CapturedBody::from_string(body_text.to_owned()),
+                [Some("bidi-session-1".to_owned())],
+                collector_ids,
+                false,
+            )
+    });
+
+    let result = ctx
+        .execute_automation_command_through_renderer_fence_for_test(
+            crate::automation::AutomationCommand::GetNetworkData(
+                crate::automation::DevToolsGetNetworkDataCommand {
+                    context: bidi_network_context("bidi-session-1"),
+                    request_id: crate::automation::DevToolsRequestId::from("REQ-scoped"),
+                    data_type: crate::automation::DevToolsNetworkDataType::Response,
+                    collector: Some(crate::automation::DevToolsNetworkDataCollectorId::from(
+                        "collector-active",
+                    )),
+                    disown: false,
+                },
+            ),
+        )
+        .await;
+    assert_eq!(
+        result,
+        Ok(crate::automation::AutomationResult::NetworkData(
+            crate::automation::DevToolsNetworkDataResult {
+                bytes_type: crate::automation::DevToolsNetworkDataBytesType::String,
+                value: body_text.to_owned(),
+            },
+        ))
+    );
+
+    let result = ctx
+        .execute_automation_command_through_renderer_fence_for_test(
+            crate::automation::AutomationCommand::GetNetworkData(
+                crate::automation::DevToolsGetNetworkDataCommand {
+                    context: bidi_network_context("bidi-session-1"),
+                    request_id: crate::automation::DevToolsRequestId::from("REQ-scoped"),
+                    data_type: crate::automation::DevToolsNetworkDataType::Response,
+                    collector: Some(crate::automation::DevToolsNetworkDataCollectorId::from(
+                        "collector-other",
+                    )),
+                    disown: false,
+                },
+            ),
+        )
+        .await;
+    assert_eq!(
+        result,
+        Err(crate::automation::DevToolsError::new(
+            crate::automation::DevToolsErrorKind::NoSuchNetworkData,
+            "no such network data",
+        ))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn network_data_collector_gated_body_without_match_is_not_readable() {
+    let mut ctx = TestContext::new();
+    let mut bc = BrowserContext::new("BID-1".into());
+    bc.set_active_target_id("TID-active".to_owned());
+    bc.attach_active_session("bidi-session-1".to_owned());
+    bc.insert_page_target_host(PageTargetHost::with_url(
+        "TID-other".to_owned(),
+        None,
+        "about:blank".to_owned(),
+    ));
+    ctx.with_fixture(|conn| conn.install_browser_context_fixture_for_test(bc));
+
+    let result = ctx
+        .execute_automation_command_through_renderer_fence_for_test(
+            crate::automation::AutomationCommand::AddNetworkDataCollector(
+                crate::automation::DevToolsAddNetworkDataCollectorCommand {
+                    context: bidi_network_context("bidi-session-1"),
+                    collector_id: crate::automation::DevToolsNetworkDataCollectorId::from(
+                        "collector-other",
+                    ),
+                    data_types: vec![crate::automation::DevToolsNetworkDataType::Response],
+                    max_encoded_data_size: 1000,
+                    target_ids: vec![crate::automation::DevToolsTargetId::from("TID-other")],
+                    browser_context_ids: Vec::new(),
+                },
+            ),
+        )
+        .await;
+    assert!(matches!(
+        result,
+        Ok(crate::automation::AutomationResult::AddNetworkDataCollector(_))
+    ));
+
+    let body_text = "active body";
+    let data_type = crate::automation::DevToolsNetworkDataType::Response;
+    let collection_was_gated =
+        ctx.with_fixture(|conn| conn.network_data_collection_is_gated_for_body(data_type));
+    let collector_ids = ctx.with_fixture(|conn| {
+        conn.network_data_collector_ids_for_session_owner_body(
+            Some("bidi-session-1"),
+            data_type,
+            body_text.len(),
+        )
+    });
+    assert!(collection_was_gated);
+    assert!(
+        collector_ids.is_empty(),
+        "active target should not match the collector scoped to TID-other"
+    );
+
+    ctx.with_fixture(|conn| {
+        conn.runtime_session_owner_slot_mut(Some("bidi-session-1"))
+            .expect("bidi session runtime slot")
+            .record_captured_response_body_source_with_collector_scope(
+                "REQ-unmatched".to_owned(),
+                CapturedBody::from_string(body_text.to_owned()),
+                [Some("bidi-session-1".to_owned())],
+                collector_ids,
+                collection_was_gated,
+            )
+    });
+
+    let result = ctx
+        .execute_automation_command_through_renderer_fence_for_test(
+            crate::automation::AutomationCommand::GetNetworkData(
+                crate::automation::DevToolsGetNetworkDataCommand {
+                    context: bidi_network_context("bidi-session-1"),
+                    request_id: crate::automation::DevToolsRequestId::from("REQ-unmatched"),
+                    data_type,
+                    collector: None,
+                    disown: false,
+                },
+            ),
+        )
+        .await;
+    assert_eq!(
+        result,
+        Err(crate::automation::DevToolsError::new(
+            crate::automation::DevToolsErrorKind::NoSuchNetworkData,
+            "no such network data",
+        ))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn get_network_data_reports_unimplemented_or_missing_data_with_bidi_errors() {
+    let mut ctx = TestContext::new();
+    let mut bc = BrowserContext::new_with_page_for_test("BID-1", "TID-1");
+    bc.record_pending_response_body("REQ-pending".to_owned(), [None::<String>]);
+    ctx.with_fixture(|conn| conn.install_browser_context_fixture_for_test(bc));
+
+    for (request_id, data_type, collector, expected_kind) in [
+        (
+            "REQ-pending",
+            crate::automation::DevToolsNetworkDataType::Response,
+            None,
+            crate::automation::DevToolsErrorKind::NoSuchNetworkData,
+        ),
+        (
+            "REQ-missing",
+            crate::automation::DevToolsNetworkDataType::Response,
+            None,
+            crate::automation::DevToolsErrorKind::NoSuchNetworkData,
+        ),
+        (
+            "REQ-pending",
+            crate::automation::DevToolsNetworkDataType::Request,
+            None,
+            crate::automation::DevToolsErrorKind::NoSuchNetworkData,
+        ),
+        (
+            "REQ-pending",
+            crate::automation::DevToolsNetworkDataType::Response,
+            Some("collector-1"),
+            crate::automation::DevToolsErrorKind::NoSuchNetworkCollector,
+        ),
+    ] {
+        let result = ctx
+            .execute_automation_command_through_renderer_fence_for_test(
+                crate::automation::AutomationCommand::GetNetworkData(
+                    crate::automation::DevToolsGetNetworkDataCommand {
+                        context: crate::automation::AutomationContext {
+                            protocol: crate::automation::FrontendProtocol::WebDriverBidi,
+                            session_id: Some(crate::automation::DevToolsSessionId::from(
+                                "bidi-session-1",
+                            )),
+                            target_id: None,
+                            browser_context_id: None,
+                        },
+                        request_id: crate::automation::DevToolsRequestId::from(request_id),
+                        data_type,
+                        collector: collector
+                            .map(crate::automation::DevToolsNetworkDataCollectorId::from),
+                        disown: false,
+                    },
+                ),
+            )
+            .await;
+        let error = result.expect_err("network.getData should fail");
+        assert_eq!(error.kind, expected_kind);
+    }
+}
+#[tokio::test(flavor = "multi_thread")]
+async fn get_response_body_rejects_invalid_params() {
+    let mut ctx = TestContext::new();
+    {
+        let fixture_value = Some(BrowserContext::new("BID-1".into()));
+        ctx.with_fixture(|conn| {
+            conn.browser_context = fixture_value;
+        });
+    }
+
+    ctx.process_async(json!({
+        "id": 3,
+        "method": "Network.getResponseBody",
+        "params": {}
+    }))
+    .await;
+    ctx.expect_error(3, -32602, "InvalidParams");
+}
+#[tokio::test(flavor = "multi_thread")]
+async fn get_response_body_requires_browser_context() {
+    let mut ctx = TestContext::new();
+    ctx.process_async(json!({
+        "id": 3_1,
+        "method": "Network.getResponseBody",
+        "params": { "requestId": "REQ-1" }
+    }))
+    .await;
+    ctx.expect_error(3_1, -31998, "BrowserContextNotLoaded");
+}
+#[tokio::test(flavor = "multi_thread")]
+async fn main_document_navigation_get_response_body_preserves_binary_bytes() {
+    async fn handler() -> impl IntoResponse {
+        (
+            [(CONTENT_TYPE.as_str(), "text/html")],
+            vec![0x00_u8, 0xff, b'a'],
+        )
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, Router::new().route("/page", get(handler)))
+            .await
+            .unwrap();
+    });
+
+    let url = format!("http://{addr}/page");
+    let mut ctx = TestContext::new();
+    let mut bc = BrowserContext::new("BID-1".into());
+    bc.set_active_target_id("TID-1");
+    bc.attach_active_session("SID-1");
+    ctx.with_fixture(|conn| conn.install_browser_context_fixture_for_test(bc));
+
+    ctx.process_async(json!({
+        "id": 7_284,
+        "method": "Network.enable",
+        "sessionId": "SID-1"
+    }))
+    .await;
+    ctx.expect_result(7_284, json!({}), Some("SID-1"));
+
+    ctx.process_async(json!({
+        "id": 7_285,
+        "method": "Page.navigate",
+        "sessionId": "SID-1",
+        "params": { "url": url }
+    }))
+    .await;
+
+    wait_until_messages(
+        &mut ctx,
+        Some("SID-1"),
+        "binary main document navigation finished",
+        |messages| {
+            messages.iter().any(|message| {
+                message["method"] == json!("Network.loadingFinished")
+                    && message["params"]["requestId"].as_str().is_some()
+            })
+        },
+    )
+    .await;
+
+    ctx.process_async(json!({
+        "id": 7_286,
+        "method": "Network.getResponseBody",
+        "sessionId": "SID-1",
+        "params": { "requestId": LOADER_ID }
+    }))
+    .await;
+    ctx.expect_result(
+        7_286,
+        json!({ "body": "AP9h", "base64Encoded": true }),
+        Some("SID-1"),
+    );
+
+    server.abort();
+}
+#[tokio::test(flavor = "multi_thread")]
+async fn page_fetch_get_response_body_preserves_binary_bytes() {
+    async fn page() -> impl IntoResponse {
+        (
+            [(CONTENT_TYPE.as_str(), "text/html")],
+            r#"<!doctype html>
+<html><body>
+<script>
+fetch('/binary')
+  .then(response => response.bytes())
+  .then(bytes => {
+    document.body.setAttribute('data-bytes', Array.from(bytes).join(','));
+  });
+</script>
+</body></html>"#,
+        )
+    }
+
+    async fn binary() -> impl IntoResponse {
+        (
+            [(CONTENT_TYPE.as_str(), "application/octet-stream")],
+            vec![0x00_u8, 0xff, b'a'],
+        )
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            Router::new()
+                .route("/page", get(page))
+                .route("/binary", get(binary)),
+        )
+        .await
+        .unwrap();
+    });
+
+    let page_url = format!("http://{addr}/page");
+    let binary_url = format!("http://{addr}/binary");
+    let mut ctx = TestContext::new();
+    let mut bc = BrowserContext::new("BID-1".into());
+    bc.set_active_target_id("TID-1");
+    bc.attach_active_session("SID-1");
+    ctx.with_fixture(|conn| conn.install_browser_context_fixture_for_test(bc));
+
+    ctx.process_async(json!({
+        "id": 7_287,
+        "method": "Network.enable",
+        "sessionId": "SID-1"
+    }))
+    .await;
+    ctx.expect_result(7_287, json!({}), Some("SID-1"));
+
+    ctx.process_async(json!({
+        "id": 7_288,
+        "method": "Page.navigate",
+        "sessionId": "SID-1",
+        "params": { "url": page_url }
+    }))
+    .await;
+
+    flush_until_subresource_finished(&mut ctx, "Fetch", 1, "binary page fetch network completion")
+        .await;
+
+    let messages = ctx.take_all();
+    let fetch_request = messages
+        .iter()
+        .find(|message| {
+            message["method"] == json!("Network.requestWillBeSent")
+                && message["params"]["type"] == json!("Fetch")
+                && message["params"]["request"]["url"] == json!(binary_url)
+        })
+        .expect("binary fetch request event");
+    let fetch_request_id = fetch_request["params"]["requestId"]
+        .as_str()
+        .expect("binary fetch request id")
+        .to_owned();
+    let loading_finished = messages
+        .iter()
+        .find(|message| {
+            message["method"] == json!("Network.loadingFinished")
+                && message["params"]["requestId"] == json!(fetch_request_id)
+        })
+        .expect("binary fetch loadingFinished event");
+    assert_eq!(loading_finished["params"]["encodedDataLength"], json!(3));
+
+    ctx.process_async(json!({
+        "id": 7_289,
+        "method": "Network.getResponseBody",
+        "sessionId": "SID-1",
+        "params": { "requestId": fetch_request_id }
+    }))
+    .await;
+    ctx.expect_result(
+        7_289,
+        json!({ "body": "AP9h", "base64Encoded": true }),
+        Some("SID-1"),
+    );
+
+    let mut observed = None;
+    for poll_id in 7_292..7_312 {
+        ctx.process_async(json!({
+            "id": poll_id,
+            "method": "Runtime.evaluate",
+            "sessionId": "SID-1",
+            "params": {
+                "expression": "document.body.getAttribute('data-bytes') || 'pending'"
+            }
+        }))
+        .await;
+        let result = ctx.take_response_by_id(poll_id);
+        let value = result["result"]["result"]["value"]
+            .as_str()
+            .unwrap_or_default();
+        if value != "pending" {
+            observed = Some(value.to_owned());
+            break;
+        }
+        ctx.complete_one_ready_scheduler_input_for_test().await;
+        sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(observed.as_deref(), Some("0,255,97"));
+
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn page_fetch_get_network_data_request_preserves_staged_binary_body_bytes() {
+    async fn page() -> impl IntoResponse {
+        (
+            [(CONTENT_TYPE.as_str(), "text/html")],
+            r#"<!doctype html>
+<html><body>
+<script>
+const formData = new FormData();
+const bytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0xff]);
+formData.append("test_image", new Blob([bytes], {type: "image/png"}), "image.png");
+fetch("/upload", {method: "POST", body: formData})
+  .then(response => response.text())
+  .then(text => {
+    document.body.setAttribute("data-upload", text);
+  });
+</script>
+</body></html>"#,
+        )
+    }
+
+    async fn upload() -> impl IntoResponse {
+        "uploaded"
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            Router::new()
+                .route("/page", get(page))
+                .route("/upload", post(upload)),
+        )
+        .await
+        .unwrap();
+    });
+
+    let page_url = format!("http://{addr}/page");
+    let upload_url = format!("http://{addr}/upload");
+    let mut ctx = TestContext::new();
+    let mut bc = BrowserContext::new("BID-1".into());
+    bc.set_active_target_id("TID-1");
+    bc.attach_active_session("SID-1");
+    ctx.with_fixture(|conn| conn.install_browser_context_fixture_for_test(bc));
+
+    let result = ctx
+        .execute_automation_command_through_renderer_fence_for_test(
+            crate::automation::AutomationCommand::AddNetworkDataCollector(
+                crate::automation::DevToolsAddNetworkDataCollectorCommand {
+                    context: bidi_network_context("SID-1"),
+                    collector_id: crate::automation::DevToolsNetworkDataCollectorId::from(
+                        "collector-request-body",
+                    ),
+                    data_types: vec![crate::automation::DevToolsNetworkDataType::Request],
+                    max_encoded_data_size: 4096,
+                    target_ids: Vec::new(),
+                    browser_context_ids: Vec::new(),
+                },
+            ),
+        )
+        .await;
+    assert!(matches!(
+        result,
+        Ok(crate::automation::AutomationResult::AddNetworkDataCollector(_))
+    ));
+
+    ctx.process_async(json!({
+        "id": 7_293,
+        "method": "Network.enable",
+        "sessionId": "SID-1"
+    }))
+    .await;
+    ctx.expect_result(7_293, json!({}), Some("SID-1"));
+
+    ctx.process_async(json!({
+        "id": 7_294,
+        "method": "Page.navigate",
+        "sessionId": "SID-1",
+        "params": { "url": page_url }
+    }))
+    .await;
+
+    flush_until_subresource_finished(&mut ctx, "Fetch", 1, "multipart upload fetch completion")
+        .await;
+
+    let messages = ctx.take_all();
+    let upload_request = messages
+        .iter()
+        .find(|message| {
+            message["method"] == json!("Network.requestWillBeSent")
+                && message["params"]["type"] == json!("Fetch")
+                && message["params"]["request"]["url"] == json!(upload_url)
+        })
+        .expect("multipart upload request event");
+    let request_id = upload_request["params"]["requestId"]
+        .as_str()
+        .expect("multipart upload request id")
+        .to_owned();
+
+    let result = ctx
+        .execute_automation_command_through_renderer_fence_for_test(
+            crate::automation::AutomationCommand::GetNetworkData(
+                crate::automation::DevToolsGetNetworkDataCommand {
+                    context: bidi_network_context("SID-1"),
+                    request_id: crate::automation::DevToolsRequestId::from(request_id),
+                    data_type: crate::automation::DevToolsNetworkDataType::Request,
+                    collector: Some(crate::automation::DevToolsNetworkDataCollectorId::from(
+                        "collector-request-body",
+                    )),
+                    disown: false,
+                },
+            ),
+        )
+        .await;
+
+    let result = result.expect("multipart request body should be collected");
+    let crate::automation::AutomationResult::NetworkData(data) = result else {
+        panic!("expected network data result");
+    };
+    assert_eq!(
+        data.bytes_type,
+        crate::automation::DevToolsNetworkDataBytesType::Base64
+    );
+    let decoded = BASE64_STANDARD
+        .decode(data.value)
+        .expect("multipart request body should be base64");
+    assert!(
+        decoded
+            .windows(5)
+            .any(|window| window == [0x89, 0x50, 0x4e, 0x47, 0xff]),
+        "multipart request body should preserve raw image bytes: {decoded:?}"
+    );
+
+    server.abort();
+}

@@ -1,0 +1,24 @@
+[package]
+license.workspace = true
+name = "aries-canvas"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+base64 = "0.22"
+# Text: shaping and font selection, glyph outlines and hinting.
+parley = "=0.11.0"
+skrifa = "0.44.0"
+# Rasterization, stroking, gradients and blending (a port of the reference 2D library).
+tiny-skia = "0.12.0"
+# Lossless WebP (quality 1.0) and lossy WebP (libwebp, bundled C source).
+image-webp = "0.2.4"
+webp = { version = "0.3", default-features = false }
+# CSS colors for gradient stops, shadows and filters.
+aries-css-parse = { path = "../../style/aries-css-parse" }
+aries_style = { workspace = true }
+aries-image = { path = "../aries-image" }
+aries-web-mime = { path = "../../net/aries-web-mime" }
+
+[lints]
+workspace = true

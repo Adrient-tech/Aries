@@ -1,0 +1,55 @@
+mod access;
+mod iteration;
+mod mutation;
+
+use super::*;
+use crate::interfaces as web_api_interfaces;
+
+pub(super) use self::access::{
+    headers_get_callback, headers_get_set_cookie_callback, headers_has_callback,
+};
+pub(super) use self::iteration::{
+    headers_entries_callback, headers_for_each_callback, headers_keys_callback,
+    headers_values_callback,
+};
+pub(super) use self::mutation::{
+    headers_append_callback, headers_delete_callback, headers_set_callback,
+};
+use aries_webapi_declare::WebApiFunctionTemplate;
+
+#[derive(WebApiFunctionTemplate)]
+#[webapi(interface = web_api_interfaces::Headers, enumerable)]
+struct HeadersPrototypeMethodsDeclaration {
+    #[webapi(method, length = 1, callback = headers_get_callback)]
+    get: (),
+    #[webapi(method, length = 1, callback = headers_has_callback)]
+    has: (),
+    #[webapi(method, length = 0, callback = headers_get_set_cookie_callback)]
+    get_set_cookie: (),
+    #[webapi(method, length = 2, callback = headers_set_callback)]
+    set: (),
+    #[webapi(method, length = 1, callback = headers_delete_callback)]
+    delete: (),
+    #[webapi(method, length = 2, callback = headers_append_callback)]
+    append: (),
+    #[webapi(method, length = 0, callback = headers_keys_callback)]
+    keys: (),
+    #[webapi(method, length = 0, callback = headers_values_callback)]
+    values: (),
+    #[webapi(method, length = 0, callback = headers_entries_callback)]
+    entries: (),
+    #[webapi(alias = "entries", symbol = "iterator")]
+    iterator: (),
+    #[webapi(method, length = 1, callback = headers_for_each_callback)]
+    for_each: (),
+}
+
+pub fn install_headers_template_bindings<'s>(
+    scope: &mut v8::PinScope<'s, '_, ()>,
+    template: v8::Local<'s, v8::FunctionTemplate>,
+) {
+    HeadersPrototypeMethodsDeclaration::initialize_prototype_template(
+        scope,
+        template.prototype_template(scope),
+    );
+}

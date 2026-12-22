@@ -1,0 +1,28 @@
+[package]
+name = "aries-svg-dom"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+
+[dependencies]
+euclid = "=0.22.14"
+aries-browser-profile = { path = "../../storage/aries-browser-profile" }
+aries-css-parse = { path = "../../style/aries-css-parse" }
+aries-dom = { path = "../aries-dom" }
+aries-image = { path = "../../paint/aries-image" }
+aries-layout = { path = "../../layout/aries-layout" }
+aries-parser = { path = "../aries-parser" }
+aries-selector = { path = "../aries-selector" }
+aries-svg = { path = "../../paint/aries-svg" }
+aries-web-mime = { path = "../../net/aries-web-mime" }
+parking_lot = "0.12"
+percent-encoding = "2.3"
+aries_style = { workspace = true }
+thiserror = "2.0.17"
+url = "2.5.7"
+
+[dev-dependencies]
+aries-paint = { path = "../../paint/aries-paint" }
+
+[lints]
+workspace = true

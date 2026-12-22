@@ -1,0 +1,14 @@
+[package]
+license.workspace = true
+name = "aries-spell"
+version = "0.1.0"
+edition = "2024"
+description = "Spellcheck (Hunspell dictionaries) and optional offline translation for Aries."
+
+[dependencies]
+# Pure Rust Hunspell-compatible checker; reads the system's .aff/.dic files.
+spellbook = "0.4"
+parking_lot = "0.12"
+
+[lints]
+workspace = true

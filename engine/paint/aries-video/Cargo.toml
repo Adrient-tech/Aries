@@ -1,0 +1,52 @@
+[package]
+name = "aries-video"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+
+[features]
+# Sound output on Linux. PulseAudio / PipeWire first (libpulse-simple is
+# loaded at run time, so it is not a hard dependency), then ALSA through
+# cpal. Needs the ALSA headers at build time: libasound2-dev.
+linux-audio = ["media-ext", "dep:cpal", "dep:libloading"]
+# MPRIS media controls over D-Bus.
+mpris = ["media-ext", "dep:zbus"]
+media-ext = [
+    "dep:anyhow",
+    "dep:aries-ipc",
+    "dep:aries-process",
+    "dep:bytes",
+    "dep:coreaudio-rs",
+    "dep:aries-gpu-layer",
+    "dep:aries-image",
+    "dep:aries-web-mime",
+    "dep:objc2-core-audio",
+    "dep:parking_lot",
+    "dep:rsmpeg",
+]
+
+[target.'cfg(all(any(target_os = "linux", target_os = "macos"), target_pointer_width = "64"))'.dependencies]
+anyhow = { version = "1.0.100", optional = true }
+bytes = { version = "1", optional = true }
+aries-gpu-layer = { path = "../../script/aries-gpu-layer", optional = true }
+aries-image = { path = "../aries-image", optional = true }
+aries-web-mime = { path = "../../net/aries-web-mime", optional = true }
+parking_lot = { version = "0.12", optional = true }
+# FFmpeg 8.1, linked statically from scripts/build_ffmpeg.sh (see
+# FFMPEG_PKG_CONFIG_PATH in the generated .aries-env).
+rsmpeg = { git = "https://github.com/lexmount/rsmpeg", rev = "a9fb542d8e2f0ca45e5d53ebe7a5033bb6487d2e", default-features = false, features = ["ffmpeg8_1"], optional = true }
+
+[target.'cfg(all(target_os = "linux", target_pointer_width = "64"))'.dependencies]
+# Out-of-process decoding (the media helper, see src/remote_media.rs).
+aries-ipc = { path = "../../core/aries-ipc", optional = true }
+aries-process = { path = "../../core/aries-process", optional = true }
+cpal = { version = "0.15", optional = true }
+zbus = { version = "5.19", optional = true }
+libloading = { version = "0.8", optional = true }
+
+[target.'cfg(all(target_os = "macos", target_pointer_width = "64"))'.dependencies]
+coreaudio-rs = { version = "0.14.2", default-features = false, features = ["audio_unit"], optional = true }
+objc2-core-audio = { version = "0.3.2", default-features = false, features = ["HostTime"], optional = true }
+
+[lints]
+workspace = true

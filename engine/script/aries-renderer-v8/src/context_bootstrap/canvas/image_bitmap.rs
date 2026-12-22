@@ -1,0 +1,178 @@
+use super::backing_store::{canvas_like_has_context, canvas_like_pixels_copy};
+use crate::{
+    context_bootstrap::new_dom_exception_value, native_bridge::CanvasImageSize,
+    util::throw_type_error, web_api_interfaces, webidl,
+};
+pub(super) use aries_webapi::image_bitmap::{
+    build_image_bitmap_object, install_image_bitmap_template_bindings,
+};
+
+#[derive(Default, webidl::WebIdlDictionary)]
+#[webidl(prefix = "ImageBitmapOptions")]
+struct ImageBitmapResizeOptions {
+    #[webidl(converter = "enforce_range_unsigned_long")]
+    resize_width: Option<u32>,
+    #[webidl(converter = "enforce_range_unsigned_long")]
+    resize_height: Option<u32>,
+}
+
+pub(crate) fn window_create_image_bitmap_callback<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: v8::FunctionCallbackArguments<'s>,
+    mut rv: v8::ReturnValue<'_, v8::Value>,
+) {
+    if args.is_construct_call() {
+        throw_type_error(scope, "createImageBitmap is not a constructor");
+        return;
+    }
+    let Some(resolver) = v8::PromiseResolver::new(scope) else {
+        rv.set_undefined();
+        return;
+    };
+    let promise = resolver.get_promise(scope);
+    rv.set(promise.into());
+    if args.length() == 0 {
+        reject_bitmap_type_error(
+            scope,
+            resolver,
+            "Failed to execute 'createImageBitmap' on 'Window': 1 argument required, but only 0 present.",
+        );
+        return;
+    }
+    let Ok(source) = v8::Local::<v8::Object>::try_from(args.get(0)) else {
+        reject_bitmap_type_error(
+            scope,
+            resolver,
+            "Failed to execute 'createImageBitmap' on 'Window': The provided value is not a valid image source.",
+        );
+        return;
+    };
+    if web_api_interfaces::ImageBitmap::is_instance(scope, source) {
+        match aries_webapi::image_bitmap::snapshot_image_bitmap(scope, source) {
+            Some(bitmap) => resolver.resolve(scope, bitmap.into()),
+            None => {
+                let error = new_dom_exception_value(
+                    scope,
+                    "The source ImageBitmap is closed.",
+                    "InvalidStateError",
+                );
+                resolver.reject(scope, error)
+            }
+        };
+        return;
+    }
+    let video_frame = web_api_interfaces::VideoFrame::is_instance(scope, source);
+    let image_data = web_api_interfaces::ImageData::is_instance(scope, source);
+    let html_canvas = web_api_interfaces::HTMLCanvasElement::is_instance(scope, source);
+    let image_element = web_api_interfaces::HTMLImageElement::is_instance(scope, source)
+        || web_api_interfaces::SVGImageElement::is_instance(scope, source);
+    if !video_frame
+        && !image_data
+        && !html_canvas
+        && !image_element
+        && !web_api_interfaces::OffscreenCanvas::is_instance(scope, source)
+    {
+        reject_bitmap_type_error(
+            scope,
+            resolver,
+            "Failed to execute 'createImageBitmap' on 'Window': The provided value is not a valid image source.",
+        );
+        return;
+    }
+
+    if video_frame || image_data || html_canvas || image_element {
+        let result = {
+            v8::tc_scope!(let tc, scope);
+            let pixels = if video_frame {
+                super::super::video_frame::rendered_pixels(tc, source)
+            } else if html_canvas || image_element {
+                let size = if image_element {
+                    let index = if args.length() >= 5 { 5 } else { 1 };
+                    let options = webidl::parse_dictionary::<ImageBitmapResizeOptions>(
+                        tc,
+                        args.get(index),
+                        webidl::Context::argument("createImageBitmap", index as usize + 1),
+                    );
+                    match options {
+                        Ok(options) => {
+                            let options = options.unwrap_or_default();
+                            (options.resize_width != Some(0) && options.resize_height != Some(0))
+                                .then_some(CanvasImageSize::Bitmap {
+                                    resize_width: options.resize_width,
+                                    resize_height: options.resize_height,
+                                })
+                        }
+                        Err(error) => {
+                            webidl::throw_error(tc, &error);
+                            None
+                        }
+                    }
+                } else {
+                    Some(CanvasImageSize::NaturalPixels)
+                };
+                size.and_then(|size| super::image_source::image_source_pixels(tc, source, size))
+                    .filter(|&(_, width, height)| width > 0 && height > 0)
+            } else {
+                aries_webapi::image_data::image_data_clone_payload_from_object(tc, source)
+                    .map(|data| (data.bytes, data.width, data.height))
+            };
+            let bitmap = pixels.and_then(|(pixels, width, height)| {
+                let data = crate::blob::array_buffer_from_bytes(tc, pixels)?;
+                aries_webapi::image_bitmap::build_image_bitmap_from_rgba(tc, width, height, data)
+            });
+            bitmap.ok_or_else(|| {
+                tc.exception().unwrap_or_else(|| {
+                    new_dom_exception_value(
+                        tc,
+                        "The source could not be converted to an ImageBitmap.",
+                        "InvalidStateError",
+                    )
+                })
+            })
+        };
+        match result {
+            Ok(bitmap) => resolver.resolve(scope, bitmap.into()),
+            Err(error) => resolver.reject(scope, error),
+        };
+        return;
+    }
+    if !canvas_like_has_context(scope, source) {
+        let error = new_dom_exception_value(
+            scope,
+            "Failed to execute 'createImageBitmap' on 'Window': The ImageBitmap could not be allocated.",
+            "InvalidStateError",
+        );
+        let _ = resolver.reject(scope, error);
+        return;
+    }
+
+    let Some((_pixels, width, height)) = canvas_like_pixels_copy(scope, source) else {
+        let error = new_dom_exception_value(
+            scope,
+            "Failed to execute 'createImageBitmap' on 'Window': The ImageBitmap could not be allocated.",
+            "InvalidStateError",
+        );
+        let _ = resolver.reject(scope, error);
+        return;
+    };
+    let Some(bitmap) = build_image_bitmap_object(scope, width, height) else {
+        let error = new_dom_exception_value(
+            scope,
+            "Failed to execute 'createImageBitmap' on 'Window': The ImageBitmap could not be allocated.",
+            "InvalidStateError",
+        );
+        let _ = resolver.reject(scope, error);
+        return;
+    };
+    let _ = resolver.resolve(scope, bitmap.into());
+}
+
+fn reject_bitmap_type_error<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    resolver: v8::Local<'s, v8::PromiseResolver>,
+    message: &str,
+) {
+    let message = v8::String::new(scope, message).expect("ImageBitmap type error message");
+    let error = v8::Exception::type_error(scope, message);
+    let _ = resolver.reject(scope, error);
+}

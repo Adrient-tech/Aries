@@ -1,0 +1,1 @@
+import{t as e}from"./messages~OnboardingApp~AriesPage-C0ZObcal.js";var t=((t={},n={})=>(n.locale??e(),`Choose a regular profile to use Work.`));export{t};

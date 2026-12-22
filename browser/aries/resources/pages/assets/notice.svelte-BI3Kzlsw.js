@@ -1,0 +1,1 @@
+import{gt as e,vt as t}from"./aries-page-5v0W4g0V.js";var n=t(null),r=0;function i(t,i=`link`){r+=1,e(n,{id:r,text:t,kind:i})}export{i as t};

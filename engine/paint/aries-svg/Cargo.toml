@@ -1,0 +1,13 @@
+[package]
+license.workspace = true
+name = "aries-svg"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+kurbo = "=0.13.1"
+aries-css-parse = { path = "../../style/aries-css-parse" }
+svgtypes = "0.16.1"
+
+[lints]
+workspace = true

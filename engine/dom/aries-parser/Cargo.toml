@@ -1,0 +1,28 @@
+[package]
+license.workspace = true
+name = "aries-parser"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+default = []
+# Convenience parser policies for fixtures. Production callers must derive the
+# scripting state from the target Document and construct the parser explicitly.
+test-support = []
+
+[dependencies]
+anyhow = "1.0.100"
+html5ever = "0.40"
+aries-dom = { path = "../aries-dom" }
+aries-fetch-types = { path = "../../core/aries-types/aries-fetch-types" }
+aries-page-types = { path = "../../core/aries-types/aries-page-types" }
+aries-script = { path = "../../script/aries-script" }
+aries-stylesheet-blocking = { path = "../../style/aries-stylesheet-blocking" }
+markup5ever = "0.40"
+roxmltree = "0.21.2"
+url = "2.5.7"
+xml5ever = "0.40.0"
+xmlparser = "0.13.6"
+
+[lints]
+workspace = true

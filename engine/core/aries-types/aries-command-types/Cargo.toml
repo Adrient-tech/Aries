@@ -1,0 +1,17 @@
+[package]
+license.workspace = true
+name = "aries-command-types"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+default = []
+devtools = ["dep:aries-dom", "dep:aries-page-types", "dep:serde_json"]
+
+[dependencies]
+aries-dom = { path = "../../../dom/aries-dom", optional = true }
+aries-page-types = { path = "../aries-page-types", optional = true }
+serde_json = { version = "1.0.145", optional = true }
+
+[lints]
+workspace = true

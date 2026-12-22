@@ -1,0 +1,248 @@
+[workspace]
+resolver = "3"
+exclude = ["vendor/aries-style", "vendor/parley", "vendor/anyrender_vello_cpu", "vendor/wtransport", "vendor/gpui-ce/gpui_linux", "vendor/gpui-ce/gpui_wgpu"]
+members = [
+    "agent/aries-action-window",
+    "agent/aries-input",
+    "agent/aries-mcp",
+    "agent/aries-inspector-json",
+    "agent/aries-protocol",
+    "agent/aries-protocol-cdp",
+    "agent/aries-protocol-cdp-defs",
+    "agent/aries-protocol-server",
+    "agent/aries-protocol-webdriver-bidi",
+    "agent/aries-protocol-webdriver-classic",
+    "agent/aries-webmcp",
+    "browser/aries",
+    "engine/aries-engine",
+    "engine/compositor/aries-compositor",
+    "engine/core/aries-bounded-buffer",
+    "engine/core/aries-bounded-json",
+    "engine/core/aries-core",
+    "engine/core/aries-disk-pool",
+    "engine/core/aries-geometry",
+    "engine/core/aries-local-executor",
+    "engine/core/aries-owner-queue",
+    "engine/core/aries-process-signal",
+    "engine/core/aries-system-fonts",
+    "engine/core/aries-system-locale",
+    "engine/core/aries-time",
+    "engine/core/aries-trace",
+    "engine/core/aries-types/aries-command-types",
+    "engine/core/aries-types/aries-fetch-types",
+    "engine/core/aries-types/aries-indexeddb-types",
+    "engine/core/aries-types/aries-page-types",
+    "engine/core/aries-types/aries-websocket-types",
+    "engine/core/aries-window-features",
+    "engine/dom/aries-dom",
+    "engine/dom/aries-encoding",
+    "engine/dom/aries-encoding-detector",
+    "engine/dom/aries-html-input-temporal",
+    "engine/dom/aries-html-input-type",
+    "engine/dom/aries-html2md",
+    "engine/dom/aries-parser",
+    "engine/dom/aries-selector",
+    "engine/dom/aries-svg-dom",
+    "engine/dom/aries-xpath",
+    "engine/layout/aries-layout",
+    "engine/net/aries-charset-parser",
+    "engine/net/aries-content-type",
+    "engine/net/aries-cookie-cache",
+    "engine/net/aries-cookie-db",
+    "engine/net/aries-cookie-import",
+    "engine/net/aries-cookie-jar",
+    "engine/net/aries-cookie-store",
+    "engine/net/aries-crypto",
+    "engine/net/aries-csp",
+    "engine/net/aries-curl",
+    "engine/net/aries-dns-resolver",
+    "engine/net/aries-fetch",
+    "engine/net/aries-header-field",
+    "engine/net/aries-http-cache",
+    "engine/net/aries-multipart",
+    "engine/net/aries-robots",
+    "engine/net/aries-site",
+    "engine/net/aries-url",
+    "engine/net/aries-url-policy",
+    "engine/net/aries-web-bot-auth",
+    "engine/net/aries-web-mime",
+    "engine/net/aries-content-blocker",
+    "engine/net/aries-sync",
+    "engine/core/aries-sandbox",
+    "engine/script/aries-webgl",
+    "engine/script/aries-webgpu",
+    "agent/aries-ai",
+    "agent/aries-ai-catalog",
+    "agent/aries-ai-credentials",
+    "agent/aries-ai-notes",
+    "agent/aries-ai-page",
+    "agent/aries-ai-runtime",
+    "agent/aries-ai-transport",
+    "engine/net/aries-websocket",
+    "engine/media/aries-capture",
+    "engine/media/aries-webrtc",
+    "engine/paint/aries-canvas",
+    "engine/paint/aries-image",
+    "engine/paint/aries-paint",
+    "engine/paint/aries-parkable-image",
+    "engine/paint/aries-svg",
+    "engine/paint/aries-svg2anyrender",
+    "engine/paint/aries-video",
+    "engine/script/aries-broadcast-channel",
+    "engine/script/aries-file-api",
+    "engine/script/aries-import-map",
+    "engine/script/aries-message-port",
+    "engine/script/aries-module-script-tree",
+    "engine/script/aries-module-syntax",
+    "engine/script/aries-renderer-v8",
+    "engine/script/aries-script",
+    "engine/script/aries-shared-worker",
+    "engine/script/aries-streams",
+    "engine/script/aries-structured-clone",
+    "engine/script/aries-v8-init",
+    "engine/script/aries-v8-platform",
+    "engine/script/aries-v8-test-util",
+    "engine/script/aries-v8-util",
+    "engine/script/aries-web-errors",
+    "engine/script/aries-webapi",
+    "engine/script/aries-webapi-declare",
+    "engine/script/aries-webapi-declare-derive",
+    "engine/script/aries-webcrypto",
+    "engine/script/aries-webidl",
+    "engine/script/aries-webidl-callback",
+    "engine/script/aries-webidl-derive",
+    "engine/storage/aries-browser-profile",
+    "engine/storage/aries-history",
+    "engine/storage/aries-indexeddb",
+    "engine/storage/aries-leveldb-parser",
+    "engine/storage/aries-opfs",
+    "engine/storage/aries-session-history",
+    "engine/storage/aries-sqlite",
+    "engine/storage/aries-storage-key",
+    "engine/storage/aries-storage-service",
+    "engine/storage/aries-web-storage",
+    "engine/style/aries-css-parse",
+    "engine/style/aries-stylesheet-blocking",
+    "agent/aries-devtools-bridge",
+    "agent/aries-work",
+    "engine/core/aries-ipc",
+    "engine/core/aries-process",
+    "engine/media/aries-eme",
+    "engine/net/aries-webtransport",
+    "engine/platform/aries-a11y",
+    "engine/platform/aries-desktop-bridge",
+    "engine/platform/aries-devices",
+    "engine/platform/aries-spell",
+    "engine/platform/aries-update",
+    "engine/script/aries-gpu-layer",
+    "engine/script/aries-webaudio",
+    "engine/script/aries-webext",
+    "engine/storage/aries-fs-observer",
+    "engine/storage/aries-passwords",
+    "engine/storage/aries-stores",
+    "tools/aries-test-support",
+    "tools/aries-wpt-compat",
+]
+
+[workspace.package]
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+aries_style = { path = "vendor/aries-style/style" }
+aries_style_static_prefs = { path = "vendor/aries-style/aries_style_static_prefs" }
+aries_style_taffy = { path = "vendor/aries-style/aries_style_taffy", default-features = false }
+anyrender = { git = "https://github.com/ldm0/anyrender", rev = "3ff99c18f3806c0064201f10a9cbc15336cfd005" }
+anyrender_vello = { git = "https://github.com/ldm0/anyrender", rev = "3ff99c18f3806c0064201f10a9cbc15336cfd005" }
+wgpu_context = { git = "https://github.com/ldm0/anyrender", rev = "3ff99c18f3806c0064201f10a9cbc15336cfd005" }
+anyrender_vello_cpu = { git = "https://github.com/ldm0/anyrender", rev = "3ff99c18f3806c0064201f10a9cbc15336cfd005", default-features = false, features = ["bitmap-glyphs", "filters"] }
+
+[patch.crates-io]
+# Vendored WebTransport client: GOAWAY and DRAIN_WEBTRANSPORT_SESSION are
+# reported (`Connection::draining`) instead of closing the connection, and the
+# CONNECT response headers are exposed (`wt-protocol`).
+wtransport = { path = "vendor/wtransport/wtransport" }
+wtransport-proto = { path = "vendor/wtransport/wtransport-proto" }
+# Share glyph preparation between CPU rendering and PDF ink measurement.
+glifo = { git = "https://github.com/ldm0/vello", rev = "1f3376b102ca9a0950221f3df09316c4ef1299ba" }
+vello_common = { git = "https://github.com/ldm0/vello", rev = "1f3376b102ca9a0950221f3df09316c4ef1299ba" }
+# Share AWS-LC 0.46 with aws-lc-rs until upstream openssl-sys updates its backend.
+openssl-sys = { git = "https://github.com/lexmount/rust-openssl", rev = "4497b245b09660f838dd00750616929b4cfe52ba" }
+# Vendored to fix `white-space: nowrap` around inline-blocks (see
+# vendor/parley/parley/src/layout/line_break.rs, marked "Aries").
+parley = { path = "vendor/parley/parley" }
+fontique = { path = "vendor/parley/fontique" }
+# Share fontations between shaping, raster rendering and PDF font subsetting.
+subsetter = { git = "https://github.com/lexmount/subsetter", rev = "8d3815245835af309559c3b4a872d6a0a54913a9" }
+url = { git = "https://github.com/lexmount/rust-url", rev = "ca9fcad2b99f20c30c28a618ad78410f6fd31161" }
+idna = { git = "https://github.com/lexmount/rust-url", rev = "ca9fcad2b99f20c30c28a618ad78410f6fd31161" }
+xml5ever = { git = "https://github.com/lexmount/html5ever", rev = "4574311c63e79bba7d4ddb98cb0562d8dad499ee" }
+# Share the SIMD runtime with aries-renderer-v8's XML escaper.
+v_htmlescape = { git = "https://github.com/lexmount/v_escape", rev = "d30e780f4d498ffae80e836bc046501f6dfde47a" }
+# Vendored network library: adds zstd and HTTP/3 (ngtcp2 + nghttp3), built
+# from vendor/zstd, vendor/ngtcp2 and vendor/nghttp3 by curl-sys/build.rs.
+curl = { path = "vendor/curl-rust" }
+curl-sys = { path = "vendor/curl-rust/curl-sys" }
+cookie = { git = "https://github.com/ldm0/cookie-rs", branch = "priority" }
+v8 = { path = "vendor/v8-152.2.0" }
+deno_v8 = { path = "vendor/deno_v8-0.3.0" }
+selectors = { path = "vendor/aries-style/selectors" }
+servo_arc = { path = "vendor/aries-style/aries_arc" }
+svgtypes = { git = "https://github.com/lexmount/svgtypes", rev = "520374d714d69f8e2dc93c81a9d6be559ecde3ff" }
+taffy = { git = "https://github.com/ldm0/taffy", rev = "0f486fc22fcaed67d006fd600084627241542aff" }
+
+# Vendored CPU scene backend: images are converted to premultiplied pixmaps
+# once and kept in a bounded cache (vendor/anyrender_vello_cpu/src/image_convert.rs).
+[patch."https://github.com/ldm0/anyrender"]
+anyrender_vello_cpu = { path = "vendor/anyrender_vello_cpu" }
+
+# Vendored gpui-ce platform layer (rev 1d433ddc675f9946ca91e0c705e4bc9b0360a78c): Wayland
+# wl_touch and X11 XInput2 touch input, Wayland colour-management HDR output and the
+# 10-bit / FP16 surface format selection (vendor/gpui-ce/gpui_linux, vendor/gpui-ce/gpui_wgpu).
+[patch."https://github.com/lexmount/gpui-ce"]
+gpui_ce_linux = { path = "vendor/gpui-ce/gpui_linux" }
+gpui_ce_wgpu = { path = "vendor/gpui-ce/gpui_wgpu" }
+
+[patch."https://github.com/DioxusLabs/taffy"]
+taffy = { git = "https://github.com/ldm0/taffy", rev = "0f486fc22fcaed67d006fd600084627241542aff" }
+
+[workspace.lints.clippy]
+disallowed_methods = "deny"
+disallowed_types = "deny"
+enum_variant_names = "allow"
+result_unit_err = "allow"
+too_many_arguments = "allow"
+type_complexity = "allow"
+
+# Panics unwind so the barriers at the V8 callback boundary
+# (`vendor/v8-152.2.0/src/function.rs`, `callback_panic_barrier`) and the
+# engine's `catch_unwind` guards (raster and layout workers, IndexedDB owner,
+# Web Audio, inspector) turn a bug reached by page content into a thrown JS
+# error or a skipped task instead of ending the browser. A panic that reaches
+# any other `extern "C"` function still stops the process (Rust aborts there
+# rather than unwinding into C or C++), so no FFI frame is ever unwound.
+[profile.dev]
+panic = "unwind"
+
+[profile.release]
+panic = "unwind"
+strip = false
+# Production and release-regression binaries favor a compact code working set
+# over parallel code generation.
+codegen-units = 1
+lto = "thin"
+
+[profile.test]
+debug = 1
+
+# Fast development build: `scripts/dev.sh`. Third-party crates are optimized
+# once and cached; Aries crates rebuild quickly and keep debug info so crash
+# logs show file and line numbers.
+[profile.dev-fast]
+inherits = "dev"
+opt-level = 2
+debug = "line-tables-only"
+incremental = true
+
+[profile.dev-fast.package."*"]
+opt-level = 3
+debug = false

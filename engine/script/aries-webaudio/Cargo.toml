@@ -1,0 +1,25 @@
+[package]
+name = "aries-webaudio"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+description = "Web Audio engine for Aries: real audio graph, offline rendering, decoding, worklet transport and PulseAudio output (no V8 dependency)"
+
+[features]
+default = ["capture"]
+# Microphone and other capture tracks as MediaStreamAudioSourceNode input.
+capture = ["dep:aries-capture"]
+
+[dependencies]
+aries-capture = { path = "../../media/aries-capture", default-features = false, optional = true }
+# The audio graph and DSP. Built without its own output backends: Aries
+# renders the graph with the silent clock backend and plays the result through
+# its own PulseAudio stream (see src/pulse.rs), the same path media uses.
+web-audio-api = { version = "1.8", default-features = false }
+parking_lot = "0.12"
+serde_json = "1"
+# libpulse-simple is opened at run time, so it is not a hard dependency.
+libloading = "0.8"
+
+[lints]
+workspace = true

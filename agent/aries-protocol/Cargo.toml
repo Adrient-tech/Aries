@@ -1,0 +1,77 @@
+[package]
+license.workspace = true
+name = "aries-protocol"
+version = "0.1.0"
+edition = "2024"
+build = "build.rs"
+
+[features]
+ace-protocol = ["aries-core/ace-protocol"]
+test-support = []
+
+[dependencies]
+aries-inspector-json = { path = "../aries-inspector-json" }
+anyhow = "1.0.100"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+base64 = "0.22"
+bytes = "1"
+indexmap = "2.14.2"
+aries-bounded-buffer = { path = "../../engine/core/aries-bounded-buffer" }
+aries-core = { path = "../../engine/core/aries-core", features = ["devtools"] }
+aries-file-api = { path = "../../engine/script/aries-file-api" }
+aries-header-field = { path = "../../engine/net/aries-header-field" }
+aries-page-types = { path = "../../engine/core/aries-types/aries-page-types" }
+aries-browser-profile = { path = "../../engine/storage/aries-browser-profile" }
+aries-cookie-jar = { path = "../../engine/net/aries-cookie-jar" }
+aries-encoding = { path = "../../engine/dom/aries-encoding" }
+aries-protocol-cdp = { path = "../aries-protocol-cdp" }
+aries-protocol-cdp-defs = { path = "../aries-protocol-cdp-defs" }
+aries-fetch = { path = "../../engine/net/aries-fetch" }
+aries-css-parse = { path = "../../engine/style/aries-css-parse" }
+aries-shared-worker = { path = "../../engine/script/aries-shared-worker" }
+aries-site = { path = "../../engine/net/aries-site" }
+aries-session-history = { path = "../../engine/storage/aries-session-history" }
+aries-storage-key = { path = "../../engine/storage/aries-storage-key" }
+aries-trace = { path = "../../engine/core/aries-trace" }
+aries-url = { path = "../../engine/net/aries-url" }
+aries-url-policy = { path = "../../engine/net/aries-url-policy" }
+aries-v8-platform = { path = "../../engine/script/aries-v8-platform" }
+aries-web-mime = { path = "../../engine/net/aries-web-mime" }
+parking_lot = "0.12"
+percent-encoding = "2.3"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.145"
+serde_path_to_error = "0.1"
+strum = { version = "0.28.0", features = ["derive"] }
+thiserror = "2.0.17"
+tokio = { version = "1.51.0", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync"] }
+tracing = "0.1.41"
+url = "2.5.7"
+v_htmlescape = "0.17.0"
+v8 = "152.2.0"
+time = "0.3"
+chromiumoxide_cdp = "0.9.1"
+data-url = "0.3.2"
+aries-crypto = { path = "../../engine/net/aries-crypto" }
+http = "1"
+
+[dev-dependencies]
+aries-indexeddb = { path = "../../engine/storage/aries-indexeddb" }
+aries-paint = { path = "../../engine/paint/aries-paint" }
+aries-layout = { path = "../../engine/layout/aries-layout" }
+lopdf = { version = "0.45.0", default-features = false }
+
+tokio-tungstenite = { version = "0.28.0", default-features = false, features = ["handshake"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+axum = { version = "0.8.6", features = ["ws"] }
+aries-cookie-jar = { path = "../../engine/net/aries-cookie-jar", features = ["test-support"] }
+aries-image = { path = "../../engine/paint/aries-image" }
+aries-storage-service = { path = "../../engine/storage/aries-storage-service" }
+aries-v8-init = { path = "../../engine/script/aries-v8-init" }
+
+[build-dependencies]
+toml = { version = "1.1", default-features = false, features = ["parse", "std"] }
+vergen-gitcl = "10.0.2"
+
+[lints]
+workspace = true

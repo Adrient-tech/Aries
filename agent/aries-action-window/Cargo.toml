@@ -1,0 +1,11 @@
+[package]
+license.workspace = true
+name = "aries-action-window"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+aries-input = { path = "../aries-input" }
+
+[lints]
+workspace = true

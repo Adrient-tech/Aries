@@ -1,0 +1,14 @@
+[package]
+license.workspace = true
+name = "aries-storage-key"
+version = "0.1.0"
+edition = "2024"
+description = "Aries storage partition key primitives"
+
+[dependencies]
+aries-site = { path = "../../net/aries-site" }
+aries-url = { path = "../../net/aries-url" }
+url = "2.5.7"
+
+[lints]
+workspace = true

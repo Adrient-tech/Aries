@@ -1,0 +1,22 @@
+[package]
+license.workspace = true
+name = "aries-update"
+version = "0.1.0"
+edition = "2024"
+description = "Signed release updates for Aries: check, verify, download, swap on restart."
+
+[dependencies]
+base64 = "0.22"
+# Same curl features as browser/aries, so the build shares one libcurl.
+curl = { version = "0.4.51", default-features = false, features = ["http2", "ssl", "static-curl"] }
+parking_lot = "0.12"
+# ed25519 verification and SHA-256; already in the lock file.
+ring = "0.17"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.145"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[lints]
+workspace = true

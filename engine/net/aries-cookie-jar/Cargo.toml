@@ -1,0 +1,24 @@
+[package]
+license.workspace = true
+name = "aries-cookie-jar"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+default = []
+test-support = []
+
+[dependencies]
+aries-header-field = { path = "../aries-header-field" }
+# Byte format for cookies and cookie contexts sent to the network helper.
+aries-ipc = { path = "../../core/aries-ipc" }
+cookie_store = { package = "aries-cookie-store", path = "../aries-cookie-store", default-features = false, features = ["public_suffix"] }
+aries-site = { path = "../aries-site" }
+aries-storage-key = { path = "../../storage/aries-storage-key" }
+parking_lot = "0.12"
+time = "0.3"
+tracing = "0.1.41"
+url = "2.5.7"
+
+[lints]
+workspace = true

@@ -1,0 +1,38 @@
+[package]
+license.workspace = true
+name = "aries-devices"
+version = "0.1.0"
+edition = "2024"
+description = "Hardware device backends for Aries (WebUSB, WebHID, Web Serial, Web Bluetooth, Web MIDI, Gamepad, WebXR) behind one permission broker"
+
+# Every backend is a cargo feature and every system library is opened lazily on
+# the first call that needs it, so a page that never touches hardware pays
+# nothing at startup.
+[features]
+default = ["usb", "hid", "serial", "midi", "gamepad", "bluetooth", "xr"]
+usb = ["dep:rusb"]
+hid = ["dep:hidapi"]
+serial = ["dep:serialport"]
+midi = ["dep:midir"]
+gamepad = ["dep:evdev"]
+bluetooth = ["dep:zbus"]
+xr = ["dep:openxr"]
+
+[dependencies]
+base64 = "0.22"
+serde_json = "1"
+
+# WebUSB. `vendored` builds libusb from source, so no libusb-dev package is needed.
+rusb = { version = "0.9", optional = true, features = ["vendored"] }
+# WebHID. The pure Rust hidraw backend needs neither libudev-dev nor hidapi-dev.
+hidapi = { version = "2.6", optional = true, default-features = false, features = ["linux-native-basic-udev"] }
+# Web Serial. No libudev: ports are listed from sysfs.
+serialport = { version = "4.10", optional = true, default-features = false }
+# Web MIDI (ALSA sequencer).
+midir = { version = "0.10", optional = true }
+# Gamepad API. Reads /dev/input/event* directly (no libudev headers needed).
+evdev = { version = "0.13", optional = true }
+# Web Bluetooth. Talks to BlueZ over the system D-Bus.
+zbus = { version = "5.19", optional = true }
+# WebXR. `loaded` dlopens libopenxr_loader at run time (Monado or SteamVR).
+openxr = { version = "0.23", optional = true, features = ["loaded"] }

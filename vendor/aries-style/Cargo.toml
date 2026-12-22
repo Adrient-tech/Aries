@@ -1,0 +1,37 @@
+[workspace]
+resolver = "2"
+members = [
+    "aries_style_taffy",
+    "aries_style_atoms",
+    "aries_style_dom",
+    "malloc_size_of",
+    "rustfmt.toml",
+    "selectors",
+    "aries_arc",
+    "style",
+    "style_derive",
+    "aries_style_static_prefs",
+    "style_traits",
+    "to_shmem",
+    "to_shmem_derive",
+]
+default-members = ["style"]
+
+[workspace.package]
+version = "0.22.0"
+
+[workspace.dependencies]
+# in-repo dependencies (separately versioned)
+selectors       = { version = "0.41.0", path = "./selectors" }
+servo_arc       = { version = "0.5.0",  path = "./aries_arc" }
+to_shmem        = { version = "0.6.0",  path = "./to_shmem", features = ["servo"] }
+to_shmem_derive = { version = "0.2.0",  path = "./to_shmem_derive" }
+
+# in-repo dependencies (main version)
+malloc_size_of  = { version = "0.22.0", path = "./malloc_size_of", package = "aries_style_malloc_size_of", features = ["servo"] }
+static_prefs    = { version = "0.22.0", path = "./aries_style_static_prefs", package = "aries_style_static_prefs" }
+aries_style_atoms     = { version = "0.22.0", path = "./aries_style_atoms" }
+dom             = { version = "0.22.0", path = "./aries_style_dom", package = "aries_style_dom" }
+style_traits    = { version = "0.22.0", path = "./style_traits", features = ["servo"], package = "aries_style_traits"}
+style_derive    = { version = "0.22.0", path = "./style_derive", package = "aries_style_derive"}
+aries_style           = { version = "0.22.0", path = "./style" }

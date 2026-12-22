@@ -1,0 +1,1 @@
+import{t as e}from"./messages~OnboardingApp~AriesPage-C0ZObcal.js";var t=((t={},n={})=>(n.locale??e(),`Show fewer`)),n=((t={},n={})=>(n.locale??e(),`Recently closed`));export{t as n,n as t};

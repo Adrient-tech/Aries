@@ -1,0 +1,22 @@
+[package]
+license.workspace = true
+name = "aries-webtransport"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+default = ["quic"]
+# The HTTP/3 + QUIC client (wtransport, which brings quinn and rustls).
+# Without it `supported()` is false and every connect fails, so pages see no
+# `WebTransport` constructor.
+quic = ["dep:wtransport"]
+
+[dependencies]
+parking_lot = "0.12"
+tokio = { version = "1.51.0", features = ["macros", "rt-multi-thread", "sync", "time"] }
+url = "2.5.7"
+# AWS-LC like the rest of Aries' TLS stack; no ring, no self-signed server certificates.
+wtransport = { version = "0.7.2", default-features = false, features = ["aws-lc-rs", "quinn"], optional = true }
+
+[lints]
+workspace = true

@@ -1,0 +1,1 @@
+import{t as e}from"./messages~OnboardingApp~AriesPage-C0ZObcal.js";var t=((t,n={})=>(n.locale??e(),`${t?.plan} plan`)),n=((t={},n={})=>(n.locale??e(),`Aries account`)),r=((t={},n={})=>(n.locale??e(),`Sign in`)),i=((t={},n={})=>(n.locale??e(),`Aries AI and your devices`)),a=((t={},n={})=>(n.locale??e(),`Your plan and devices`));export{t as a,n as i,i as n,r,a as t};

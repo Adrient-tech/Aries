@@ -1,0 +1,12 @@
+[package]
+license.workspace = true
+name = "aries-script"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+aries-page-types = { path = "../../core/aries-types/aries-page-types" }
+aries-web-mime = { path = "../../net/aries-web-mime" }
+
+[lints]
+workspace = true

@@ -1,0 +1,640 @@
+//! Global initialization and constructors for dedicated, shared and service workers.
+
+use super::*;
+
+#[derive(WebApiObject)]
+#[webapi(plain)]
+struct WorkerGlobalBootstrapPropertiesDeclaration<'scope> {
+    #[webapi(data_property = "self", readonly)]
+    self_value: v8::Local<'scope, v8::Object>,
+    #[webapi(data_property = "crossOriginIsolated")]
+    cross_origin_isolated: bool,
+    #[webapi(data_property = "isSecureContext", readonly)]
+    is_secure_context: bool,
+    #[webapi(data_property = "globalThis")]
+    global_this: v8::Local<'scope, v8::Object>,
+}
+
+#[derive(WebApiObject)]
+#[webapi(plain)]
+struct WorkerGlobalNameDeclaration {
+    #[webapi(data_property, enumerable)]
+    name: String,
+}
+
+#[derive(Default, WebApiObject)]
+#[webapi(fragment, prototype = "DedicatedWorkerGlobalScope", enumerable)]
+struct DedicatedWorkerGlobalMethodsDeclaration {
+    #[webapi(method, callback = worker_close_callback, length = 0)]
+    close: (),
+}
+
+#[derive(Default, WebApiObject)]
+#[webapi(fragment, prototype = "SharedWorkerGlobalScope", enumerable)]
+struct SharedWorkerGlobalMethodsDeclaration {
+    #[webapi(method, callback = worker_close_callback, length = 0)]
+    close: (),
+}
+
+#[derive(Default, WebApiObject)]
+#[webapi(plain)]
+struct WorkerGlobalCommonOperationsDeclaration {
+    #[webapi(
+        method = "structuredClone",
+        callback = worker_structured_clone_callback,
+        length = 1
+    )]
+    structured_clone: (),
+    #[webapi(method, callback = worker_fetch_callback, length = 1)]
+    fetch: (),
+    #[webapi(method = "importScripts", callback = worker_import_scripts_callback, length = 0)]
+    import_scripts: (),
+}
+
+#[derive(Default, WebApiObject)]
+#[webapi(plain)]
+struct WorkerGlobalCreateImageBitmapDeclaration {
+    #[webapi(
+        method = "createImageBitmap",
+        callback = worker_create_image_bitmap_callback,
+        length = 1
+    )]
+    create_image_bitmap: (),
+}
+
+#[derive(WebApiObject)]
+#[webapi(plain)]
+struct WorkerGlobalScopeConstructorGlobalDeclaration<'scope> {
+    #[webapi(data_property = "WorkerGlobalScope")]
+    constructor: v8::Local<'scope, v8::Function>,
+}
+
+#[derive(WebApiObject)]
+#[webapi(plain)]
+struct DedicatedWorkerGlobalScopeConstructorGlobalDeclaration<'scope> {
+    #[webapi(data_property = "DedicatedWorkerGlobalScope")]
+    constructor: v8::Local<'scope, v8::Function>,
+}
+
+#[derive(WebApiObject)]
+#[webapi(plain)]
+struct SharedWorkerGlobalScopeConstructorGlobalDeclaration<'scope> {
+    #[webapi(data_property = "SharedWorkerGlobalScope")]
+    constructor: v8::Local<'scope, v8::Function>,
+}
+
+#[derive(WebApiObject)]
+#[webapi(plain)]
+struct ServiceWorkerGlobalScopeConstructorGlobalDeclaration<'scope> {
+    #[webapi(data_property = "ServiceWorkerGlobalScope")]
+    constructor: v8::Local<'scope, v8::Function>,
+}
+
+#[derive(WebApiObject)]
+#[webapi(plain)]
+struct WorkerScopePrototypeConstructorDeclaration<'scope> {
+    #[webapi(data_property = "constructor")]
+    constructor: v8::Local<'scope, v8::Function>,
+}
+
+#[derive(WebApiObject)]
+#[webapi(plain)]
+struct WorkerPrototypeTagDeclaration {
+    #[webapi(to_string_tag, readonly)]
+    tag: &'static str,
+}
+
+/// Install the `DedicatedWorkerGlobalScope` APIs on the given V8 global object.
+///
+/// Install the weak native owner binding before exposing callbacks. The Worker
+/// runtime owns `state`; retaining its V8 Context must not extend that lifetime.
+pub(in crate::worker) fn install_worker_global_scope<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: v8::Local<'s, v8::Object>,
+    state: Rc<RefCell<WorkerGlobalState>>,
+    worker_templates: Option<&PreparedWorkerGlobalScopeTemplates>,
+) -> Result<()> {
+    crate::common_runtime::CommonRuntimeBinding::install_worker(
+        scope.get_current_context(),
+        &state,
+    );
+    let global_kind = state.borrow().global_kind.clone();
+
+    let (secure_context, cross_origin_isolated) = {
+        let state = state.borrow();
+        (state.secure_context, state.cross_origin_isolated())
+    };
+    WorkerGlobalBootstrapPropertiesDeclaration::new(
+        global,
+        cross_origin_isolated,
+        secure_context,
+        global,
+    )
+    .initialize(scope, global)
+    .map_err(|error| anyhow!("failed to initialize worker global bootstrap properties: {error}"))?;
+    install_worker_global_scope_constructors(scope, global, &global_kind, worker_templates)?;
+    let (_, realm_kind) = worker_global_scope_interface(&global_kind);
+    crate::context_bootstrap::install_worker_lazy_exposed_interfaces(
+        scope,
+        global,
+        realm_kind,
+        secure_context,
+    )?;
+    crate::context_bootstrap::install_trusted_types_runtime_state(scope, global)?;
+    // V8 bypasses the callback for primitive strings unless this fast path is disabled.
+    let has_string_code_generation_policy = {
+        let state = state.borrow();
+        !state.content_security_policies.is_empty()
+            || !state.content_security_report_only_policies.is_empty()
+    };
+    if has_string_code_generation_policy {
+        scope
+            .get_current_context()
+            .set_allow_generation_from_strings(false);
+    }
+    crate::context_bootstrap::install_webassembly_runtime_state(scope, global)?;
+    if matches!(
+        global_kind,
+        crate::worker::thread::WorkerGlobalKind::Service { .. }
+    ) {
+        install_service_worker_extendable_event_constructors(scope, global)?;
+        install_service_worker_fetch_event_constructor(scope, global)?;
+    }
+    crate::context_bootstrap::initialize_worker_performance_realm_state(scope, global)?;
+    let subtle_crypto_available = secure_context;
+    crate::context_bootstrap::initialize_worker_crypto_realm_state(
+        scope,
+        global,
+        subtle_crypto_available,
+    )?;
+    crate::context_bootstrap::initialize_worker_file_realm_state(scope, global)?;
+    install_worker_create_image_bitmap(scope, global)?;
+    let identity = state
+        .borrow()
+        .loader
+        .request_client()
+        .browser_identity()
+        .clone();
+    crate::context_bootstrap::install_worker_navigator_runtime_state(
+        scope,
+        global,
+        secure_context,
+        &identity,
+    )?;
+    crate::context_bootstrap::install_worker_indexed_db_runtime_state(scope)?;
+    crate::context_bootstrap::install_worker_base64_runtime_state(scope, global)?;
+    initialize_simple_event_target(scope, global);
+
+    let script_url = state.borrow().current_script_url.clone();
+    let origin = state
+        .borrow()
+        .request_origin()
+        .ascii_serialization()
+        .to_owned();
+    WorkerGlobalOriginDeclaration::new(origin)
+        .initialize(scope, global)
+        .map_err(|error| anyhow!("failed to initialize worker global origin: {error}"))?;
+    let worker_prototype = global_constructor_prototype(scope, "WorkerGlobalScope")
+        .ok_or_else(|| anyhow!("WorkerGlobalScope prototype missing"))?;
+    crate::scheduling::WorkerSchedulerProperty::default()
+        .initialize(scope, worker_prototype)
+        .map_err(|error| anyhow!("failed to initialize worker scheduler: {error}"))?;
+    WorkerGlobalOriginPrototypeDeclaration::default()
+        .initialize(scope, worker_prototype)
+        .map_err(|error| anyhow!("failed to initialize WorkerGlobalScope origin: {error}"))?;
+    if let Some(script_url) = script_url {
+        crate::context_bootstrap::install_worker_location_runtime_state(
+            scope,
+            global,
+            &script_url,
+        )?;
+        crate::context_bootstrap::install_worker_script_url_runtime_state(
+            scope,
+            global,
+            &script_url,
+        )?;
+    }
+
+    match &global_kind {
+        crate::worker::thread::WorkerGlobalKind::Dedicated { name } => {
+            set_worker_global_name_prop(scope, global, name)?;
+            DedicatedWorkerGlobalPostMessageDeclaration::default()
+                .initialize(scope, global)
+                .map_err(|error| anyhow!("failed to initialize worker postMessage: {error}"))?;
+        }
+        crate::worker::thread::WorkerGlobalKind::Shared { name, .. } => {
+            set_worker_global_name_prop(scope, global, name)?;
+        }
+        crate::worker::thread::WorkerGlobalKind::Service {
+            registration_id,
+            version_id,
+            scope_url,
+        } => {
+            set_worker_global_name_prop(scope, global, "")?;
+            install_service_worker_global_runtime(
+                scope,
+                global,
+                *registration_id,
+                *version_id,
+                scope_url,
+            )?;
+        }
+    }
+
+    WorkerGlobalCommonOperationsDeclaration::default()
+        .initialize(scope, global)
+        .map_err(|error| anyhow!("failed to initialize worker global operations: {error}"))?;
+
+    install_worker_global_event_handler_accessors(scope, global, &global_kind)?;
+
+    // console
+    install_console(scope, global)?;
+
+    WorkerGlobalTimerOperationsDeclaration::default()
+        .initialize(scope, global)
+        .map_err(|error| anyhow!("failed to initialize worker timers: {error}"))?;
+
+    crate::context_bootstrap::exposed_interfaces::capture_eager_intrinsic_interfaces(
+        scope, global, realm_kind,
+    )?;
+    let dedicated_worker = matches!(
+        realm_kind,
+        crate::context_bootstrap::exposed_interfaces::RealmKind::DedicatedWorker
+    );
+    if let Err(error) = crate::context_bootstrap::install_worker_realm_extras(
+        scope,
+        global,
+        secure_context,
+        dedicated_worker,
+    ) {
+        eprintln!("aries: a worker realm could not install worklets or WebTransport: {error:#}");
+    }
+    Ok(())
+}
+
+fn set_worker_global_name_prop<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: v8::Local<'s, v8::Object>,
+    name: &str,
+) -> Result<()> {
+    // WorkerGlobalScope.name is [Replaceable] readonly in IDL. Browsers expose
+    // an own global property whose assignment becomes a normal enumerable data
+    // property, which WPT observes through Object.getOwnPropertyDescriptor.
+    WorkerGlobalNameDeclaration::new(name.to_owned())
+        .initialize(scope, global)
+        .map_err(|error| anyhow!("failed to initialize worker global `name`: {error}"))
+}
+
+fn install_worker_create_image_bitmap<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: v8::Local<'s, v8::Object>,
+) -> Result<()> {
+    WorkerGlobalCreateImageBitmapDeclaration::default()
+        .initialize(scope, global)
+        .map_err(|error| anyhow!("failed to initialize createImageBitmap: {error}"))
+}
+
+fn worker_create_image_bitmap_callback<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: v8::FunctionCallbackArguments<'s>,
+    mut rv: v8::ReturnValue<'_, v8::Value>,
+) {
+    let Some(resolver) = v8::PromiseResolver::new(scope) else {
+        rv.set_undefined();
+        return;
+    };
+    let promise = resolver.get_promise(scope);
+    if let Ok(source) = args.get(0).try_cast::<v8::Object>()
+        && aries_webapi::interfaces::ImageBitmap::is_instance(scope, source)
+        && let Some(bitmap) = aries_webapi::image_bitmap::snapshot_image_bitmap(scope, source)
+    {
+        let _ = resolver.resolve(scope, bitmap.into());
+    } else {
+        let reason = worker_dom_exception_value(
+            scope,
+            "The source image could not be decoded.",
+            "InvalidStateError",
+        );
+        let _ = resolver.reject(scope, reason);
+    }
+    rv.set(promise.into());
+}
+
+pub(in crate::worker) struct PreparedWorkerGlobalScopeTemplates {
+    event_target: v8::Global<v8::FunctionTemplate>,
+    worker: v8::Global<v8::FunctionTemplate>,
+    specific_worker: v8::Global<v8::FunctionTemplate>,
+}
+
+impl PreparedWorkerGlobalScopeTemplates {
+    pub(in crate::worker) fn global_template<'s>(
+        &self,
+        scope: &mut v8::PinScope<'s, '_, ()>,
+    ) -> v8::Local<'s, v8::ObjectTemplate> {
+        v8::Local::new(scope, &self.specific_worker).instance_template(scope)
+    }
+}
+
+fn worker_global_scope_interface(
+    global_kind: &crate::worker::thread::WorkerGlobalKind,
+) -> (
+    &'static str,
+    crate::context_bootstrap::exposed_interfaces::RealmKind,
+) {
+    use crate::context_bootstrap::exposed_interfaces::RealmKind;
+    match global_kind {
+        crate::worker::thread::WorkerGlobalKind::Dedicated { .. } => {
+            ("DedicatedWorkerGlobalScope", RealmKind::DedicatedWorker)
+        }
+        crate::worker::thread::WorkerGlobalKind::Shared { .. } => {
+            ("SharedWorkerGlobalScope", RealmKind::SharedWorker)
+        }
+        crate::worker::thread::WorkerGlobalKind::Service { .. } => {
+            ("ServiceWorkerGlobalScope", RealmKind::ServiceWorker)
+        }
+    }
+}
+
+/// Startup snapshot kind for a worker global scope.
+pub(in crate::worker) fn worker_snapshot_kind(
+    global_kind: &crate::worker::thread::WorkerGlobalKind,
+) -> &'static str {
+    match global_kind {
+        crate::worker::thread::WorkerGlobalKind::Dedicated { .. } => {
+            crate::startup_snapshot::KIND_WORKER_DEDICATED
+        }
+        crate::worker::thread::WorkerGlobalKind::Shared { .. } => {
+            crate::startup_snapshot::KIND_WORKER_SHARED
+        }
+        crate::worker::thread::WorkerGlobalKind::Service { .. } => {
+            crate::startup_snapshot::KIND_WORKER_SERVICE
+        }
+    }
+}
+
+fn interface_for_snapshot_kind(
+    kind: &str,
+) -> Option<(
+    &'static str,
+    crate::context_bootstrap::exposed_interfaces::RealmKind,
+)> {
+    use crate::context_bootstrap::exposed_interfaces::RealmKind;
+    match kind {
+        crate::startup_snapshot::KIND_WORKER_DEDICATED => {
+            Some(("DedicatedWorkerGlobalScope", RealmKind::DedicatedWorker))
+        }
+        crate::startup_snapshot::KIND_WORKER_SHARED => {
+            Some(("SharedWorkerGlobalScope", RealmKind::SharedWorker))
+        }
+        crate::startup_snapshot::KIND_WORKER_SERVICE => {
+            Some(("ServiceWorkerGlobalScope", RealmKind::ServiceWorker))
+        }
+        _ => None,
+    }
+}
+
+pub(in crate::worker) fn prepare_worker_global_scope_templates<'s>(
+    scope: &mut v8::PinScope<'s, '_, ()>,
+    global_kind: &crate::worker::thread::WorkerGlobalKind,
+) -> Result<PreparedWorkerGlobalScopeTemplates> {
+    let (interface, realm_kind) = worker_global_scope_interface(global_kind);
+    let snapshot_kind = worker_snapshot_kind(global_kind);
+    if crate::startup_snapshot::isolate_has_snapshot(scope, snapshot_kind) {
+        match restore_worker_global_scope_templates(scope, realm_kind) {
+            Ok(templates) => return Ok(templates),
+            Err(error) => {
+                tracing::warn!(%error, "worker V8 startup snapshot does not match; building templates");
+                crate::startup_snapshot::abandon_snapshot(scope);
+                crate::context_bootstrap::reset_interface_registry(scope);
+            }
+        }
+    }
+    build_worker_global_scope_templates(scope, interface, realm_kind)
+}
+
+/// Take the worker templates out of the startup snapshot.
+fn restore_worker_global_scope_templates(
+    scope: &mut v8::PinScope<'_, '_, ()>,
+    realm_kind: crate::context_bootstrap::exposed_interfaces::RealmKind,
+) -> Result<PreparedWorkerGlobalScopeTemplates> {
+    crate::context_bootstrap::restore_worker_registry_from_snapshot(scope, realm_kind)?;
+    let event_target = crate::startup_snapshot::take_function_template(scope, "worker/event_target")
+        .ok_or_else(|| anyhow!("worker snapshot has no EventTarget template"))?;
+    let worker = crate::startup_snapshot::take_function_template(scope, "worker/worker")
+        .ok_or_else(|| anyhow!("worker snapshot has no WorkerGlobalScope template"))?;
+    let specific_worker = crate::startup_snapshot::take_function_template(scope, "worker/specific")
+        .ok_or_else(|| anyhow!("worker snapshot has no global scope template"))?;
+    let global_template = specific_worker.instance_template(scope);
+    crate::startup_snapshot::register_snapshot_context(scope, "worker", global_template);
+    Ok(PreparedWorkerGlobalScopeTemplates {
+        event_target: v8::Global::new(scope, event_target),
+        worker: v8::Global::new(scope, worker),
+        specific_worker: v8::Global::new(scope, specific_worker),
+    })
+}
+
+/// Snapshot contents for a worker isolate of `kind`.
+pub(crate) fn worker_snapshot_contents<'s>(
+    scope: &mut v8::PinScope<'s, '_, ()>,
+    kind: &str,
+) -> Result<crate::startup_snapshot::SnapshotContents<'s>> {
+    let (interface, realm_kind) = interface_for_snapshot_kind(kind)
+        .ok_or_else(|| anyhow!("`{kind}` is not a worker snapshot kind"))?;
+    let templates = build_worker_global_scope_templates(scope, interface, realm_kind)?;
+    let event_target = v8::Local::new(scope, &templates.event_target);
+    let worker = v8::Local::new(scope, &templates.worker);
+    let specific_worker = v8::Local::new(scope, &templates.specific_worker);
+    let mut contents = crate::startup_snapshot::SnapshotContents::default();
+    contents
+        .data
+        .push(("worker/event_target".to_owned(), event_target.into()));
+    contents.data.push(("worker/worker".to_owned(), worker.into()));
+    contents
+        .data
+        .push(("worker/specific".to_owned(), specific_worker.into()));
+    crate::context_bootstrap::push_registry_templates(scope, &mut contents);
+    let global_template = specific_worker.instance_template(scope);
+    contents.contexts.push(("worker".to_owned(), global_template));
+    Ok(contents)
+}
+
+fn build_worker_global_scope_templates<'s>(
+    scope: &mut v8::PinScope<'s, '_, ()>,
+    interface: &'static str,
+    realm_kind: crate::context_bootstrap::exposed_interfaces::RealmKind,
+) -> Result<PreparedWorkerGlobalScopeTemplates> {
+    let event_target =
+        crate::context_bootstrap::prepare_worker_event_target_template(scope, realm_kind)?;
+    // Every object in a [Global] object's prototype chain has an immutable
+    // prototype. Install the inherited templates before creating the context.
+    event_target.prototype_template(scope).set_immutable_proto();
+
+    let worker = worker_global_scope_template(scope, "WorkerGlobalScope");
+    worker.inherit(event_target);
+    font_loading::install_worker_font_source_template(scope, worker);
+    let specific_worker = worker_global_scope_template(scope, interface);
+    specific_worker.inherit(worker);
+    specific_worker
+        .instance_template(scope)
+        .set_immutable_proto();
+
+    Ok(PreparedWorkerGlobalScopeTemplates {
+        event_target: v8::Global::new(scope, event_target),
+        worker: v8::Global::new(scope, worker),
+        specific_worker: v8::Global::new(scope, specific_worker),
+    })
+}
+
+fn worker_global_scope_template<'s>(
+    scope: &mut v8::PinScope<'s, '_, ()>,
+    name: &'static str,
+) -> v8::Local<'s, v8::FunctionTemplate> {
+    let template =
+        v8::FunctionTemplate::builder(worker_global_scope_constructor_callback).build(scope);
+    template.set_class_name(v8str(scope, name));
+    template.prototype_template(scope).set_immutable_proto();
+    template
+}
+
+fn install_worker_global_scope_constructors<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: v8::Local<'s, v8::Object>,
+    global_kind: &crate::worker::thread::WorkerGlobalKind,
+    worker_templates: Option<&PreparedWorkerGlobalScopeTemplates>,
+) -> Result<()> {
+    let (interface, _) = worker_global_scope_interface(global_kind);
+    web_api_interfaces::initialize(scope, global, interface)?;
+    let templates = worker_templates.ok_or_else(|| {
+        anyhow!("worker global scope templates were not prepared before context creation")
+    })?;
+    let event_target_template = v8::Local::new(scope, &templates.event_target);
+    let event_target_ctor = event_target_template
+        .get_function(scope)
+        .ok_or_else(|| anyhow!("failed to instantiate worker EventTarget constructor"))?;
+    let worker_template = v8::Local::new(scope, &templates.worker);
+    let worker_ctor = worker_template
+        .get_function(scope)
+        .ok_or_else(|| anyhow!("failed to instantiate WorkerGlobalScope constructor"))?;
+    worker_ctor
+        .set_prototype(scope, event_target_ctor.into())
+        .unwrap_or(false)
+        .then_some(())
+        .ok_or_else(|| anyhow!("failed to inherit worker EventTarget constructor"))?;
+    let worker_proto = constructor_prototype(scope, worker_ctor, "WorkerGlobalScope")?;
+    set_worker_to_string_tag(scope, worker_proto, "WorkerGlobalScope");
+    WorkerGlobalScopeConstructorGlobalDeclaration::new(worker_ctor)
+        .initialize(scope, global)
+        .map_err(|error| anyhow!("failed to initialize WorkerGlobalScope global: {error}"))?;
+
+    let specific_template = v8::Local::new(scope, &templates.specific_worker);
+    let specific_ctor = specific_template
+        .get_function(scope)
+        .ok_or_else(|| anyhow!("failed to instantiate {interface} constructor"))?;
+    specific_ctor
+        .set_prototype(scope, worker_ctor.into())
+        .unwrap_or(false)
+        .then_some(())
+        .ok_or_else(|| anyhow!("failed to inherit {interface} constructor"))?;
+    let specific_proto = constructor_prototype(scope, specific_ctor, interface)?;
+    set_worker_to_string_tag(scope, specific_proto, interface);
+    match global_kind {
+        crate::worker::thread::WorkerGlobalKind::Dedicated { .. } => {
+            DedicatedWorkerGlobalMethodsDeclaration::default().initialize(scope, specific_proto)?;
+            DedicatedWorkerGlobalScopeConstructorGlobalDeclaration::new(specific_ctor)
+                .initialize(scope, global)?;
+        }
+        crate::worker::thread::WorkerGlobalKind::Shared { .. } => {
+            SharedWorkerGlobalMethodsDeclaration::default().initialize(scope, specific_proto)?;
+            SharedWorkerGlobalScopeConstructorGlobalDeclaration::new(specific_ctor)
+                .initialize(scope, global)?;
+        }
+        crate::worker::thread::WorkerGlobalKind::Service { .. } => {
+            ServiceWorkerGlobalScopeConstructorGlobalDeclaration::new(specific_ctor)
+                .initialize(scope, global)?;
+            ensure_worker_interface_constructor(scope, "NavigationPreloadManager")?;
+        }
+    }
+    if !global
+        .get_prototype(scope)
+        .is_some_and(|prototype| prototype.strict_equals(specific_proto.into()))
+    {
+        return Err(anyhow!(
+            "worker global template did not install {interface}.prototype"
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn ensure_worker_interface_constructor<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    name: &'static str,
+) -> Result<()> {
+    let global = scope.get_current_context().global(scope);
+    if global
+        .get(scope, v8str(scope, name).into())
+        .is_some_and(|value| !value.is_undefined())
+    {
+        return Ok(());
+    }
+    let constructor = worker_scope_constructor(scope, name)?;
+    let prototype = constructor_prototype(scope, constructor, name)?;
+    set_worker_to_string_tag(scope, prototype, name);
+    set_prop(scope, global, name, constructor.into())
+}
+
+fn worker_scope_constructor<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    name: &'static str,
+) -> Result<v8::Local<'s, v8::Function>> {
+    let constructor = v8::Function::builder(worker_global_scope_constructor_callback)
+        .build(scope)
+        .ok_or_else(|| anyhow!("failed to build {name} constructor"))?;
+    constructor.set_name(v8str(scope, name));
+    Ok(constructor)
+}
+
+pub(super) fn constructor_prototype<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    constructor: v8::Local<'s, v8::Function>,
+    name: &'static str,
+) -> Result<v8::Local<'s, v8::Object>> {
+    let prototype_key = v8str(scope, "prototype");
+    let prototype = constructor
+        .get(scope, prototype_key.into())
+        .and_then(|value| v8::Local::<v8::Object>::try_from(value).ok())
+        .ok_or_else(|| anyhow!("{name} constructor prototype missing"))?;
+    WorkerScopePrototypeConstructorDeclaration::new(constructor)
+        .initialize(scope, prototype)
+        .map_err(|error| anyhow!("failed to initialize {name}.prototype.constructor: {error}"))?;
+    Ok(prototype)
+}
+
+pub(super) fn set_worker_to_string_tag<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    prototype: v8::Local<'s, v8::Object>,
+    tag: &'static str,
+) {
+    let _ = WorkerPrototypeTagDeclaration::new(tag).initialize(scope, prototype);
+}
+
+fn worker_global_scope_constructor_callback(
+    scope: &mut v8::PinScope<'_, '_>,
+    _args: v8::FunctionCallbackArguments<'_>,
+    _rv: v8::ReturnValue<'_, v8::Value>,
+) {
+    throw_type_error(scope, "Illegal constructor.");
+}
+
+fn set_prop(
+    scope: &mut v8::PinScope<'_, '_>,
+    obj: v8::Local<'_, v8::Object>,
+    name: &str,
+    value: v8::Local<'_, v8::Value>,
+) -> Result<()> {
+    let key =
+        v8_string(scope, name).ok_or_else(|| anyhow!("failed to allocate worker key `{name}`"))?;
+    obj.define_own_property(scope, key.into(), value, v8::PropertyAttribute::DONT_ENUM)
+        .unwrap_or(false)
+        .then_some(())
+        .ok_or_else(|| anyhow!("failed to set worker global `{name}`"))
+}

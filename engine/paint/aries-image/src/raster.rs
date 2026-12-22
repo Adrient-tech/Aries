@@ -1,0 +1,561 @@
+use std::io::{BufReader, Cursor};
+
+use image::{ImageDecoder, ImageFormat, ImageReader, Limits};
+
+use crate::{
+    JpegDecodeError, MAX_DECODED_RGBA_BYTES, MAX_ENCODED_IMAGE_BYTES, PngDecodeError, RgbaImage,
+    RgbaImageError, decode_jpeg, decode_png, jpeg::jpeg_metadata, png::png_metadata,
+};
+
+/// Static raster formats admitted by the HTML image pipeline.
+///
+/// [`decode_raster_image`] returns the first composited frame of GIF, WebP and
+/// APNG files. Playback of the later frames lives in `crate::animation`
+/// (`decode_animated_image`), which the image resource owner and
+/// `ImageDecoder` use.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RasterImageFormat {
+    Png,
+    Jpeg,
+    Gif,
+    WebP,
+    Bmp,
+    Avif,
+    Jxl,
+}
+
+impl RasterImageFormat {
+    fn from_image_format(format: ImageFormat) -> Option<Self> {
+        match format {
+            ImageFormat::Png => Some(Self::Png),
+            ImageFormat::Jpeg => Some(Self::Jpeg),
+            ImageFormat::Gif => Some(Self::Gif),
+            ImageFormat::WebP => Some(Self::WebP),
+            ImageFormat::Bmp => Some(Self::Bmp),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RasterImageMetadata {
+    pub format: RasterImageFormat,
+    pub width: u32,
+    pub height: u32,
+    /// Presentation size from EXIF before applying the selected source density.
+    pub preferred_density_corrected_dimensions: Option<(u32, u32)>,
+}
+
+impl RasterImageMetadata {
+    pub(crate) fn from_codec(
+        format: RasterImageFormat,
+        (width, height): (u32, u32),
+        exif: Option<&[u8]>,
+    ) -> Self {
+        let preferred_density_corrected_dimensions = exif.and_then(|exif| {
+            crate::exif::preferred_density_corrected_dimensions(exif, width, height)
+        });
+        Self {
+            format,
+            width,
+            height,
+            preferred_density_corrected_dimensions,
+        }
+    }
+
+    pub fn presentation_dimensions(self) -> (u32, u32) {
+        self.preferred_density_corrected_dimensions
+            .unwrap_or((self.width, self.height))
+    }
+
+    /// Returns the validated RGBA8 allocation required by this image.
+    pub fn decoded_byte_len(self) -> usize {
+        // Metadata is validated before construction; 0 keeps a bad value from
+        // ever allocating.
+        crate::rgba::checked_rgba_len(self.width, self.height).unwrap_or(0)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecodedRasterImage {
+    pub metadata: RasterImageMetadata,
+    pub image: RgbaImage,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum RasterDecodeError {
+    #[error("encoded image contains {actual} bytes, exceeding the {max}-byte input budget")]
+    EncodedBufferBudgetExceeded { actual: usize, max: usize },
+    #[error("image format could not be identified")]
+    UnknownFormat,
+    #[error("image format {0:?} is not supported")]
+    UnsupportedFormat(ImageFormat),
+    #[error("image metadata could not be decoded: {0}")]
+    Metadata(#[source] image::ImageError),
+    #[error("PNG image could not be decoded: {0}")]
+    Png(#[from] PngDecodeError),
+    #[error("JPEG image could not be decoded: {0}")]
+    Jpeg(#[from] JpegDecodeError),
+    #[error("AVIF image could not be decoded: {0}")]
+    Avif(String),
+    #[error("JPEG XL image could not be decoded: {0}")]
+    Jxl(String),
+    #[error("{format:?} image could not be decoded: {source}")]
+    Image {
+        format: RasterImageFormat,
+        #[source]
+        source: image::ImageError,
+    },
+    #[error(
+        "decoded image dimensions {actual_width}x{actual_height} do not match probed metadata {expected_width}x{expected_height}"
+    )]
+    MetadataMismatch {
+        expected_width: u32,
+        expected_height: u32,
+        actual_width: u32,
+        actual_height: u32,
+    },
+    #[error(transparent)]
+    InvalidOutput(#[from] RgbaImageError),
+}
+
+pub fn probe_raster_image(bytes: &[u8]) -> Result<RasterImageMetadata, RasterDecodeError> {
+    check_encoded_budget(bytes)?;
+    if crate::avif::is_avif(bytes) {
+        let (width, height) = crate::avif::probe(bytes).map_err(|e| RasterDecodeError::Avif(e.to_string()))?;
+        let metadata = RasterImageMetadata::from_codec(RasterImageFormat::Avif, (width, height), None);
+        crate::rgba::checked_rgba_len(metadata.width, metadata.height)?;
+        return Ok(metadata);
+    }
+    if crate::jxl::is_jxl(bytes) {
+        let (width, height) =
+            crate::jxl::probe(bytes).map_err(|e| RasterDecodeError::Jxl(e.to_string()))?;
+        let metadata = RasterImageMetadata::from_codec(RasterImageFormat::Jxl, (width, height), None);
+        crate::rgba::checked_rgba_len(metadata.width, metadata.height)?;
+        return Ok(metadata);
+    }
+    let format = image::guess_format(bytes).map_err(|_| RasterDecodeError::UnknownFormat)?;
+    let admitted = RasterImageFormat::from_image_format(format)
+        .ok_or(RasterDecodeError::UnsupportedFormat(format))?;
+    let metadata = match admitted {
+        RasterImageFormat::Png => png_metadata(bytes)?,
+        RasterImageFormat::Jpeg => jpeg_metadata(bytes)?,
+        RasterImageFormat::Avif | RasterImageFormat::Jxl => {
+            return Err(RasterDecodeError::UnsupportedFormat(format));
+        }
+        RasterImageFormat::Gif | RasterImageFormat::WebP | RasterImageFormat::Bmp => {
+            let mut reader = ImageReader::with_format(BufReader::new(Cursor::new(bytes)), format);
+            reader.limits(decode_limits());
+            let mut decoder = reader.into_decoder().map_err(RasterDecodeError::Metadata)?;
+            let dimensions = decoder.dimensions();
+            let exif = decoder
+                .exif_metadata()
+                .map_err(RasterDecodeError::Metadata)?;
+            RasterImageMetadata::from_codec(admitted, dimensions, exif.as_deref())
+        }
+    };
+    crate::rgba::checked_rgba_len(metadata.width, metadata.height)?;
+    Ok(metadata)
+}
+
+/// Reads encoded raster dimensions without allocating or decoding an RGBA surface.
+///
+/// The decoder only parses enough format metadata to determine width and
+/// height. Call [`decode_raster_image`] only when a consumer explicitly needs
+/// pixels.
+pub fn raster_image_dimensions(bytes: &[u8]) -> Result<(u32, u32), RasterDecodeError> {
+    let metadata = probe_raster_image(bytes)?;
+    Ok((metadata.width, metadata.height))
+}
+
+pub fn decode_raster_image(bytes: &[u8]) -> Result<DecodedRasterImage, RasterDecodeError> {
+    let metadata = probe_raster_image(bytes)?;
+    decode_raster_image_with_metadata(bytes, metadata)
+}
+
+/// Decodes pixels after a caller has already probed the same immutable byte
+/// buffer. This lets resource owners reserve aggregate decoded-byte budget
+/// before allocating RGBA without parsing metadata a second time.
+pub fn decode_raster_image_with_metadata(
+    bytes: &[u8],
+    metadata: RasterImageMetadata,
+) -> Result<DecodedRasterImage, RasterDecodeError> {
+    check_encoded_budget(bytes)?;
+    // Out-of-process decoding when the browser installed it. The helper's
+    // pixels are accepted only at exactly the probed size.
+    if let Some(remote) = crate::remote::remote_raster()
+        && let Some(rgba) = remote(bytes, &metadata)
+        && rgba.len() == metadata.decoded_byte_len()
+        && let Ok(image) = RgbaImage::try_new(metadata.width, metadata.height, rgba)
+    {
+        return Ok(DecodedRasterImage { metadata, image });
+    }
+    let image = match metadata.format {
+        RasterImageFormat::Avif => {
+            let (width, height, rgba) =
+                crate::avif::decode_still(bytes).map_err(|e| RasterDecodeError::Avif(e.to_string()))?;
+            RgbaImage::try_new(width, height, rgba)?
+        }
+        RasterImageFormat::Jxl => {
+            let (width, height, rgba) =
+                crate::jxl::decode_still(bytes).map_err(|e| RasterDecodeError::Jxl(e.to_string()))?;
+            RgbaImage::try_new(width, height, rgba)?
+        }
+        RasterImageFormat::Png => decode_png(bytes)?,
+        RasterImageFormat::Jpeg => decode_jpeg(bytes)?,
+        format @ (RasterImageFormat::Gif | RasterImageFormat::WebP | RasterImageFormat::Bmp) => {
+            let image_format = match format {
+                RasterImageFormat::Gif => ImageFormat::Gif,
+                RasterImageFormat::WebP => ImageFormat::WebP,
+                RasterImageFormat::Bmp => ImageFormat::Bmp,
+                RasterImageFormat::Png
+                | RasterImageFormat::Jpeg
+                | RasterImageFormat::Avif
+                | RasterImageFormat::Jxl => return Err(RasterDecodeError::UnknownFormat),
+            };
+            let mut reader =
+                ImageReader::with_format(BufReader::new(Cursor::new(bytes)), image_format);
+            reader.limits(decode_limits());
+            let decoded = reader
+                .decode()
+                .map_err(|source| RasterDecodeError::Image { format, source })?;
+            let rgba = decoded.into_rgba8();
+            RgbaImage::try_new(rgba.width(), rgba.height(), rgba.into_raw())?
+        }
+    };
+    if (image.width, image.height) != (metadata.width, metadata.height) {
+        return Err(RasterDecodeError::MetadataMismatch {
+            expected_width: metadata.width,
+            expected_height: metadata.height,
+            actual_width: image.width,
+            actual_height: image.height,
+        });
+    }
+    Ok(DecodedRasterImage { metadata, image })
+}
+
+/// Whether a `type` attribute value or MIME type names a raster format this
+/// crate can decode (`<picture>` source selection, `ImageDecoder`). Parameters
+/// after `;` are ignored. SVG is not a raster format and is not listed.
+pub fn is_supported_image_mime(mime: &str) -> bool {
+    let essence = mime.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
+    match essence.as_str() {
+        "image/png" | "image/apng" | "image/jpeg" | "image/jpg" | "image/gif" | "image/webp"
+        | "image/bmp" | "image/jxl" => true,
+        "image/avif" => cfg!(all(
+            any(target_os = "linux", target_os = "macos"),
+            target_pointer_width = "64"
+        )),
+        _ => false,
+    }
+}
+
+fn check_encoded_budget(bytes: &[u8]) -> Result<(), RasterDecodeError> {
+    if bytes.len() > MAX_ENCODED_IMAGE_BYTES {
+        return Err(RasterDecodeError::EncodedBufferBudgetExceeded {
+            actual: bytes.len(),
+            max: MAX_ENCODED_IMAGE_BYTES,
+        });
+    }
+    Ok(())
+}
+
+fn decode_limits() -> Limits {
+    let mut limits = Limits::default();
+    limits.max_alloc = Some(MAX_DECODED_RGBA_BYTES as u64);
+    limits
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn png_exif_density_changes_presentation_dimensions() {
+        let mut exif = b"II\x2a\x00\x08\x00\x00\x00".to_vec();
+        exif.extend_from_slice(&4_u16.to_le_bytes());
+        for (tag, field_type, value) in [
+            (0x011a_u16, 5_u16, 62_u32),
+            (0x011b, 5, 70),
+            (0x0128, 3, 2),
+            (0x8769, 4, 78),
+        ] {
+            exif.extend_from_slice(&tag.to_le_bytes());
+            exif.extend_from_slice(&field_type.to_le_bytes());
+            exif.extend_from_slice(&1_u32.to_le_bytes());
+            exif.extend_from_slice(&value.to_le_bytes());
+        }
+        exif.extend_from_slice(&0_u32.to_le_bytes());
+        for _ in 0..2 {
+            exif.extend_from_slice(&144_u32.to_le_bytes());
+            exif.extend_from_slice(&1_u32.to_le_bytes());
+        }
+        exif.extend_from_slice(&2_u16.to_le_bytes());
+        for (tag, value) in [(0xa002_u16, 2_u32), (0xa003, 3)] {
+            exif.extend_from_slice(&tag.to_le_bytes());
+            exif.extend_from_slice(&4_u16.to_le_bytes());
+            exif.extend_from_slice(&1_u32.to_le_bytes());
+            exif.extend_from_slice(&value.to_le_bytes());
+        }
+        exif.extend_from_slice(&0_u32.to_le_bytes());
+
+        let mut info = ::png::Info::with_size(4, 6);
+        info.color_type = ::png::ColorType::Rgba;
+        info.exif_metadata = Some(exif.into());
+        let mut bytes = Vec::new();
+        let mut encoder = ::png::Encoder::with_info(&mut bytes, info)
+            .unwrap()
+            .write_header()
+            .unwrap();
+        encoder.write_image_data(&[255; 4 * 6 * 4]).unwrap();
+        encoder.finish().unwrap();
+
+        let decoded = decode_raster_image(&bytes).unwrap();
+        assert_eq!(decoded.metadata.presentation_dimensions(), (2, 3));
+        assert_eq!((decoded.image.width, decoded.image.height), (4, 6));
+    }
+    use crate::{PngEncodeOptions, encode_jpeg, encode_png_with_options};
+
+    fn sample() -> RgbaImage {
+        RgbaImage::try_new(
+            2,
+            2,
+            vec![
+                255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 128,
+            ],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn probes_and_decodes_png_through_the_common_resource_contract() {
+        let encoded = encode_png_with_options(&sample(), PngEncodeOptions::default()).unwrap();
+        assert_eq!(
+            probe_raster_image(&encoded.bytes).unwrap(),
+            RasterImageMetadata {
+                format: RasterImageFormat::Png,
+                width: 2,
+                height: 2,
+                preferred_density_corrected_dimensions: None,
+            }
+        );
+        assert_eq!(raster_image_dimensions(&encoded.bytes).unwrap(), (2, 2));
+        assert_eq!(decode_raster_image(&encoded.bytes).unwrap().image, sample());
+    }
+
+    #[test]
+    fn dimension_probe_does_not_require_or_decode_the_png_pixel_payload() {
+        let encoded = encode_png_with_options(&sample(), PngEncodeOptions::default()).unwrap();
+        // Keep valid structural metadata but corrupt the compressed IDAT
+        // payload. A metadata probe must not inflate those pixels.
+        let mut header_only = encoded.bytes.clone();
+        let idat = header_only
+            .windows(4)
+            .position(|window| window == b"IDAT")
+            .expect("encoded PNG has an IDAT chunk");
+        header_only[idat + 4] ^= 0xff;
+
+        assert_eq!(raster_image_dimensions(&header_only).unwrap(), (2, 2));
+        assert!(decode_raster_image(&header_only).is_err());
+    }
+
+    #[test]
+    fn jxl_goes_through_the_common_raster_contract() {
+        // 2x1 lossless RGB made with libjxl 0.11 (bare codestream).
+        let jxl = [
+            0xff, 0x0a, 0x00, 0x70, 0x10, 0x09, 0x08, 0x04, 0x01, 0x00, 0x54, 0x00, 0x4b, 0x18,
+            0x8b, 0x15, 0xc2, 0x09, 0xec, 0x98, 0x14, 0x76, 0x81, 0x10, 0x00, 0x42, 0xe7, 0xa3,
+            0xc2, 0x67, 0x68, 0x91, 0x0c,
+        ];
+        let metadata = probe_raster_image(&jxl).unwrap();
+        assert_eq!(metadata.format, RasterImageFormat::Jxl);
+        assert_eq!((metadata.width, metadata.height), (2, 1));
+        let decoded = decode_raster_image_with_metadata(&jxl, metadata).unwrap();
+        assert_eq!(decoded.image.rgba, [10, 20, 30, 255, 200, 100, 50, 255]);
+        assert!(is_supported_image_mime("image/jxl"));
+        assert!(is_supported_image_mime(" IMAGE/JXL ; q=1"));
+        assert!(!is_supported_image_mime("image/tiff"));
+    }
+
+    #[test]
+    fn rejects_non_image_and_unadmitted_raster_formats() {
+        assert!(matches!(
+            probe_raster_image(b"not an image"),
+            Err(RasterDecodeError::UnknownFormat)
+        ));
+        // Minimal ICO signature is enough for format identification; the
+        // browser resource contract intentionally admits only its named set.
+        assert!(matches!(
+            probe_raster_image(b"\0\0\x01\0\0\0\0\0\0\0\0\0\0\0\0\0"),
+            Err(RasterDecodeError::UnsupportedFormat(ImageFormat::Ico))
+        ));
+    }
+
+    fn bmp_fixture(
+        width: i32,
+        height: i32,
+        bits: u16,
+        palette: &[[u8; 4]],
+        pixels: &[u8],
+    ) -> Vec<u8> {
+        let offset = 54 + palette.len() * 4;
+        let mut bytes = Vec::with_capacity(offset + pixels.len());
+        bytes.extend_from_slice(b"BM");
+        bytes.extend_from_slice(&u32::try_from(offset + pixels.len()).unwrap().to_le_bytes());
+        bytes.extend_from_slice(&[0; 4]);
+        bytes.extend_from_slice(&u32::try_from(offset).unwrap().to_le_bytes());
+        bytes.extend_from_slice(&40_u32.to_le_bytes());
+        bytes.extend_from_slice(&width.to_le_bytes());
+        bytes.extend_from_slice(&height.to_le_bytes());
+        bytes.extend_from_slice(&1_u16.to_le_bytes());
+        bytes.extend_from_slice(&bits.to_le_bytes());
+        bytes.extend_from_slice(&0_u32.to_le_bytes());
+        bytes.extend_from_slice(&u32::try_from(pixels.len()).unwrap().to_le_bytes());
+        bytes.extend_from_slice(&[0; 8]);
+        bytes.extend_from_slice(&u32::try_from(palette.len()).unwrap().to_le_bytes());
+        bytes.extend_from_slice(&0_u32.to_le_bytes());
+        assert_eq!(bytes.len(), 54);
+        for entry in palette {
+            bytes.extend_from_slice(entry);
+        }
+        bytes.extend_from_slice(pixels);
+        bytes
+    }
+
+    fn bmp_rgb_pixels() -> Vec<u8> {
+        vec![
+            255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+        ]
+    }
+
+    #[test]
+    fn bmp_metadata_and_pixels_respect_bottom_up_rows_and_padding() {
+        let bytes = bmp_fixture(
+            2,
+            2,
+            24,
+            &[],
+            &[
+                255, 0, 0, 255, 255, 255, 0xa1, 0xa2, 0, 0, 255, 0, 255, 0, 0xb1, 0xb2,
+            ],
+        );
+        let metadata = probe_raster_image(&bytes).unwrap();
+        assert_eq!(
+            metadata,
+            RasterImageMetadata {
+                format: RasterImageFormat::Bmp,
+                width: 2,
+                height: 2,
+                preferred_density_corrected_dimensions: None,
+            }
+        );
+        assert_eq!(metadata.decoded_byte_len(), 16);
+        let decoded = decode_raster_image_with_metadata(&bytes, metadata).unwrap();
+        assert_eq!(
+            decoded.image,
+            RgbaImage::try_new(2, 2, bmp_rgb_pixels()).unwrap()
+        );
+    }
+
+    #[test]
+    fn bmp_negative_height_preserves_top_down_pixel_order() {
+        let bytes = bmp_fixture(
+            2,
+            -2,
+            24,
+            &[],
+            &[
+                0, 0, 255, 0, 255, 0, 0xb1, 0xb2, 255, 0, 0, 255, 255, 255, 0xa1, 0xa2,
+            ],
+        );
+        assert_eq!(raster_image_dimensions(&bytes).unwrap(), (2, 2));
+        assert_eq!(
+            decode_raster_image(&bytes).unwrap().image,
+            RgbaImage::try_new(2, 2, bmp_rgb_pixels()).unwrap()
+        );
+    }
+
+    #[test]
+    fn bmp_indexed_pixels_use_the_palette_and_ignore_row_padding() {
+        let bytes = bmp_fixture(3, 1, 8, &[[0, 0, 255, 0], [0, 255, 0, 0]], &[0, 1, 0, 0xff]);
+        assert_eq!(
+            decode_raster_image(&bytes).unwrap().image,
+            RgbaImage::try_new(3, 1, vec![255, 0, 0, 255, 0, 255, 0, 255, 255, 0, 0, 255]).unwrap()
+        );
+    }
+
+    #[test]
+    fn bmp_metadata_probe_does_not_decode_a_truncated_pixel_payload() {
+        let mut bytes = bmp_fixture(2, 2, 24, &[], &[0; 16]);
+        bytes.truncate(54);
+        assert_eq!(raster_image_dimensions(&bytes).unwrap(), (2, 2));
+        assert!(matches!(
+            decode_raster_image(&bytes),
+            Err(RasterDecodeError::Image {
+                format: RasterImageFormat::Bmp,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn bmp_metadata_rejects_invalid_headers_and_oversized_dimensions() {
+        assert!(matches!(
+            probe_raster_image(b"BM\0\0\0\0\0\0\0\0\0\0\0\0\0\0"),
+            Err(RasterDecodeError::Metadata(_))
+        ));
+        for (width, height) in [(0, 2), (2, 0), (-2, 2), (i32::MAX, i32::MAX)] {
+            assert!(
+                probe_raster_image(&bmp_fixture(width, height, 24, &[], &[])).is_err(),
+                "{width}x{height}"
+            );
+        }
+    }
+
+    #[test]
+    fn common_contract_admits_jpeg_gif_and_webp_pixels() {
+        let jpeg = encode_jpeg(&sample(), 90).unwrap();
+        assert_eq!(
+            probe_raster_image(&jpeg.bytes).unwrap(),
+            RasterImageMetadata {
+                format: RasterImageFormat::Jpeg,
+                width: 2,
+                height: 2,
+                preferred_density_corrected_dimensions: None,
+            }
+        );
+        let decoded_jpeg = decode_raster_image(&jpeg.bytes).unwrap();
+        assert_eq!(
+            (decoded_jpeg.image.width, decoded_jpeg.image.height),
+            (2, 2)
+        );
+
+        let gif = b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff!\xf9\x04\x01\0\0\0\0,\0\0\0\0\x01\0\x01\0\0\x02\x02D\x01\0;";
+        assert_eq!(
+            probe_raster_image(gif).unwrap(),
+            RasterImageMetadata {
+                format: RasterImageFormat::Gif,
+                width: 1,
+                height: 1,
+                preferred_density_corrected_dimensions: None,
+            }
+        );
+        let decoded_gif = decode_raster_image(gif).unwrap();
+        assert_eq!((decoded_gif.image.width, decoded_gif.image.height), (1, 1));
+
+        let mut webp = Vec::new();
+        image::codecs::webp::WebPEncoder::new_lossless(&mut webp)
+            .encode(sample().as_ref(), 2, 2, image::ExtendedColorType::Rgba8)
+            .unwrap();
+        assert_eq!(
+            probe_raster_image(&webp).unwrap(),
+            RasterImageMetadata {
+                format: RasterImageFormat::WebP,
+                width: 2,
+                height: 2,
+                preferred_density_corrected_dimensions: None,
+            }
+        );
+        assert_eq!(decode_raster_image(&webp).unwrap().image, sample());
+    }
+}

@@ -1,0 +1,12 @@
+[package]
+license.workspace = true
+name = "aries-geometry"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+dragonbox_ecma = "0.1.12"
+aries-css-parse = { path = "../../style/aries-css-parse" }
+
+[lints]
+workspace = true

@@ -1,0 +1,13 @@
+[package]
+license.workspace = true
+name = "aries-multipart"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+encoding_rs = "0.8"
+aries-encoding = { path = "../../dom/aries-encoding" }
+aries-header-field = { path = "../aries-header-field" }
+
+[lints]
+workspace = true

@@ -1,0 +1,1 @@
+import{Z as e,gt as t,ot as n,vt as r}from"./aries-page-5v0W4g0V.js";var i=500;function a(a,o=i){let s=r(!1);return n(()=>{if(!a()){t(s,!1);return}let e=setTimeout(()=>t(s,!0),o);return()=>clearTimeout(e)}),{get current(){return e(s)}}}export{a as t};

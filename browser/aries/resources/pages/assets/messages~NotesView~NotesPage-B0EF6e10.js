@@ -1,0 +1,1 @@
+import{t as e}from"./messages~OnboardingApp~AriesPage-C0ZObcal.js";var t=((t={},n={})=>(n.locale??e(),`All notes`)),n=((t={},n={})=>(n.locale??e(),`Notes`)),r=((t={},n={})=>(n.locale??e(),`Show Notes Folder`)),i=((t={},n={})=>(n.locale??e(),`Search notes`));export{t as i,r as n,n as r,i as t};

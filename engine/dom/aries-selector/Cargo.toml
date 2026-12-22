@@ -1,0 +1,26 @@
+[package]
+license.workspace = true
+name = "aries-selector"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+app_units = "0.7.8"
+cssparser = "0.38"
+dom = { package = "aries_style_dom", path = "../../../vendor/aries-style/aries_style_dom" }
+euclid = "0.22"
+icu_properties = { version = "2.3", default-features = false, features = ["compiled_data"] }
+aries-css-parse = { path = "../../style/aries-css-parse" }
+aries-dom = { path = "../aries-dom" }
+aries-svg = { path = "../../paint/aries-svg" }
+indexmap = "2.14.2"
+parking_lot = "0.12"
+percent-encoding = "2.3"
+precomputed-hash = "0.1"
+selectors = "0.41"
+aries_style = { workspace = true, features = ["aries"] }
+style_traits = { package = "aries_style_traits", path = "../../../vendor/aries-style/style_traits" }
+url = "2.5.7"
+
+[lints]
+workspace = true

@@ -1,0 +1,32 @@
+[package]
+license.workspace = true
+name = "aries-page-types"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+test-support = ["aries-disk-pool/test-support"]
+
+[dependencies]
+bitflags = "2.11.0"
+bytes = "1"
+aries-browser-profile = { path = "../../../storage/aries-browser-profile" }
+aries-cookie-jar = { path = "../../../net/aries-cookie-jar" }
+aries-dom = { path = "../../../dom/aries-dom" }
+aries-disk-pool = { path = "../../aries-disk-pool" }
+aries-fetch = { path = "../../../net/aries-fetch" }
+aries-parkable-image = { path = "../../../paint/aries-parkable-image" }
+aries-session-history = { path = "../../../storage/aries-session-history" }
+aries-history = { path = "../../../storage/aries-history" }
+aries-web-mime = { path = "../../../net/aries-web-mime" }
+http-auth = { version = "0.1.10", default-features = false }
+regex = "1.12.3"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.145"
+url = "2.5.7"
+
+[dev-dependencies]
+aries-disk-pool = { path = "../../aries-disk-pool", features = ["test-support"] }
+
+[lints]
+workspace = true

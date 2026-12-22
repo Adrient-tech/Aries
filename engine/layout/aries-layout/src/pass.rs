@@ -1,0 +1,1410 @@
+use crate::{
+    DocumentLayoutServices, LayoutError, LayoutFlushReason, LayoutPassResult, LayoutSource,
+    LayoutStyleResolver, LayoutViewport, LayoutWorld, PaintCaptureRequest, PaintSnapshot,
+    PaintViewport, build_layout_world,
+    form::prepare_form_controls,
+    inline::prepare_inline_contexts,
+    layout_tree::PublishedSvgLayouts,
+    list::prepare_list_markers,
+    overflow::OverflowProjection,
+    projection::{RetainedPaintData, finish_layout_pass},
+    taffy_tree::{
+        DocumentLayoutMode, compute_full_numeric_layout, prepare_world_layout,
+        relayout_scope::{RelayoutRejection, RelayoutScope, ScopeAttempt},
+    },
+};
+use std::collections::HashMap;
+use std::hash::Hash;
+use std::time::{Duration, Instant};
+
+#[cfg(test)]
+mod relayout_scope_tests;
+
+/// Products needed to place or paint an embedded browsing context. The
+/// renderer keeps the child's local geometry with its Document.
+pub struct EmbeddedFrameSnapshot<N> {
+    pub paint: Option<PaintSnapshot>,
+    pub css_image_references: Vec<crate::LayoutCssImageReference<N>>,
+    pub(crate) retained_box_count: usize,
+}
+
+impl<N> EmbeddedFrameSnapshot<N> {
+    #[must_use]
+    pub const fn new(
+        paint: Option<PaintSnapshot>,
+        css_image_references: Vec<crate::LayoutCssImageReference<N>>,
+    ) -> Self {
+        Self {
+            paint,
+            css_image_references,
+            retained_box_count: 0,
+        }
+    }
+}
+
+/// Paint demand for a child viewport sampled by its parent's capture.
+#[derive(Clone, Copy)]
+pub struct EmbeddedFramePaintRequest {
+    pub include_backgrounds: bool,
+    /// The parent capture's bounds in child viewport coordinates.
+    pub cull_rect: Option<crate::LayoutRect>,
+}
+
+/// Renderer-owned bridge for one live embedded browsing context.
+///
+/// The parent numeric layout has already completed when this callback runs, so
+/// `viewport` is the iframe's used content-box size rather than an attribute or
+/// computed-style estimate. Implementations must return an owned, source-free
+/// snapshot and must not run JavaScript, lifecycle work, or an event-loop turn.
+/// A child can recursively lay out its own embedded Documents for the same
+/// synchronous demand. Only the resulting geometry and paint cross this boundary.
+pub trait EmbeddedFrameRenderer<N>
+where
+    N: Copy + std::fmt::Debug + Eq + std::hash::Hash,
+{
+    fn render_embedded_frame(
+        &mut self,
+        frame: N,
+        viewport: LayoutViewport,
+        paint: Option<EmbeddedFramePaintRequest>,
+    ) -> Result<Option<EmbeddedFrameSnapshot<N>>, LayoutError>;
+}
+
+/// Resolves a subtree in its owning Document without crossing frame boundaries.
+pub struct NoEmbeddedFrames;
+
+impl<N> EmbeddedFrameRenderer<N> for NoEmbeddedFrames
+where
+    N: Copy + std::fmt::Debug + Eq + std::hash::Hash,
+{
+    fn render_embedded_frame(
+        &mut self,
+        _frame: N,
+        _viewport: LayoutViewport,
+        _paint: Option<EmbeddedFramePaintRequest>,
+    ) -> Result<Option<EmbeddedFrameSnapshot<N>>, LayoutError> {
+        Ok(None)
+    }
+}
+
+/// Which embedded Documents a pass must compute when their frame has a box.
+/// Hidden frames without a layout box remain absent in both cases.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum LayoutFrameCoverage {
+    #[default]
+    PositiveViewport,
+    /// Includes zero-sized viewports whose descendants still have geometry.
+    AllLayoutBoxes,
+}
+
+/// Inputs for one complete, synchronous layout demand.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LayoutPassRequest {
+    pub viewport: LayoutViewport,
+    pub reason: LayoutFlushReason,
+    environment: crate::LayoutEnvironment,
+    paint_capture: Option<PaintCaptureRequest>,
+    paint_cull_rect: Option<crate::LayoutRect>,
+    frame_coverage: LayoutFrameCoverage,
+    retain_scroll_projection: bool,
+    retain_screen_paint: bool,
+    retain_published_paint: bool,
+    retain_layout_world: bool,
+}
+
+impl LayoutPassRequest {
+    pub const fn new(viewport: LayoutViewport, reason: LayoutFlushReason) -> Self {
+        Self {
+            viewport,
+            reason,
+            environment: crate::LayoutEnvironment {
+                scrollbars_hidden: false,
+            },
+            paint_capture: None,
+            paint_cull_rect: None,
+            frame_coverage: LayoutFrameCoverage::PositiveViewport,
+            retain_scroll_projection: false,
+            retain_screen_paint: false,
+            retain_published_paint: false,
+            retain_layout_world: false,
+        }
+    }
+
+    /// Creates a demand that also projects the same world into owned paint input.
+    pub const fn with_paint(viewport: LayoutViewport, reason: LayoutFlushReason) -> Self {
+        Self::with_capture(viewport, reason, PaintCaptureRequest::viewport())
+    }
+
+    /// Creates a demand that projects a separate one-shot capture surface.
+    pub const fn with_capture(
+        viewport: LayoutViewport,
+        reason: LayoutFlushReason,
+        paint_capture: PaintCaptureRequest,
+    ) -> Self {
+        let mut request = Self::new(viewport, reason);
+        request.paint_capture = Some(paint_capture);
+        request
+    }
+
+    /// Sets document-wide runtime policy without changing authored CSS styles.
+    pub const fn with_environment(mut self, environment: crate::LayoutEnvironment) -> Self {
+        self.environment = environment;
+        self
+    }
+
+    /// Narrows embedded paint to the part exposed by the parent capture.
+    pub const fn with_paint_cull_rect(mut self, rect: Option<crate::LayoutRect>) -> Self {
+        self.paint_cull_rect = rect;
+        self
+    }
+
+    /// Selects recursive frame geometry independently of paint demand.
+    pub const fn with_frame_coverage(mut self, coverage: LayoutFrameCoverage) -> Self {
+        self.frame_coverage = coverage;
+        self
+    }
+
+    pub const fn frame_coverage(self) -> LayoutFrameCoverage {
+        self.frame_coverage
+    }
+
+    /// Retains box placement inputs needed to update screen geometry after scrolling.
+    pub const fn with_scroll_projection(mut self, retain: bool) -> Self {
+        self.retain_scroll_projection = retain;
+        self
+    }
+
+    pub const fn retains_scroll_projection(self) -> bool {
+        self.retain_scroll_projection || self.retain_screen_paint || self.retain_published_paint
+    }
+
+    /// Keep the layout inputs needed to paint this screen publication again.
+    pub const fn with_screen_paint(mut self, retain: bool) -> Self {
+        self.retain_screen_paint = retain;
+        self
+    }
+
+    pub const fn retains_screen_paint(self) -> bool {
+        self.retain_screen_paint
+    }
+
+    /// Keep the paint order of reusable geometry when its other paint inputs
+    /// already survive layout retention. No paint resources are kept for this.
+    pub const fn with_published_paint(mut self, retain: bool) -> Self {
+        self.retain_published_paint = retain;
+        self
+    }
+
+    pub const fn retains_published_paint(self) -> bool {
+        self.retain_published_paint
+    }
+
+    /// Keep the working tree and numeric caches for a subsequent screen pass.
+    pub const fn with_retained_layout_world(mut self) -> Self {
+        self.retain_layout_world = true;
+        self
+    }
+
+    pub const fn retains_layout_world(self) -> bool {
+        self.retain_layout_world && !self.is_print_layout()
+    }
+
+    const fn is_print_layout(self) -> bool {
+        matches!(self.reason, LayoutFlushReason::Print) || self.requests_pagination()
+    }
+
+    const fn requests_pagination(self) -> bool {
+        matches!(
+            self.paint_capture,
+            Some(PaintCaptureRequest {
+                region: crate::PaintCaptureRegion::PrintDocument,
+                ..
+            })
+        )
+    }
+
+    /// Whether this demand also needs immutable software-paint input.
+    pub const fn requests_paint(self) -> bool {
+        self.paint_capture.is_some()
+    }
+
+    /// Whether paint snapshots for this demand should include CSS backgrounds.
+    /// Layout-only demands return `true` so recursive renderers retain their
+    /// normal paint defaults when no capture policy exists.
+    pub const fn includes_backgrounds(self) -> bool {
+        match self.paint_capture {
+            Some(capture) => capture.include_backgrounds,
+            None => true,
+        }
+    }
+}
+
+/// Inputs for one on-demand screenshot layout pass.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScreenshotLayoutRequest {
+    /// Viewport and device scale to lay out and paint.
+    pub viewport: PaintViewport,
+}
+
+impl ScreenshotLayoutRequest {
+    /// Creates a screenshot layout request.
+    pub const fn new(viewport: PaintViewport) -> Self {
+        Self { viewport }
+    }
+}
+
+/// Builds, lays out, and paints one synchronous source view into an owned snapshot.
+///
+/// The working box tree and Taffy caches are dropped before this function
+/// returns. This convenience path consumes the frozen tree as well and returns
+/// only DOM-neutral paint input.
+pub fn build_screenshot_snapshot<S, R>(
+    source: &S,
+    styles: &mut R,
+    services: &mut DocumentLayoutServices,
+    request: ScreenshotLayoutRequest,
+) -> Result<PaintSnapshot, LayoutError>
+where
+    S: LayoutSource,
+    R: LayoutStyleResolver<S::NodeId>,
+{
+    build_layout_pass(
+        source,
+        styles,
+        services,
+        LayoutPassRequest::with_paint(request.viewport, LayoutFlushReason::Screenshot),
+    )
+    .and_then(LayoutPassResult::into_paint_snapshot)
+}
+
+/// Builds one complete layout result from a borrowed source view.
+///
+/// Style borrows and Taffy caches end with the pass. The result owns a frozen
+/// tree, metrics, diagnostics and any requested paint products. A screen
+/// publication can take the owned inputs for another paint projection.
+pub fn build_layout_pass<S, R>(
+    source: &S,
+    styles: &mut R,
+    services: &mut DocumentLayoutServices,
+    request: LayoutPassRequest,
+) -> Result<LayoutPassResult<S::NodeId>, LayoutError>
+where
+    S: LayoutSource,
+    R: LayoutStyleResolver<S::NodeId>,
+{
+    build_layout_pass_with_embedded_frames(source, styles, services, request, &mut NoEmbeddedFrames)
+}
+
+/// Builds one complete layout result and resolves embedded frame geometry after
+/// the parent numeric layout has established their exact content viewports.
+///
+/// Child trees and immediate paint are composed into the parent snapshot.
+/// The renderer retains each Document's working world separately.
+pub fn build_layout_pass_with_embedded_frames<S, R, F>(
+    source: &S,
+    styles: &mut R,
+    services: &mut DocumentLayoutServices,
+    request: LayoutPassRequest,
+    frames: &mut F,
+) -> Result<LayoutPassResult<S::NodeId>, LayoutError>
+where
+    S: LayoutSource,
+    R: LayoutStyleResolver<S::NodeId>,
+    F: EmbeddedFrameRenderer<S::NodeId>,
+{
+    finish_prepared_layout_pass(
+        prepare_layout_pass(source, styles, request)?,
+        source,
+        services,
+        frames,
+    )
+}
+
+/// Owned box construction and control preparation for one layout demand.
+/// The style resolver can be released before shaping, geometry, and child
+/// document layout consume this value.
+pub struct PreparedLayoutPass<N>
+where
+    N: Copy + std::fmt::Debug + Eq + std::hash::Hash,
+{
+    world: LayoutWorld<N>,
+    request: LayoutPassRequest,
+    started: Instant,
+    box_tree_elapsed: Duration,
+    list_marker_elapsed: Duration,
+    form_control_elapsed: Duration,
+    retained_box_count: usize,
+    pruned_source_count: usize,
+    numeric_plan: NumericLayoutPlan<N>,
+}
+
+enum NumericLayoutPlan<N> {
+    Document(DocumentLayoutMode),
+    Subtree(Box<RelayoutScope<N>>),
+}
+
+/// A complete retained box update includes every changed native and style
+/// input since the world was last published. A subtree change requires
+/// rechecking its descendants even when the root's primary style is equal.
+#[derive(Clone, Copy, Debug)]
+pub enum LayoutSourceChange<N> {
+    Node(N),
+    ElementStyle(N),
+    Subtree(N),
+    Scroll(N),
+}
+
+impl<N: Copy> LayoutSourceChange<N> {
+    /// The node this change names.
+    pub fn node(self) -> N {
+        match self {
+            Self::Node(node)
+            | Self::ElementStyle(node)
+            | Self::Subtree(node)
+            | Self::Scroll(node) => node,
+        }
+    }
+}
+
+/// Document-owned working tree with optional paint inputs for its publication.
+pub struct RetainedLayoutWorld<N>
+where
+    N: Copy + std::fmt::Debug + Eq + Hash,
+{
+    pub(crate) world: LayoutWorld<N>,
+    pub(crate) viewport: LayoutViewport,
+    pub(crate) reusable_layout: bool,
+    pub(crate) paint: Option<Box<RetainedPaintData>>,
+    /// Paint order from the last style projection, with the per-box inputs
+    /// it was built from. A full layout pass builds a new
+    /// `RetainedLayoutWorld`, so this never outlives the boxes it describes.
+    pub(crate) paint_order_cache: Option<(Vec<crate::stacking::StackingKey>, Vec<crate::stacking::PaintOrderEvent>)>,
+}
+
+impl<N: Copy + std::fmt::Debug + Eq + Hash> RetainedLayoutWorld<N> {
+    /// `Some(true)` when the box generated by `source` has fixed-length
+    /// `width` and `height`, so its replaced content cannot resize it.
+    /// `None` when `source` has no box in this world.
+    pub fn source_has_fixed_length_size(&self, source: N) -> Option<bool> {
+        let id = self.world.source_box(source)?;
+        Some(self.world.box_by_id(id)?.style().has_fixed_length_size())
+    }
+
+    /// The `dynamic-range-limit` keyword of the box of `source`.
+    pub fn source_dynamic_range_limit(&self, source: N) -> Option<&'static str> {
+        let id = self.world.source_box(source)?;
+        Some(self.world.box_by_id(id)?.style().dynamic_range_limit())
+    }
+
+    /// Sources of the boxes whose `font-family` names `family`: the text and
+    /// elements a newly loaded web font of that family can reshape.
+    pub fn sources_using_font_family(&self, family: &str) -> Vec<N> {
+        let mut sources = Vec::new();
+        for layout_box in self.world.boxes.values() {
+            if let Some(source) = layout_box.source()
+                && layout_box.style().uses_font_family(family)
+                && !sources.contains(&source)
+            {
+                sources.push(source);
+            }
+        }
+        sources
+    }
+
+    /// Whether the working tree was retained for another numeric layout pass.
+    pub const fn can_reuse_layout(&self) -> bool {
+        self.reusable_layout
+    }
+
+    pub const fn has_paint(&self) -> bool {
+        self.paint.is_some()
+    }
+
+    pub fn has_full_paint(&self) -> bool {
+        self.paint
+            .as_ref()
+            .is_some_and(|paint| paint.retains_resources())
+    }
+
+    /// Release the old publication's paint inputs while retaining layout caches.
+    pub fn discard_paint(&mut self) {
+        if let Some(paint) = self.paint.take()
+            && paint.retains_resources()
+        {
+            self.world.release_paint_storage();
+            self.world.inline_svg_layouts.get_mut().discard_paint();
+        }
+    }
+
+    /// Every `(scope, id)` SVG fragment lookup the retained inline SVG layouts
+    /// depend on. A box-tree snapshot resolves these on the page thread so the
+    /// layout thread never needs the DOM to validate them.
+    pub fn svg_id_lookup_keys(&self) -> Vec<(N, std::sync::Arc<str>)> {
+        self.world.inline_svg_layouts.borrow().svg_id_lookup_keys()
+    }
+
+    /// The anonymous boxes of the retained tree: owner, the computed values of
+    /// the box they were derived from (their parent box), the layout display
+    /// the builder assigned and their own computed values. A snapshot seeds its
+    /// anonymous-style table from these; the style system is not reachable
+    /// from the layout thread.
+    pub fn anonymous_style_seeds(
+        &self,
+    ) -> Vec<(
+        N,
+        style::servo_arc::Arc<style::properties::ComputedValues>,
+        crate::LayoutDisplay,
+        style::servo_arc::Arc<style::properties::ComputedValues>,
+    )> {
+        let boxes = &self.world.boxes;
+        boxes
+            .values()
+            .filter(|layout_box| layout_box.anonymous_reason().is_some())
+            .filter_map(|layout_box| {
+                let owner = layout_box.owner()?;
+                let own = layout_box.style().aries_style_computed_values()?.clone();
+                let parent = boxes.get(layout_box.parent?)?;
+                let parent = parent.style().aries_style_computed_values()?.clone();
+                Some((owner, parent, layout_box.style().display(), own))
+            })
+            .collect()
+    }
+
+    fn into_layout_world(mut self) -> LayoutWorld<N> {
+        self.discard_paint();
+        self.world
+    }
+}
+
+/// Pass-local numeric layout, before embedded frames and paint are projected.
+pub struct MeasuredLayoutPass<N>
+where
+    N: Copy + std::fmt::Debug + Eq + std::hash::Hash,
+{
+    prepared: PreparedLayoutPass<N>,
+    inline_preparation_elapsed: Duration,
+    reused_inline_contexts: usize,
+    numeric_layout_elapsed: Duration,
+    numeric_metrics: NumericLayoutMetrics,
+    overflow_projection: Option<OverflowProjection>,
+    print_breaks: Option<Box<crate::PrintBreaks>>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct InlineSvgViewport {
+    pub(crate) owner: crate::LayoutOutputBoxId,
+    pub(crate) size: crate::LayoutSize,
+    pub(crate) clips_overflow: bool,
+    pub(crate) geometry_projected: bool,
+}
+
+pub(crate) fn svg_viewport_size<N: Copy>(layout_box: &crate::LayoutBox<N>) -> crate::LayoutSize {
+    let layout = layout_box.final_layout;
+    let zoom = layout_box.style.effective_zoom();
+    crate::LayoutSize::new(
+        ((layout.size.width
+            - layout.border.left
+            - layout.border.right
+            - layout.padding.left
+            - layout.padding.right)
+            / zoom)
+            .max(0.0),
+        ((layout.size.height
+            - layout.border.top
+            - layout.border.bottom
+            - layout.padding.top
+            - layout.padding.bottom)
+            / zoom)
+            .max(0.0),
+    )
+}
+
+impl<N> MeasuredLayoutPass<N>
+where
+    N: Copy + std::fmt::Debug + Eq + std::hash::Hash,
+{
+    pub fn box_count(&self) -> usize {
+        self.prepared.world.len()
+    }
+
+    /// Rebuild after style feedback, keeping the cost of the discarded layout.
+    pub fn remeasure(
+        self,
+        services: &mut DocumentLayoutServices,
+        prepare: impl FnOnce() -> Result<PreparedLayoutPass<N>, LayoutError>,
+    ) -> Result<Self, LayoutError> {
+        let Self {
+            prepared,
+            inline_preparation_elapsed,
+            reused_inline_contexts,
+            numeric_layout_elapsed,
+            numeric_metrics,
+            overflow_projection,
+            ..
+        } = self;
+        let PreparedLayoutPass {
+            world,
+            started,
+            box_tree_elapsed,
+            list_marker_elapsed,
+            form_control_elapsed,
+            ..
+        } = prepared;
+        drop(world);
+        drop(overflow_projection);
+        let mut next = measure_prepared_layout_pass(prepare()?, services)?;
+        next.prepared.started = started;
+        next.prepared.box_tree_elapsed += box_tree_elapsed;
+        next.prepared.list_marker_elapsed += list_marker_elapsed;
+        next.prepared.form_control_elapsed += form_control_elapsed;
+        next.inline_preparation_elapsed += inline_preparation_elapsed;
+        next.reused_inline_contexts += reused_inline_contexts;
+        next.numeric_layout_elapsed += numeric_layout_elapsed;
+        next.numeric_metrics.accumulate(numeric_metrics);
+        Ok(next)
+    }
+
+    /// Untransformed content-box dimensions on the queryable physical axes.
+    pub fn query_container_sizes(&self) -> impl Iterator<Item = (N, [Option<f32>; 2])> + '_ {
+        let world = &self.prepared.world;
+        world
+            .boxes
+            .values()
+            .enumerate()
+            .filter_map(|(index, layout_box)| {
+                let source = layout_box.source()?;
+                let axes = layout_box.size_query_axes()?;
+                let size = crate::overflow::query_content_box_size(world, world.boxes.id_at(index));
+                Some((
+                    source,
+                    [
+                        axes.width.then_some(size.width),
+                        axes.height.then_some(size.height),
+                    ],
+                ))
+            })
+    }
+}
+
+pub fn prepare_layout_pass<S, R>(
+    source: &S,
+    styles: &mut R,
+    request: LayoutPassRequest,
+) -> Result<PreparedLayoutPass<S::NodeId>, LayoutError>
+where
+    S: LayoutSource,
+    R: LayoutStyleResolver<S::NodeId>,
+{
+    prepare_layout_pass_reusing(source, styles, request, None, None)
+}
+
+/// Runs one layout stage and turns a panic raised inside it into an error, so
+/// a bug in layout code can fail one page's frame but never the browser.
+fn guard_layout_stage<T>(
+    stage: &'static str,
+    run: impl FnOnce() -> Result<T, LayoutError>,
+) -> Result<T, LayoutError> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
+        Ok(result) => result,
+        Err(_) => {
+            tracing::error!(stage, "layout stage panicked; the frame is skipped");
+            Err(LayoutError::source_contract(
+                stage,
+                "internal layout error; the frame was skipped",
+            ))
+        }
+    }
+}
+
+pub fn prepare_layout_pass_reusing<S, R>(
+    source: &S,
+    styles: &mut R,
+    request: LayoutPassRequest,
+    retained: Option<Box<RetainedLayoutWorld<S::NodeId>>>,
+    changes: Option<&[LayoutSourceChange<S::NodeId>]>,
+) -> Result<PreparedLayoutPass<S::NodeId>, LayoutError>
+where
+    S: LayoutSource,
+    R: LayoutStyleResolver<S::NodeId>,
+{
+    guard_layout_stage("layout prepare", || {
+        prepare_layout_pass_reusing_inner(source, styles, request, retained, changes)
+    })
+}
+
+pub fn measure_prepared_layout_pass<N>(
+    prepared: PreparedLayoutPass<N>,
+    services: &mut DocumentLayoutServices,
+) -> Result<MeasuredLayoutPass<N>, LayoutError>
+where
+    N: Copy + std::fmt::Debug + Eq + std::hash::Hash,
+{
+    guard_layout_stage("layout measure", || {
+        measure_prepared_layout_pass_inner(prepared, services)
+    })
+}
+
+pub fn finish_measured_layout_pass<S, F>(
+    measured: MeasuredLayoutPass<S::NodeId>,
+    source: &S,
+    frames: &mut F,
+    svg: crate::InlineSvgConsumers<'_, S::NodeId>,
+) -> Result<LayoutPassResult<S::NodeId>, LayoutError>
+where
+    S: LayoutSource,
+    F: EmbeddedFrameRenderer<S::NodeId>,
+{
+    guard_layout_stage("layout finish", || {
+        finish_measured_layout_pass_inner(measured, source, frames, svg)
+    })
+}
+
+fn prepare_layout_pass_reusing_inner<S, R>(
+    source: &S,
+    styles: &mut R,
+    mut request: LayoutPassRequest,
+    retained: Option<Box<RetainedLayoutWorld<S::NodeId>>>,
+    changes: Option<&[LayoutSourceChange<S::NodeId>]>,
+) -> Result<PreparedLayoutPass<S::NodeId>, LayoutError>
+where
+    S: LayoutSource,
+    R: LayoutStyleResolver<S::NodeId>,
+{
+    let started = Instant::now();
+    let phase_started = Instant::now();
+    if request.is_print_layout() {
+        request.environment.scrollbars_hidden = true;
+    }
+    let profile = aries_trace::cpu_profile_enabled();
+    let reusable =
+        retained.filter(|retained| request.retains_layout_world() && retained.can_reuse_layout());
+    let reused = if let Some(mut retained) = reusable {
+        let viewport_changed = retained.viewport != request.viewport;
+        // DOM damage does not describe media-query or viewport-unit changes.
+        let changes = if viewport_changed { None } else { changes };
+        retained
+            .world
+            .invalidate_inline_svg_layouts(source, changes);
+        // An embedded CSS subtree can contain SVG references into the rest
+        // of the Document. The CSS builder only needs damage in its own tree.
+        let local_changes = changes
+            .filter(|_| !source.root_is_document_element())
+            .map(|changes| {
+                let root = source.root();
+                changes
+                    .iter()
+                    .copied()
+                    .filter(|change| {
+                        let node = change.node();
+                        retained.world.source_box(node).is_some()
+                            || retained.world.display_contents_mapping.contains_key(&node)
+                            || std::iter::successors(Some(node), |&node| source.flat_parent(node))
+                                .enumerate()
+                                .take_while(|(depth, _)| {
+                                    crate::error::check_layout_depth(*depth).is_ok()
+                                })
+                                .any(|(_, ancestor)| ancestor == root)
+                    })
+                    .collect::<Vec<_>>()
+            });
+        let changes = local_changes.as_deref().or(changes);
+        let scope = changes
+            .filter(|_| !request.requests_paint())
+            .and_then(|changes| {
+                let selection_started = profile.then(Instant::now);
+                let scope = crate::builder::select_relayout_scope(
+                    source,
+                    styles,
+                    &retained.world,
+                    changes,
+                )?;
+                Some((
+                    scope,
+                    changes,
+                    selection_started.map(|t| t.elapsed().as_micros()),
+                ))
+            });
+        if let Some((mut scope, changes, selection_us)) = scope {
+            // Keep the accepted line fragments of the other formatting contexts.
+            let mut world = retained.world;
+            let refresh_started = profile.then(Instant::now);
+            match crate::builder::refresh_relayout_scope(
+                source, styles, &mut world, &mut scope, changes,
+            )? {
+                Some((count, pruned)) => {
+                    if let Some(t) = refresh_started {
+                        tracing::info!(target: "aries_cpu_profile", stage = "layout_subtree_refresh",
+                            root = ?scope.root, root_count = 1, member_count = scope.members.len(),
+                            selection_us, refresh_us = t.elapsed().as_micros());
+                    }
+                    Some((
+                        world,
+                        count,
+                        pruned,
+                        NumericLayoutPlan::Subtree(Box::new(scope)),
+                    ))
+                }
+                // This world may contain only part of the new formatting
+                // tree and source index. Rebuild with the source in hand.
+                None => None,
+            }
+        } else {
+            // Paint metadata indexes the previous publication.
+            let mut world = retained.into_layout_world();
+            if viewport_changed {
+                // Shaped inputs can survive. Recheck sizes and line placement.
+                world.inline_numeric_reuse = None;
+                // Scrollports, sticky ranges and the root overflow depend on
+                // the viewport, so the overflow projection is rebuilt from the
+                // new geometry instead of being refreshed for touched boxes.
+                if let Some(tree) = world.numeric_tree.as_mut() {
+                    tree.overflow = None;
+                    tree.overflow_dirty.clear();
+                }
+            }
+            crate::builder::update_layout_world(source, styles, &mut world, changes)?.map(
+                |(count, pruned, reuse_numeric_layout)| {
+                    // A viewport resize keeps the box tree and the numeric tree.
+                    // Cached results are keyed by the sizes they were solved
+                    // for, so an unchanged subtree is reused and the changed
+                    // sizes miss and are solved again. Inline, grid and table
+                    // owners are always invalidated in the measure step, and
+                    // their ancestors lose their caches with them.
+                    let mode = if reuse_numeric_layout {
+                        DocumentLayoutMode::Retained {
+                            invalidated: Vec::new(),
+                        }
+                    } else {
+                        DocumentLayoutMode::Fresh
+                    };
+                    (world, count, pruned, NumericLayoutPlan::Document(mode))
+                },
+            )
+        }
+    } else {
+        None
+    };
+    let (mut world, retained_box_count, pruned_source_count, mut numeric_plan) = match reused {
+        Some(reused) => reused,
+        None => (
+            build_layout_world(source, styles)?,
+            0,
+            0,
+            NumericLayoutPlan::Document(DocumentLayoutMode::Fresh),
+        ),
+    };
+    world.environment = request.environment;
+    let box_tree_elapsed = phase_started.elapsed();
+    debug_assert!(
+        world
+            .viewport_scroll_policy
+            .defining_body()
+            .is_none_or(|body| world.box_by_id(body).is_some()),
+        "viewport policy must retain only a live pass-local body box identity"
+    );
+    let phase_started = Instant::now();
+    if matches!(numeric_plan, NumericLayoutPlan::Document(_)) && prepare_list_markers(&mut world)? {
+        numeric_plan = NumericLayoutPlan::Document(DocumentLayoutMode::Fresh);
+    }
+    let list_marker_elapsed = phase_started.elapsed();
+    let phase_started = Instant::now();
+    if matches!(numeric_plan, NumericLayoutPlan::Document(_)) {
+        prepare_form_controls(&mut world, styles)?;
+    }
+    let form_control_elapsed = phase_started.elapsed();
+    Ok(PreparedLayoutPass {
+        world,
+        request,
+        started,
+        box_tree_elapsed,
+        list_marker_elapsed,
+        form_control_elapsed,
+        retained_box_count,
+        pruned_source_count,
+        numeric_plan,
+    })
+}
+
+pub fn finish_prepared_layout_pass<S, F>(
+    prepared: PreparedLayoutPass<S::NodeId>,
+    source: &S,
+    services: &mut DocumentLayoutServices,
+    frames: &mut F,
+) -> Result<LayoutPassResult<S::NodeId>, LayoutError>
+where
+    S: LayoutSource,
+    F: EmbeddedFrameRenderer<S::NodeId>,
+{
+    finish_measured_layout_pass(
+        measure_prepared_layout_pass(prepared, services)?,
+        source,
+        frames,
+        crate::InlineSvgConsumers::default(),
+    )
+}
+
+fn measure_prepared_layout_pass_inner<N>(
+    mut prepared: PreparedLayoutPass<N>,
+    services: &mut DocumentLayoutServices,
+) -> Result<MeasuredLayoutPass<N>, LayoutError>
+where
+    N: Copy + std::fmt::Debug + Eq + std::hash::Hash,
+{
+    let mut plan = std::mem::replace(
+        &mut prepared.numeric_plan,
+        NumericLayoutPlan::Document(DocumentLayoutMode::Fresh),
+    );
+    let world = &mut prepared.world;
+    let retain_inline = prepared.request.retains_layout_world();
+    if retain_inline {
+        world
+            .relayout_boundaries
+            .get_or_insert_with(Default::default);
+        let fonts = services.font_inputs();
+        if world.retained_inline_fonts.as_deref() != Some(&fonts) {
+            for layout_box in world.boxes.values_mut() {
+                layout_box.inline_layout = None;
+            }
+            world.inline_numeric_reuse = None;
+            world.retained_inline_fonts = Some(Box::new(fonts));
+            if matches!(plan, NumericLayoutPlan::Subtree(_)) {
+                RelayoutRejection::ExternalInputsChanged.trace("dispatch", None);
+            }
+            plan = NumericLayoutPlan::Document(DocumentLayoutMode::Fresh);
+        }
+        if let Some(numeric) = &mut world.inline_numeric_reuse {
+            numeric.begin_pass();
+        } else {
+            world.inline_numeric_reuse = Some(Box::new(crate::inline::InlineNumericReuse::new()));
+        }
+    }
+    world.validate_invariants()?;
+    let mode = match plan {
+        NumericLayoutPlan::Document(mode) => mode,
+        NumericLayoutPlan::Subtree(scope) => {
+            return measure_relayout_scope(prepared, services, *scope);
+        }
+    };
+    measure_document_layout(prepared, services, mode)
+}
+
+#[cold]
+#[inline(never)]
+fn measure_relayout_scope<N>(
+    mut prepared: PreparedLayoutPass<N>,
+    services: &mut DocumentLayoutServices,
+    scope: RelayoutScope<N>,
+) -> Result<MeasuredLayoutPass<N>, LayoutError>
+where
+    N: Copy + std::fmt::Debug + Eq + std::hash::Hash,
+{
+    let world = &mut prepared.world;
+    let root = scope.root;
+    let root_box = &world.boxes[root];
+    let root_inline_owner = root_box.inline_context_owner;
+    let root_inline_position = root_box.inline_static_position;
+    let phase = Instant::now();
+    let reused_inline_contexts =
+        crate::inline::prepare_inline_contexts_for_boxes(world, services, true, |id| {
+            scope.members.contains(&id)
+        });
+    // The local inline preparation does not revisit the outside context
+    // that owns an explicitly positioned root.
+    world.boxes[root].inline_context_owner = root_inline_owner;
+    world.boxes[root].inline_static_position = root_inline_position;
+    let inline_preparation_elapsed = phase.elapsed();
+    let phase = Instant::now();
+    let (overflow, graph_rebuilt) = match scope.measure(world, prepared.request.viewport)? {
+        ScopeAttempt::Applied {
+            overflow,
+            graph_rebuilt,
+        } => (overflow, graph_rebuilt),
+        ScopeAttempt::RetryDocument(mode) => {
+            let trial_elapsed = phase.elapsed();
+            prepare_document_retry(world, &mode);
+            let mut measured = measure_document_layout(prepared, services, mode)?;
+            measured.inline_preparation_elapsed += inline_preparation_elapsed;
+            measured.numeric_layout_elapsed += trial_elapsed;
+            return Ok(measured);
+        }
+    };
+    let elapsed = phase.elapsed();
+    Ok(MeasuredLayoutPass {
+        prepared,
+        inline_preparation_elapsed,
+        reused_inline_contexts,
+        numeric_layout_elapsed: elapsed,
+        numeric_metrics: NumericLayoutMetrics {
+            pass_count: 1,
+            first_pass_elapsed: elapsed,
+            reused_tree: !graph_rebuilt,
+            reused_overflow_projection: !graph_rebuilt,
+            relayout_root: Some(root),
+            ..NumericLayoutMetrics::default()
+        },
+        overflow_projection: Some(overflow),
+        print_breaks: None,
+    })
+}
+
+fn prepare_document_retry<N: Copy + std::fmt::Debug + Eq + Hash>(
+    world: &mut LayoutWorld<N>,
+    mode: &DocumentLayoutMode,
+) {
+    match mode {
+        DocumentLayoutMode::Fresh => {
+            world.inline_numeric_reuse = Some(Box::new(crate::inline::InlineNumericReuse::new()));
+        }
+        DocumentLayoutMode::Retained { invalidated } => {
+            if let Some(inline) = &mut world.inline_numeric_reuse {
+                for &id in invalidated {
+                    inline.discard_owner(id);
+                }
+            }
+        }
+    }
+}
+
+fn measure_document_layout<N>(
+    mut prepared: PreparedLayoutPass<N>,
+    services: &mut DocumentLayoutServices,
+    mode: DocumentLayoutMode,
+) -> Result<MeasuredLayoutPass<N>, LayoutError>
+where
+    N: Copy + std::fmt::Debug + Eq + std::hash::Hash,
+{
+    let world = &mut prepared.world;
+    let retain_inline = prepared.request.retains_layout_world();
+    let (reuse_numeric_layout, mut invalidated) = match mode {
+        DocumentLayoutMode::Fresh => (false, Vec::new()),
+        DocumentLayoutMode::Retained { invalidated } => (true, invalidated),
+    };
+    let phase_started = Instant::now();
+    let reused_inline_contexts = if retain_inline {
+        crate::inline::prepare_inline_contexts_with_retained_inputs(world, services, true)
+    } else {
+        prepare_inline_contexts(world, services);
+        0
+    };
+    let inline_preparation_elapsed = phase_started.elapsed();
+    let phase_started = Instant::now();
+    prepare_numeric_styles(world, reuse_numeric_layout, &mut invalidated);
+    let request = prepared.request;
+    let (numeric_metrics, overflow_projection, print_breaks) = if request.is_print_layout() {
+        let (metrics, breaks) = compute_print_layout(world, request)?;
+        (metrics, None, breaks)
+    } else {
+        let (metrics, overflow) =
+            compute_screen_layout(world, request.viewport, reuse_numeric_layout, &invalidated)?;
+        (metrics, overflow, None)
+    };
+    let numeric_layout_elapsed = phase_started.elapsed();
+    if aries_trace::cpu_profile_enabled() {
+        tracing::info!(
+            target: "aries_cpu_profile",
+            stage = "layout_numeric_cache",
+            box_count = world.len(),
+            cache_count = world.box_caches.len(),
+            cache_capacity = world.box_caches.capacity(),
+            box_index_slots = world.len(),
+            // These fields belong to the box allocation, not a separate index.
+            embedded_index_field_bytes = world.boxes.capacity()
+                * std::mem::size_of::<Option<std::num::NonZeroU32>>(),
+            estimated_cache_bytes = world.box_caches.capacity()
+                * std::mem::size_of::<taffy::Cache>(),
+            retained_inline_layout_hits = world.inline_numeric_reuse.as_deref()
+                .map_or(0, crate::inline::InlineNumericReuse::hits),
+            retained_inline_measurement_hits = world.inline_numeric_reuse.as_deref()
+                .map_or(0, crate::inline::InlineNumericReuse::measurement_hits),
+        );
+    }
+    Ok(MeasuredLayoutPass {
+        prepared,
+        inline_preparation_elapsed,
+        reused_inline_contexts,
+        numeric_layout_elapsed,
+        numeric_metrics,
+        overflow_projection,
+        print_breaks,
+    })
+}
+
+/// Resolves `clip-path: url()` and `filter: url()` for every CSS box against
+/// its final border box. SVG elements resolve their own references while
+/// their scene is built, so only boxes generated by CSS layout are visited.
+fn resolve_css_svg_references<N>(
+    world: &mut crate::LayoutWorld<N>,
+    lookup: Option<&crate::CssSvgReferenceLookup<'_, N>>,
+) where
+    N: Copy + std::fmt::Debug + Eq + std::hash::Hash,
+{
+    use crate::world::CssSvgBoxReferences;
+    use style::computed_values::filter::single_value::T as Filter;
+    use style::values::computed::basic_shape::ClipPath;
+
+    world.css_svg_references.clear();
+    let Some(lookup) = lookup else {
+        return;
+    };
+    let mut resolved = HashMap::new();
+    for (id, layout_box) in world.boxes.keyed() {
+        let Some(source) = layout_box.source() else {
+            continue;
+        };
+        let Some(computed) = layout_box.style.aries_style_computed_values() else {
+            continue;
+        };
+        let clip_url = match computed.clone_clip_path() {
+            ClipPath::Url(url) => Some(url),
+            _ => None,
+        };
+        let filter_list = &computed.get_effects().filter.0;
+        let has_filter_url = filter_list.iter().any(|f| matches!(f, Filter::Url(_)));
+        if clip_url.is_none() && !has_filter_url {
+            continue;
+        }
+        let size = layout_box.final_layout.size;
+        let border_box = crate::LayoutRect::new(0.0, 0.0, size.width, size.height);
+        let clip = clip_url.as_ref().and_then(|url| {
+            match lookup(source, crate::CssSvgReference::ClipPath(url), border_box)? {
+                crate::CssSvgResolved::Clip(clip) => Some(std::sync::Arc::new(clip)),
+                crate::CssSvgResolved::Filter(_) => None,
+            }
+        });
+        let filters = has_filter_url
+            .then(|| {
+                let current_color = computed.clone_color();
+                let mut effects = Vec::new();
+                for filter in filter_list.iter() {
+                    if let Filter::Url(url) = filter {
+                        match lookup(source, crate::CssSvgReference::Filter(url), border_box)? {
+                            crate::CssSvgResolved::Filter(svg) => {
+                                effects.extend(svg.effects.iter().cloned())
+                            }
+                            crate::CssSvgResolved::Clip(_) => return None,
+                        }
+                    } else if let Some(effect) =
+                        crate::paint::filters::css_filter_effect(filter, &current_color)
+                        && !crate::paint::filters::is_identity_color_filter(&effect)
+                    {
+                        effects.push(effect);
+                    }
+                }
+                Some(std::sync::Arc::<[crate::PaintFilter]>::from(effects))
+            })
+            .flatten();
+        resolved.insert(
+            id,
+            CssSvgBoxReferences {
+                clip,
+                filters,
+                has_filter_url,
+            },
+        );
+    }
+    world.css_svg_references = resolved;
+}
+
+fn finish_measured_layout_pass_inner<S, F>(
+    measured: MeasuredLayoutPass<S::NodeId>,
+    source: &S,
+    frames: &mut F,
+    svg: crate::InlineSvgConsumers<'_, S::NodeId>,
+) -> Result<LayoutPassResult<S::NodeId>, LayoutError>
+where
+    S: LayoutSource,
+    F: EmbeddedFrameRenderer<S::NodeId>,
+{
+    let MeasuredLayoutPass {
+        prepared:
+            PreparedLayoutPass {
+                world,
+                request,
+                started,
+                box_tree_elapsed,
+                list_marker_elapsed,
+                form_control_elapsed,
+                retained_box_count,
+                pruned_source_count,
+                ..
+            },
+        inline_preparation_elapsed,
+        reused_inline_contexts,
+        numeric_layout_elapsed,
+        numeric_metrics,
+        overflow_projection,
+        print_breaks,
+    } = measured;
+    let mut embedded_viewports = HashMap::new();
+    let mut svg_viewports = HashMap::new();
+    let mut published_svg_layouts = None;
+    let layout_root = source.root();
+    world.inline_svg_layouts.borrow_mut().retain(|id, input| {
+        world.boxes.get(id).is_some_and(|layout_box| {
+            layout_box
+                .element_semantics()
+                .and_then(|element| element.replaced)
+                == Some(crate::LayoutReplacedKind::Svg)
+                && svg_viewport_size(layout_box) == input.size
+        })
+    });
+    for (index, (id, layout_box)) in world.boxes.keyed().enumerate() {
+        let Some(kind) = layout_box
+            .element_semantics()
+            .and_then(|element| element.replaced)
+        else {
+            continue;
+        };
+        let Some(source) = layout_box.source() else {
+            continue;
+        };
+        if kind == crate::LayoutReplacedKind::Svg {
+            let size = svg_viewport_size(layout_box);
+            if size.width > 0.0
+                && size.height > 0.0
+                && let std::collections::hash_map::Entry::Vacant(entry) =
+                    svg_viewports.entry(source)
+            {
+                entry.insert(InlineSvgViewport {
+                    owner: crate::LayoutOutputBoxId::from_index(index),
+                    size,
+                    clips_overflow: !layout_box.style.overflow_is_visible_along_both_axes(),
+                    geometry_projected: false,
+                });
+                let mut layouts = world.inline_svg_layouts.borrow_mut();
+                if !(layouts.contains(id) || svg.solve.is_some() && (svg.freeze)(source)) {
+                    continue;
+                }
+                let input = layouts.update(id, size, |layout| {
+                    layout.resolve(request.retains_layout_world(), |options| {
+                        svg.solve.and_then(|solve| {
+                            solve(
+                                layout_root,
+                                request.viewport,
+                                source,
+                                &layout_box.style,
+                                size,
+                                options,
+                            )
+                        })
+                    })
+                });
+                if let Some(input) = input {
+                    published_svg_layouts
+                        .get_or_insert_with(|| Box::new(PublishedSvgLayouts::new()))
+                        .insert(source, input);
+                }
+            }
+        }
+        if kind != crate::LayoutReplacedKind::Frame {
+            continue;
+        }
+        let layout = layout_box.final_layout();
+        let width = (layout.size.width
+            - layout.border.left
+            - layout.border.right
+            - layout.padding.left
+            - layout.padding.right)
+            .max(0.0);
+        let height = (layout.size.height
+            - layout.border.top
+            - layout.border.bottom
+            - layout.padding.top
+            - layout.padding.bottom)
+            .max(0.0);
+        if request.frame_coverage == LayoutFrameCoverage::PositiveViewport
+            && (width <= 0.0 || height <= 0.0)
+        {
+            continue;
+        }
+        let viewport = LayoutViewport::for_embedded_content(
+            crate::LayoutSize::new(width, height),
+            request.viewport.device_pixel_ratio,
+        );
+        embedded_viewports.insert(id, (source, viewport));
+    }
+    let mut world = world;
+    resolve_css_svg_references(&mut world, svg.references);
+    let mut result = finish_layout_pass(
+        world,
+        source,
+        request.viewport,
+        request.reason,
+        started,
+        request.paint_capture,
+        request.paint_cull_rect,
+        request.retains_scroll_projection(),
+        request.retains_screen_paint(),
+        request.retains_published_paint(),
+        request.retains_layout_world(),
+        published_svg_layouts,
+        svg,
+        embedded_viewports,
+        frames,
+        overflow_projection,
+        print_breaks,
+        crate::projection::LayoutPassPhaseMetrics {
+            box_tree_elapsed,
+            list_marker_elapsed,
+            form_control_elapsed,
+            inline_preparation_elapsed,
+            reused_inline_contexts,
+            numeric_layout_elapsed,
+            numeric_first_pass_elapsed: numeric_metrics.first_pass_elapsed,
+            numeric_followup_passes_elapsed: numeric_metrics.followup_passes_elapsed,
+            overflow_detection_elapsed: numeric_metrics.overflow_detection_elapsed,
+            numeric_layout_pass_count: numeric_metrics.pass_count,
+            subtree_layout_root_count: usize::from(numeric_metrics.relayout_root.is_some()),
+            retained_box_count,
+            pruned_source_count,
+            retained_numeric_layout_hits: numeric_metrics.retained_layout_hits,
+            retained_numeric_tree: numeric_metrics.reused_tree,
+            reused_overflow_projection: numeric_metrics.reused_overflow_projection,
+        },
+    )?;
+    if let Some(root) = numeric_metrics.relayout_root
+        && aries_trace::cpu_profile_enabled()
+    {
+        tracing::info!(target: "aries_cpu_profile", stage = "layout_subtree_publish", ?root,
+            inline_preparation_us = inline_preparation_elapsed.as_micros(),
+            publication_us = result.metrics.projection_elapsed.as_micros());
+    }
+    result.tree.svg_viewports = svg_viewports;
+    Ok(result)
+}
+
+#[derive(Default)]
+struct NumericLayoutMetrics {
+    pass_count: usize,
+    first_pass_elapsed: Duration,
+    followup_passes_elapsed: Duration,
+    overflow_detection_elapsed: Duration,
+    retained_layout_hits: usize,
+    reused_tree: bool,
+    reused_overflow_projection: bool,
+    relayout_root: Option<crate::LayoutBoxId>,
+}
+
+impl NumericLayoutMetrics {
+    fn accumulate(&mut self, previous: Self) {
+        self.pass_count += previous.pass_count;
+        self.first_pass_elapsed += previous.first_pass_elapsed;
+        self.followup_passes_elapsed += previous.followup_passes_elapsed;
+        self.overflow_detection_elapsed += previous.overflow_detection_elapsed;
+        self.retained_layout_hits += previous.retained_layout_hits;
+    }
+}
+
+fn prepare_numeric_styles<N>(
+    world: &mut LayoutWorld<N>,
+    reuse_numeric_layout: bool,
+    invalidated: &mut Vec<crate::LayoutBoxId>,
+) where
+    N: Copy + std::fmt::Debug + Eq + std::hash::Hash,
+{
+    let root_id = world.root;
+    let defining_body = world.viewport_scroll_policy.defining_body();
+    for (id, layout_box) in world.boxes.keyed_mut() {
+        if reuse_numeric_layout
+            && (layout_box.inline_formatting_context
+                || layout_box.inline_context_owner.is_some()
+                // Grid track details and table used geometry belong to this
+                // numeric pass even when box construction was retained.
+                || layout_box.style.display().is_grid_container()
+                || crate::table::is_table_root(layout_box.kind))
+        {
+            invalidated.push(id);
+        }
+        if id == root_id {
+            layout_box.style.prepare_viewport_root_layout();
+        } else if defining_body == Some(id) {
+            layout_box.style.prepare_viewport_defining_body_layout();
+        } else {
+            layout_box.prepare_element_overflow();
+        }
+    }
+}
+
+fn compute_print_layout<N>(
+    world: &mut LayoutWorld<N>,
+    request: LayoutPassRequest,
+) -> Result<(NumericLayoutMetrics, Option<Box<crate::PrintBreaks>>), LayoutError>
+where
+    N: Copy + std::fmt::Debug + Eq + Hash,
+{
+    use crate::{PrintBreaks, print::PrintMarginTrims, taffy_tree::reset_full_numeric_layout};
+
+    let viewport = request.viewport;
+    let started = Instant::now();
+    let prepared = prepare_world_layout(world, viewport, false)?;
+    compute_full_numeric_layout(world, viewport, &prepared);
+    let mut metrics = NumericLayoutMetrics {
+        pass_count: 1,
+        first_pass_elapsed: started.elapsed(),
+        ..NumericLayoutMetrics::default()
+    };
+    if !request.requests_pagination() {
+        return Ok((metrics, None));
+    }
+    let mut trims = PrintMarginTrims::default();
+    let mut breaks = PrintBreaks::collect(world, Some(&mut trims));
+    if trims.apply(world) {
+        let started = Instant::now();
+        reset_full_numeric_layout(world);
+        compute_full_numeric_layout(world, viewport, &prepared);
+        metrics.pass_count += 1;
+        metrics.followup_passes_elapsed = started.elapsed();
+        breaks = PrintBreaks::collect(world, None);
+    }
+    Ok((metrics, Some(Box::new(breaks))))
+}
+
+fn compute_screen_layout<N>(
+    world: &mut LayoutWorld<N>,
+    viewport: PaintViewport,
+    reuse_numeric_layout: bool,
+    invalidated: &[crate::LayoutBoxId],
+) -> Result<(NumericLayoutMetrics, Option<OverflowProjection>), LayoutError>
+where
+    N: Copy + std::fmt::Debug + Eq + Hash,
+{
+    let started = Instant::now();
+    let mut prepared = prepare_world_layout(world, viewport, reuse_numeric_layout)?;
+    if reuse_numeric_layout {
+        world.track_retained_cache_reads();
+        prepared.invalidate_cached_layout_paths(world, invalidated);
+    }
+
+    let mut overflow = prepared
+        .tree
+        .overflow
+        .take()
+        .filter(|_| reuse_numeric_layout)
+        .map(|projection| *projection);
+    if overflow.is_some() {
+        world.begin_numeric_layout_tracking();
+    }
+    compute_full_numeric_layout(world, viewport, &prepared);
+
+    let mut metrics = NumericLayoutMetrics {
+        pass_count: 1,
+        first_pass_elapsed: started.elapsed(),
+        reused_tree: prepared.reused_tree,
+        reused_overflow_projection: overflow.is_some(),
+        ..NumericLayoutMetrics::default()
+    };
+    if let Some(projection) = &mut overflow {
+        let started = Instant::now();
+        let mut touched = world.finish_numeric_layout_tracking();
+        touched.extend(prepared.tree.overflow_dirty.drain());
+        touched.extend_from_slice(invalidated);
+        projection.refresh(world, viewport, &touched);
+        metrics.overflow_detection_elapsed = started.elapsed();
+    }
+    prepared.tree.overflow_dirty.clear();
+    if world.inline_numeric_reuse.is_some() {
+        world.numeric_tree = Some(prepared.tree);
+    }
+    metrics.retained_layout_hits = world.finish_retained_cache_reads();
+    Ok((metrics, overflow))
+}

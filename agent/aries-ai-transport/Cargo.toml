@@ -1,0 +1,12 @@
+[package]
+license = "MPL-2.0"
+name = "aries-ai-transport"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+curl = { version = "0.4.51", default-features = false, features = ["ssl", "static-curl", "http2"] }
+tokio = { version = "1.51.0", features = ["rt", "sync"] }
+
+[lints]
+workspace = true

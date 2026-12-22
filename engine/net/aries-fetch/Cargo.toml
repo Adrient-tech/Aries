@@ -1,0 +1,61 @@
+[package]
+license.workspace = true
+name = "aries-fetch"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+default = []
+test-support = ["aries-cookie-jar/test-support"]
+
+[dependencies]
+aries-fetch-types = { path = "../../core/aries-types/aries-fetch-types" }
+# W20: byte format and channel for the fetch service in the network helper.
+aries-ipc = { path = "../../core/aries-ipc" }
+serde_json = "1.0.145"
+aries-header-field = { path = "../aries-header-field" }
+anyhow = "1.0.100"
+bytes = "1"
+cidr = "0.3.2"
+crossbeam-channel = "0.5.15"
+curl = { version = "0.4.51", default-features = false, features = ["brotli", "browser-response-headers", "http2", "poll_7_68_0", "ssl", "static-curl"] }
+curl-sys = { version = "0.4.91", default-features = false }
+http = "1"
+aries-browser-profile = { path = "../../storage/aries-browser-profile" }
+aries-cookie-jar = { path = "../aries-cookie-jar" }
+aries-curl = { path = "../aries-curl" }
+aries-dns-resolver = { path = "../aries-dns-resolver" }
+aries-http-cache = { path = "../aries-http-cache" }
+aries-site = { path = "../aries-site" }
+aries-trace = { path = "../../core/aries-trace" }
+aries-url = { path = "../aries-url" }
+aries-url-policy = { path = "../aries-url-policy" }
+# Release key, signed-blob check and the https downloader used for the revocation lists.
+aries-update = { path = "../../platform/aries-update" }
+base64 = "0.22"
+# Signature checks for OCSP responses and Certificate Transparency timestamps.
+ring = "0.17"
+aries-web-bot-auth = { path = "../aries-web-bot-auth" }
+aries-web-mime = { path = "../aries-web-mime" }
+parking_lot = "0.12"
+percent-encoding = "2"
+serde = { version = "1.0.228", features = ["derive"] }
+strum = { version = "0.28.0", features = ["derive"] }
+thiserror = "2.0.17"
+tokio = { version = "1.51.0", features = ["fs", "io-util", "macros", "rt", "sync"] }
+tokio-util = { version = "0.7.18", features = ["rt"] }
+tracing = "0.1.41"
+url = "2.5.7"
+wildcard = "0.3.0"
+
+[dev-dependencies]
+h2 = "0.4"
+aries-cookie-jar = { path = "../aries-cookie-jar", features = ["test-support"] }
+rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs", "pem"] }
+tokio = { version = "1.51.0", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "logging", "tls12"] }
+
+tokio-tungstenite = { version = "0.28.0", default-features = false, features = ["handshake"] }
+
+[lints]
+workspace = true

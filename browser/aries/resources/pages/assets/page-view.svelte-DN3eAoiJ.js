@@ -1,0 +1,1 @@
+import{Z as e,gt as t,pt as n,vt as r}from"./aries-page-5v0W4g0V.js";import{h as i}from"./Button-CLqgsgtW.js";var a=()=>({scope:`today`,trashed:!1,board:!1,list:null}),o=new i,s=`unbound`,c=r(n(a())),l=()=>e(c);function u(n){s!==n&&(o.set(s,e(c)),s=n,t(c,o.get(n)??a(),!0))}function d(n,r){r&&u(r),t(c,{...e(c),...n},!0)}export{u as n,d as r,l as t};

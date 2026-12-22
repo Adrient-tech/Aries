@@ -1,0 +1,15 @@
+[package]
+license = "MPL-2.0"
+name = "aries-ai-runtime"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+aries-ai-catalog = { path = "../aries-ai-catalog" }
+aries-ai-credentials = { path = "../aries-ai-credentials" }
+aries-ai-transport = { path = "../aries-ai-transport" }
+serde_json = "1.0.145"
+tokio = { version = "1.51.0", features = ["rt", "sync"] }
+
+[lints]
+workspace = true

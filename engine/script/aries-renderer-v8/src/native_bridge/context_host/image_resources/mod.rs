@@ -1,0 +1,741 @@
+mod animation;
+mod budget;
+mod css;
+mod decode;
+mod preload;
+mod state;
+
+use aries_parkable_image::ParkableImage;
+
+use crate::{
+    document_runtime::{DocumentRuntime, DomHandle},
+    frame_owner_model::FrameDocumentTaskOwner,
+    page_task_queue::{RendererPageImageLoadEventKind, RendererPageImageLoadEventTaskId},
+    types::ImageRequestKey,
+};
+
+pub(crate) use css::{
+    CssImagePaintSnapshot, CssImageResourceAdmission, CssImageResourceRequestIdentity,
+};
+pub(crate) use preload::{ScannedImagePreloadAdmission, SharedScannedImagePreloadLoad};
+pub(super) use state::ImageResourceStore;
+
+#[derive(Clone, Copy)]
+pub(crate) enum CanvasImageSize {
+    Draw {
+        default_size: (u32, u32),
+    },
+    NaturalPixels,
+    Bitmap {
+        resize_width: Option<u32>,
+        resize_height: Option<u32>,
+    },
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(super) struct ImageResourceRequestIdentity {
+    pub(super) element: DomHandle,
+    pub(super) sequence: super::ImageLoadEventId,
+    pub(super) document_handle: DomHandle,
+    pub(super) document_owner: FrameDocumentTaskOwner,
+    pub(super) request_key: ImageRequestKey,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ImageResponseDescriptor {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(super) decode_metadata: ImageDecodeMetadata,
+    pub(super) readable_from_request_origin: bool,
+    pub(super) svg_base_url: Option<std::sync::Arc<url::Url>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum ImageDecodeMetadata {
+    Raster(aries_image::RasterImageMetadata),
+    Svg(aries_image::SvgImageMetadata),
+}
+
+impl ImageDecodeMetadata {
+    pub(super) fn retained_byte_len(self, encoded_len: usize) -> Option<usize> {
+        match self {
+            Self::Raster(metadata) => Some(metadata.decoded_byte_len()),
+            // Reserve a conservative amount before the decoded tree can be measured.
+            Self::Svg(_) => encoded_len.checked_mul(8),
+        }
+    }
+}
+
+impl ImageResponseDescriptor {
+    pub(crate) const fn raster(metadata: aries_image::RasterImageMetadata) -> Self {
+        Self {
+            width: metadata.width,
+            height: metadata.height,
+            decode_metadata: ImageDecodeMetadata::Raster(metadata),
+            readable_from_request_origin: false,
+            svg_base_url: None,
+        }
+    }
+
+    pub(crate) fn svg(metadata: aries_image::SvgImageMetadata) -> Option<Self> {
+        let (width, height) = metadata.concrete_dimensions()?;
+        Some(Self {
+            width,
+            height,
+            decode_metadata: ImageDecodeMetadata::Svg(metadata),
+            readable_from_request_origin: false,
+            svg_base_url: None,
+        })
+    }
+
+    pub(crate) fn with_response_url(mut self, url: &url::Url) -> Self {
+        if matches!(self.decode_metadata, ImageDecodeMetadata::Svg(_)) && !url.cannot_be_a_base() {
+            self.svg_base_url = Some(std::sync::Arc::new(url.clone()));
+        }
+        self
+    }
+
+    pub(crate) fn with_canvas_readback(
+        mut self,
+        request_url: &url::Url,
+        response: &crate::protocol_types::NavigationResponse,
+        readable: bool,
+    ) -> Self {
+        if request_url.scheme() == "file" {
+            self.readable_from_request_origin = readable
+                && response.final_url == *request_url
+                && response.redirect_chain.is_empty();
+            return self;
+        }
+        // Canvas readback for HTTP raster images requires first-party delivery. The whole response must remain in the request's origin,
+        // including delivery through redirects or a service worker.
+        let origin = request_url.origin();
+        self.readable_from_request_origin = readable
+            && matches!(request_url.scheme(), "http" | "https")
+            && response.final_url.origin() == origin
+            && response
+                .redirect_chain
+                .iter()
+                .all(|hop| hop.from_url.origin() == origin && hop.to_url.origin() == origin);
+        self
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ImageResponseCompletion {
+    Ignored,
+    Accepted {
+        followup: Option<RendererPageImageLoadEventKind>,
+    },
+}
+
+impl ImageResponseCompletion {
+    pub(crate) const fn accepted(self) -> bool {
+        matches!(self, Self::Accepted { .. })
+    }
+
+    pub(crate) const fn followup(self) -> Option<RendererPageImageLoadEventKind> {
+        match self {
+            Self::Ignored => None,
+            Self::Accepted { followup } => followup,
+        }
+    }
+}
+
+impl super::PendingImageLoadEvent {
+    fn document_task_owner(self) -> FrameDocumentTaskOwner {
+        match self.owner() {
+            super::PendingImageLoadEventOwner::Main(binding) => binding.owner(),
+            super::PendingImageLoadEventOwner::Child(binding) => binding.owner(),
+        }
+    }
+}
+
+impl super::PageScriptHost {
+    /// Replaced-element sizing consumes the accepted intrinsic dimensions,
+    /// independently of DOM mutations and decoded paint content. Compare at
+    /// the native commit boundary, before any load/decode callback can run.
+    fn with_image_intrinsic_input_change<T>(
+        &mut self,
+        element: DomHandle,
+        update: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let before = self
+            .layout_policy()
+            .is_realtime()
+            .then(|| self.image_resources.intrinsic_dimensions(element));
+        let svg_image = before.is_some()
+            && self
+                .dom_host()
+                .element(element)
+                .is_some_and(|element| element.is_svg_element("image"));
+        let ready = svg_image.then(|| self.image_resources.ready_for_layout(element));
+        let result = update(self);
+        if let Some(before) = before
+            && (before != self.image_resources.intrinsic_dimensions(element)
+                || ready
+                    .as_ref()
+                    .is_some_and(|ready| *ready != self.image_resources.ready_for_layout(element)))
+            && let Some(document) = self.dom_host().owner_document_handle(element)
+        {
+            // A box with fixed-length width and height keeps its size whatever
+            // the natural size is (object-fit is resolved at paint time), so a
+            // new image only needs a repaint. Anything else (auto or percent
+            // sizes, aspect-ratio sizing, SVG readiness) relayouts.
+            let fixed_box = ready.is_none()
+                && self
+                    .document_layout_state
+                    .try_borrow()
+                    .ok()
+                    .and_then(|layout| layout.element_has_fixed_length_size(document, element))
+                    == Some(true);
+            if fixed_box {
+                self.note_realtime_element_paint_input_change(document);
+            } else {
+                self.note_realtime_element_layout_input_change(document, element);
+            }
+        }
+        result
+    }
+
+    pub(in crate::native_bridge::context_host) fn visual_resource_generation(&self) -> u64 {
+        self.image_resources.visual_generation()
+    }
+
+    #[cfg(feature = "aries")]
+    pub(crate) fn set_viewport_resource_wake(&self, wake: &std::sync::Arc<tokio::sync::Notify>) {
+        self.image_resources.set_viewport_resource_wake(wake);
+    }
+
+    #[cfg(all(test, feature = "devtools"))]
+    pub(crate) fn visual_resource_generation_handle_for_test(
+        &self,
+    ) -> super::visual_resource_generation::VisualResourceGeneration {
+        self.image_resources.visual_generation_handle_for_test()
+    }
+
+    pub(super) fn begin_pending_image_resource(
+        &mut self,
+        element: DomHandle,
+        pending: super::PendingImageLoadEvent,
+    ) {
+        self.with_image_intrinsic_input_change(element, |host| {
+            let Some(request_key) =
+                crate::native_bridge::element::image_selected_request_key(host, element)
+            else {
+                host.image_resources.retire_element(element);
+                return;
+            };
+            host.image_resources.begin(ImageResourceRequestIdentity {
+                element,
+                sequence: pending.id(),
+                document_handle: pending.owner_document_handle(),
+                document_owner: pending.document_task_owner(),
+                request_key,
+            });
+        });
+    }
+
+    pub(crate) fn retire_image_resource_for_element(&mut self, element: DomHandle) -> bool {
+        self.with_image_intrinsic_input_change(element, |host| {
+            host.image_resources.retire_element(element)
+        })
+    }
+
+    pub(crate) fn retire_image_resources_for_document(&mut self, document: DomHandle) -> usize {
+        let removed = self.image_resources.retire_document(document);
+        if removed > 0 {
+            self.note_realtime_document_layout_input_change(document);
+        }
+        removed
+            + self.image_resources.css.retire_document(document)
+            + self.image_resources.scanned.retire_document(document)
+    }
+
+    pub(crate) fn admit_scanned_image_preload(
+        &mut self,
+        request_key: ImageRequestKey,
+    ) -> ScannedImagePreloadAdmission {
+        let Some(document_owner) = self.current_main_document_task_owner() else {
+            return ScannedImagePreloadAdmission::Untracked;
+        };
+        self.image_resources
+            .scanned
+            .admit(self.document_handle(), document_owner, request_key)
+    }
+
+    pub(crate) fn has_scanned_image_preload_for_element(&self, element: DomHandle) -> bool {
+        self.image_resources
+            .identity(element)
+            .is_some_and(|identity| self.image_resources.scanned.contains(identity))
+    }
+
+    pub(crate) fn claim_scanned_image_preload_for_element(
+        &mut self,
+        element: DomHandle,
+    ) -> Option<SharedScannedImagePreloadLoad> {
+        self.image_resources.claim_scanned_preload(element)
+    }
+
+    pub(crate) fn ready_image_for_layout(
+        &self,
+        element: DomHandle,
+    ) -> Option<aries_layout::LayoutImageResource> {
+        self.image_resources.ready_for_layout(element)
+    }
+
+    pub(crate) fn css_image_paint_snapshot(&self) -> CssImagePaintSnapshot {
+        self.image_resources
+            .css
+            .paint_snapshot(DocumentRuntime::css_image_fetch_enabled(self))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn css_image_resource_observability_for_test(
+        &self,
+    ) -> (usize, usize, usize, usize, Vec<String>) {
+        self.image_resources.css.observability_for_test()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn css_image_completion_notify_for_test(
+        &self,
+    ) -> std::sync::Arc<tokio::sync::Notify> {
+        self.image_resources.css.completion_notify_for_test()
+    }
+
+    pub(crate) fn admit_stylesheet_css_image(
+        &mut self,
+        binding: crate::frame_owner_model::StylesheetSubresourceLoadDelayBinding,
+        resolved_url: String,
+    ) -> CssImageResourceAdmission {
+        let document_handle = match binding.child_handle() {
+            None if self.main_document_task_owner_is_current(binding.owner()) => {
+                self.document_handle()
+            }
+            Some(child_handle) => {
+                let Some(snapshot) = self.frame_owner_current_child_snapshot(child_handle) else {
+                    return CssImageResourceAdmission::Untracked;
+                };
+                let owner = binding.owner();
+                if snapshot.scheduler_lane_id != owner.scheduler_lane_id
+                    || snapshot.local_window_id != owner.local_window_id
+                    || snapshot.document_id != owner.document_id
+                {
+                    return CssImageResourceAdmission::Untracked;
+                }
+                snapshot.document_handle
+            }
+            None => return CssImageResourceAdmission::Untracked,
+        };
+        self.image_resources
+            .css
+            .admit(document_handle, binding.owner(), resolved_url)
+    }
+
+    pub(crate) fn stylesheet_css_image_is_current(
+        &self,
+        document_handle: DomHandle,
+        resolved_url: &str,
+    ) -> bool {
+        let owner = if document_handle == self.document_handle() {
+            self.current_main_document_task_owner()
+        } else {
+            self.child_browsing_context_host_for_document_handle(document_handle)
+                .and_then(|child_handle| self.frame_owner_current_child_snapshot(child_handle))
+                .filter(|snapshot| snapshot.document_handle == document_handle)
+                .map(|snapshot| {
+                    FrameDocumentTaskOwner::new(
+                        snapshot.scheduler_lane_id,
+                        snapshot.local_window_id,
+                        snapshot.document_id,
+                    )
+                })
+        };
+        owner.is_some_and(|owner| {
+            self.image_resources
+                .css
+                .contains_current(document_handle, owner, resolved_url)
+        })
+    }
+
+    pub(crate) fn complete_stylesheet_css_image_response(
+        &mut self,
+        identity: &CssImageResourceRequestIdentity,
+        descriptor: Option<ImageResponseDescriptor>,
+        encoded: ParkableImage,
+    ) -> bool {
+        let Some(descriptor) = descriptor else {
+            return self.image_resources.css.fail(identity);
+        };
+        if !self
+            .image_resources
+            .css
+            .mark_decode_queued(identity, descriptor.clone())
+        {
+            return false;
+        }
+        let encoded_len = encoded.len();
+        let submission = self
+            .document_resource_loader_for_owner(identity.document_owner)
+            .map(|loader| loader.task_runner())
+            .ok_or(decode::ImageDecodeQueueError::JobLimit)
+            .and_then(|runner| {
+                self.image_resources.decode.submit_css(
+                    runner,
+                    self.image_resources.css.clone(),
+                    identity.clone(),
+                    descriptor,
+                    encoded,
+                )
+            });
+        if submission.is_ok() {
+            tracing::debug!(
+                document = identity.document_handle.index(),
+                request_id = identity.request_id,
+                encoded_bytes = encoded_len,
+                "queued bounded CSS image resource decode"
+            );
+            return true;
+        }
+        tracing::debug!(
+            document = identity.document_handle.index(),
+            request_id = identity.request_id,
+            error = ?submission.expect_err("checked failed CSS image decode submission"),
+            "CSS image decode queue rejected the resource"
+        );
+        self.image_resources.css.fail(identity)
+    }
+
+    pub(crate) fn fail_stylesheet_css_image(
+        &mut self,
+        identity: &CssImageResourceRequestIdentity,
+    ) -> bool {
+        self.image_resources.css.fail(identity)
+    }
+
+    pub(crate) fn image_resource_is_ready(&self, element: DomHandle) -> bool {
+        self.image_resources.is_ready(element)
+    }
+
+    pub(crate) fn canvas_image_pixels(
+        &self,
+        element: DomHandle,
+        origin: &aries_url::WebOrigin,
+        size: CanvasImageSize,
+    ) -> Option<(std::sync::Arc<aries_image::RgbaImage>, (f64, f64), bool)> {
+        self.image_resources
+            .canvas_image_pixels(element, origin, size)
+    }
+
+    pub(crate) fn has_ready_image_request(&self, request_key: &ImageRequestKey) -> bool {
+        self.image_resources.has_ready_request(request_key)
+    }
+
+    pub(crate) fn image_resource_intrinsic_dimensions(
+        &self,
+        element: DomHandle,
+    ) -> Option<(u32, u32)> {
+        self.image_resources.natural_dimensions(element)
+    }
+
+    pub(crate) fn image_resource_intrinsic_size(&self, element: DomHandle) -> Option<(f32, f32)> {
+        self.image_resources.intrinsic_dimensions(element)
+    }
+
+    pub(crate) fn complete_pending_image_load_local_response_if_matches(
+        &mut self,
+        element: DomHandle,
+        sequence: super::ImageLoadEventId,
+        descriptor: Option<ImageResponseDescriptor>,
+        encoded: ParkableImage,
+    ) -> ImageResponseCompletion {
+        self.complete_pending_image_response_if_matches(
+            element,
+            sequence,
+            None,
+            super::PendingImageLoadTerminalSource::Local,
+            descriptor,
+            encoded,
+        )
+    }
+
+    pub(crate) fn complete_pending_image_load_network_response_if_matches(
+        &mut self,
+        element: DomHandle,
+        sequence: super::ImageLoadEventId,
+        internal_id: u64,
+        descriptor: Option<ImageResponseDescriptor>,
+        encoded: ParkableImage,
+    ) -> ImageResponseCompletion {
+        self.complete_pending_image_response_if_matches(
+            element,
+            sequence,
+            Some(internal_id),
+            super::PendingImageLoadTerminalSource::Network,
+            descriptor,
+            encoded,
+        )
+    }
+
+    fn complete_pending_image_response_if_matches(
+        &mut self,
+        element: DomHandle,
+        sequence: super::ImageLoadEventId,
+        internal_id: Option<u64>,
+        source: super::PendingImageLoadTerminalSource,
+        descriptor: Option<ImageResponseDescriptor>,
+        encoded: ParkableImage,
+    ) -> ImageResponseCompletion {
+        self.with_image_intrinsic_input_change(element, |host| {
+            host.apply_pending_image_response_if_matches(
+                element,
+                sequence,
+                internal_id,
+                source,
+                descriptor,
+                encoded,
+            )
+        })
+    }
+
+    fn apply_pending_image_response_if_matches(
+        &mut self,
+        element: DomHandle,
+        sequence: super::ImageLoadEventId,
+        internal_id: Option<u64>,
+        source: super::PendingImageLoadTerminalSource,
+        descriptor: Option<ImageResponseDescriptor>,
+        encoded: ParkableImage,
+    ) -> ImageResponseCompletion {
+        let Some(pending) = self.pending_image_load_event(element) else {
+            return ImageResponseCompletion::Ignored;
+        };
+        let expected_state = internal_id.map_or(
+            super::PendingImageLoadNetworkState::Unbound,
+            super::PendingImageLoadNetworkState::Pending,
+        );
+        if pending.id() != sequence || pending.network_state != expected_state {
+            tracing::debug!(
+                image = element.index(),
+                sequence = sequence.get(),
+                ?internal_id,
+                "ignored stale image response before decode admission"
+            );
+            return ImageResponseCompletion::Ignored;
+        }
+        let Some(descriptor) = descriptor else {
+            if let Some(identity) = self.image_resources.identity(element).cloned() {
+                let _ = self.image_resources.fail(&identity);
+            }
+            let Some(pending) = self.pending_image_load_event_mut(element) else {
+                return ImageResponseCompletion::Ignored;
+            };
+            pending.network_state = super::PendingImageLoadNetworkState::Failed(source);
+            return ImageResponseCompletion::Accepted {
+                followup: super::image_loads::pending_image_load_terminal_followup(pending),
+            };
+        };
+        let Some(identity) = self.image_resources.identity(element).cloned() else {
+            let Some(pending) = self.pending_image_load_event_mut(element) else {
+                return ImageResponseCompletion::Ignored;
+            };
+            pending.network_state = super::PendingImageLoadNetworkState::Failed(source);
+            return ImageResponseCompletion::Accepted {
+                followup: super::image_loads::pending_image_load_terminal_followup(pending),
+            };
+        };
+        if identity.sequence != sequence
+            || identity.document_handle != pending.owner_document_handle()
+            || identity.document_owner != pending.document_task_owner()
+        {
+            return ImageResponseCompletion::Ignored;
+        }
+
+        let loader =
+            self.document_resource_loader_for_dispatch_scope(pending.target().dispatch_scope());
+        let decode_enabled = self.layout_policy().uses_real_layout()
+            && loader.as_ref().is_some_and(|loader| {
+                loader
+                    .request_client()
+                    .optional_resource_fetch_enabled(crate::types::SubresourceResourceType::Image)
+            });
+        if decode_enabled && self.image_resources.complete_shared_ready(&identity) {
+            let Some(pending) = self.pending_image_load_event_mut(element) else {
+                return ImageResponseCompletion::Ignored;
+            };
+            pending.network_state = super::PendingImageLoadNetworkState::Ready(source);
+            return ImageResponseCompletion::Accepted {
+                followup: super::image_loads::pending_image_load_terminal_followup(pending),
+            };
+        }
+        if decode_enabled {
+            if !self
+                .image_resources
+                .mark_decode_queued(&identity, descriptor.clone())
+            {
+                return ImageResponseCompletion::Ignored;
+            }
+            let encoded_len = encoded.len();
+            let submission = loader
+                .map(|loader| loader.task_runner())
+                .ok_or(decode::ImageDecodeQueueError::JobLimit)
+                .and_then(|runner| {
+                    // No Page route (teardown): report it like a full queue.
+                    let sender = self
+                        .page_image_load_event_sender()
+                        .ok_or(decode::ImageDecodeQueueError::JobLimit)?;
+                    self.image_resources.decode.submit(
+                        runner,
+                        sender,
+                        identity.clone(),
+                        pending.target(),
+                        descriptor,
+                        encoded,
+                    )
+                });
+            if submission.is_ok() {
+                let Some(pending) = self.pending_image_load_event_mut(element) else {
+                    return ImageResponseCompletion::Ignored;
+                };
+                pending.network_state = super::PendingImageLoadNetworkState::DecodeQueued(source);
+                tracing::debug!(
+                    image = element.index(),
+                    sequence = sequence.get(),
+                    encoded_bytes = encoded_len,
+                    "queued bounded image resource decode"
+                );
+                return ImageResponseCompletion::Accepted { followup: None };
+            }
+            tracing::debug!(
+                image = element.index(),
+                sequence = sequence.get(),
+                error = ?submission.expect_err("checked failed image decode submission"),
+                "image decode queue rejected the resource"
+            );
+            let _ = self.image_resources.fail(&identity);
+            let Some(pending) = self.pending_image_load_event_mut(element) else {
+                return ImageResponseCompletion::Ignored;
+            };
+            pending.network_state = super::PendingImageLoadNetworkState::Failed(source);
+            return ImageResponseCompletion::Accepted {
+                followup: super::image_loads::pending_image_load_terminal_followup(pending),
+            };
+        }
+
+        if !self
+            .image_resources
+            .complete_metadata(&identity, descriptor)
+        {
+            return ImageResponseCompletion::Ignored;
+        }
+        let Some(pending) = self.pending_image_load_event_mut(element) else {
+            return ImageResponseCompletion::Ignored;
+        };
+        pending.network_state = super::PendingImageLoadNetworkState::Ready(source);
+        ImageResponseCompletion::Accepted {
+            followup: super::image_loads::pending_image_load_terminal_followup(pending),
+        }
+    }
+
+    pub(crate) fn image_decode_completion_kind(
+        &self,
+        task_id: RendererPageImageLoadEventTaskId,
+        target: super::WindowDocumentTaskTarget,
+    ) -> Option<RendererPageImageLoadEventKind> {
+        let pending = self.pending_image_load_event_task(task_id)?;
+        if !matches!(
+            pending.network_state,
+            super::PendingImageLoadNetworkState::DecodeQueued(_)
+        ) {
+            return None;
+        }
+        let identity = self.image_resources.identity(task_id.element())?;
+        if identity.sequence != task_id.sequence() {
+            return None;
+        }
+        self.image_resources
+            .decode
+            .completion_kind(task_id, identity, target)
+    }
+
+    pub(crate) fn discard_image_decode_completion(
+        &mut self,
+        task_id: RendererPageImageLoadEventTaskId,
+    ) -> bool {
+        self.image_resources.decode.discard_completion(task_id)
+    }
+
+    pub(crate) fn commit_image_decode_completion_if_current(
+        &mut self,
+        task_id: RendererPageImageLoadEventTaskId,
+        target: super::WindowDocumentTaskTarget,
+        kind: RendererPageImageLoadEventKind,
+    ) -> bool {
+        self.with_image_intrinsic_input_change(task_id.element(), |host| {
+            host.apply_image_decode_completion_if_current(task_id, target, kind)
+        })
+    }
+
+    fn apply_image_decode_completion_if_current(
+        &mut self,
+        task_id: RendererPageImageLoadEventTaskId,
+        target: super::WindowDocumentTaskTarget,
+        kind: RendererPageImageLoadEventKind,
+    ) -> bool {
+        let Some(pending) = self.pending_image_load_event_task(task_id) else {
+            return false;
+        };
+        let super::PendingImageLoadNetworkState::DecodeQueued(source) = pending.network_state
+        else {
+            return false;
+        };
+        if pending.target() != target {
+            return false;
+        }
+        let Some(identity) = self.image_resources.identity(task_id.element()).cloned() else {
+            return false;
+        };
+        if identity.sequence != task_id.sequence()
+            || identity.document_handle != pending.owner_document_handle()
+            || identity.document_owner != pending.document_task_owner()
+        {
+            return false;
+        }
+        let Some(completion) = self
+            .image_resources
+            .decode
+            .take_completion(task_id, &identity, target, kind)
+        else {
+            return false;
+        };
+        let successful = match completion.result {
+            decode::ImageDecodeResult::Ready(ready) => {
+                self.image_resources.complete_decode(&identity, ready)
+            }
+            decode::ImageDecodeResult::Failed(error) => {
+                tracing::debug!(
+                    image = identity.element.index(),
+                    sequence = identity.sequence.get(),
+                    %error,
+                    "image resource decode failed"
+                );
+                let _ = self.image_resources.fail(&identity);
+                false
+            }
+        };
+        let Some(pending) = self.pending_image_load_event_mut(task_id.element()) else {
+            return false;
+        };
+        if pending.id != task_id.sequence() {
+            return false;
+        }
+        pending.network_state = if successful {
+            super::PendingImageLoadNetworkState::Ready(source)
+        } else {
+            super::PendingImageLoadNetworkState::Failed(source)
+        };
+        pending.terminal_followup_queued = true;
+        true
+    }
+}

@@ -1,0 +1,104 @@
+use anyhow::Result;
+
+mod activity;
+mod bidi_nodes;
+mod bindings;
+mod command_classification;
+mod dispatcher;
+pub(crate) use dispatcher::start_protocol_neutral_runtime_inspector_command;
+pub(crate) use dispatcher::{
+    PageRuntimeCommandContinuation, PageRuntimeCompletion, PreparedWorkerRuntimeCommand,
+    WorkerRuntimeContinuation, prepare_page_runtime_command_completion,
+};
+pub(crate) use dispatcher::{
+    WorkerBindingReplayCall, finish_binding_dispatch, finish_binding_response,
+};
+pub(crate) use dispatcher::{
+    export_devtools_remote_value_handles, export_devtools_script_result_handles,
+    export_native_bidi_nodes, resolve_protocol_neutral_runtime_handles,
+    validate_protocol_neutral_node_references,
+};
+mod evaluate;
+mod native;
+pub(in crate::domains) use native::{
+    project_binding_terminal, project_subscription_terminal, try_start_native_command,
+};
+#[cfg(test)]
+mod test_support;
+
+use crate::conn::{
+    BackgroundProtocolEvent, CdpConnection, SessionDisposalPlan, SessionDisposalTarget,
+};
+
+/// Settles protocol work that still belongs to a session before another
+/// domain starts tearing down renderer-owned resources.
+pub(crate) fn fail_pending_session_calls(
+    conn: &mut CdpConnection,
+    background_events: &mut Vec<BackgroundProtocolEvent>,
+    protocol_events: &mut Vec<BackgroundProtocolEvent>,
+    session_id: &str,
+) {
+    conn.fail_pending_inspector_awaits_for_session_owner_background_events_into(
+        background_events,
+        protocol_events,
+        Some(session_id),
+        "Target detached",
+    );
+}
+
+/// Detaches the Page's renderer Inspector endpoint after Page-owned cleanup
+/// commands have completed.
+pub(in crate::domains) fn detach_page_session_inspector(
+    conn: &mut CdpConnection,
+    session_id: &str,
+) {
+    if let Err(error) = conn.detach_runtime_inspector_session_for_session_owner(Some(session_id)) {
+        tracing::debug!(
+            session_id,
+            %error,
+            "renderer Inspector session was already unavailable during disposal"
+        );
+    }
+}
+
+/// Detaches the renderer-side Inspector endpoint after every browser-side
+/// domain handler has disabled itself.
+pub(crate) fn detach_session_inspector(
+    conn: &mut CdpConnection,
+    plan: &SessionDisposalPlan,
+) -> Result<()> {
+    let session_id = plan.session_id();
+    match plan.target() {
+        SessionDisposalTarget::PageTarget { .. } => {
+            detach_page_session_inspector(conn, session_id);
+        }
+        // Runtime's final Worker domain handler already awaited the exact
+        // native teardown. Never enqueue a second detach on a reused wire id.
+        SessionDisposalTarget::SharedWorkerTarget { .. }
+        | SessionDisposalTarget::DedicatedWorkerTarget { .. }
+        | SessionDisposalTarget::ServiceWorkerTarget { .. } => {}
+        SessionDisposalTarget::Browser | SessionDisposalTarget::TabTarget { .. } => {}
+    }
+    Ok(())
+}
+
+pub(in crate::domains) use activity::project_runtime_inspector_messages;
+pub(in crate::domains) use activity::{
+    RuntimePreparedOutputSlot, RuntimePreparedOutputs, project_runtime_binding_calls,
+};
+pub(crate) use dispatcher::{
+    BidiPreloadFunctionDeclaration, CompletedRuntimeCommandDispatch, PendingRuntimeCommandDispatch,
+    PreparedBidiPreloadChannelListeners, RuntimeCommandTaskStep,
+    bidi_preload_function_declaration_source, devtools_deep_serialization_options_json,
+    start_console_inspector_command_dispatch, start_debugger_inspector_command_dispatch,
+    start_heap_profiler_inspector_command_dispatch, start_aries_diagnostics_command_dispatch,
+    start_profiler_inspector_command_dispatch, start_runtime_listener_command_for_owner,
+    try_start_runtime_command_dispatch, try_start_worker_emulation_command_dispatch,
+};
+pub(crate) use dispatcher::{
+    PreparedWorkerBindingReplay, devtools_get_realms_routes, prepare_automation_runtime_workflow,
+    runtime_worker_realms,
+};
+
+#[cfg(test)]
+mod tests;

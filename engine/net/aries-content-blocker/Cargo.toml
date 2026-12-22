@@ -1,0 +1,15 @@
+[package]
+name = "aries-content-blocker"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+description = "Ad and tracker blocking for Aries, using EasyList-style filter lists."
+
+[dependencies]
+# Brave's filter engine (MPL-2.0). `single-thread` is off so one engine can
+# be shared by every tab.
+adblock = { version = "0.13.6", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling"] }
+parking_lot = "0.12"
+
+[lints]
+workspace = true

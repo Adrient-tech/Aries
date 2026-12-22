@@ -1,0 +1,534 @@
+use super::canvas::{
+    canvas_context_begin_path_callback, canvas_context_create_image_data_callback,
+    canvas_context_create_linear_gradient_callback, canvas_context_draw_image_callback,
+    canvas_context_fill_callback, canvas_context_fill_style_getter_callback,
+    canvas_context_fill_style_setter_callback, canvas_context_fill_text_callback,
+    canvas_context_font_getter_callback, canvas_context_font_setter_callback,
+    canvas_context_get_image_data_callback, canvas_context_get_line_dash_callback,
+    canvas_context_global_alpha_getter_callback, canvas_context_global_alpha_setter_callback,
+    canvas_context_global_composite_operation_getter_callback,
+    canvas_context_global_composite_operation_setter_callback,
+    canvas_context_image_smoothing_enabled_getter_callback,
+    canvas_context_image_smoothing_enabled_setter_callback,
+    canvas_context_image_smoothing_quality_getter_callback,
+    canvas_context_image_smoothing_quality_setter_callback,
+    canvas_context_is_point_in_path_callback, canvas_context_line_cap_getter_callback,
+    canvas_context_line_cap_setter_callback, canvas_context_line_dash_offset_getter_callback,
+    canvas_context_line_dash_offset_setter_callback, canvas_context_line_join_getter_callback,
+    canvas_context_line_join_setter_callback, canvas_context_line_width_getter_callback,
+    canvas_context_line_width_setter_callback, canvas_context_measure_text_callback,
+    canvas_context_miter_limit_getter_callback, canvas_context_miter_limit_setter_callback,
+    canvas_context_create_radial_gradient_callback, canvas_context_create_conic_gradient_callback,
+    canvas_context_create_pattern_callback, canvas_context_is_point_in_stroke_callback,
+    canvas_path_round_rect_callback, canvas_context_filter_getter_callback,
+    canvas_context_filter_setter_callback, canvas_context_shadow_color_getter_callback,
+    canvas_context_shadow_color_setter_callback, canvas_context_shadow_blur_getter_callback,
+    canvas_context_shadow_blur_setter_callback, canvas_context_shadow_offset_x_getter_callback,
+    canvas_context_shadow_offset_x_setter_callback,
+    canvas_context_shadow_offset_y_getter_callback,
+    canvas_context_shadow_offset_y_setter_callback,
+    canvas_context_font_kerning_getter_callback, canvas_context_font_kerning_setter_callback,
+    canvas_context_font_stretch_getter_callback, canvas_context_font_stretch_setter_callback,
+    canvas_context_font_variant_caps_getter_callback,
+    canvas_context_font_variant_caps_setter_callback, canvas_context_text_rendering_getter_callback,
+    canvas_context_text_rendering_setter_callback, canvas_context_reset_callback, canvas_context_is_context_lost_callback,
+    canvas_context_get_context_attributes_callback, canvas_context_save_callback, canvas_context_restore_callback, canvas_context_clip_callback,
+    canvas_context_text_align_getter_callback, canvas_context_text_align_setter_callback,
+    canvas_context_direction_getter_callback, canvas_context_direction_setter_callback,
+    canvas_context_letter_spacing_getter_callback, canvas_context_letter_spacing_setter_callback,
+    canvas_context_word_spacing_getter_callback, canvas_context_word_spacing_setter_callback,
+    canvas_context_put_image_data_callback,
+    canvas_context_reset_transform_callback, canvas_context_rotate_callback,
+    canvas_context_scale_callback, canvas_context_set_line_dash_callback,
+    canvas_context_set_transform_callback, canvas_context_stroke_callback,
+    canvas_context_stroke_rect_callback, canvas_context_stroke_style_getter_callback,
+    canvas_context_stroke_style_setter_callback, canvas_context_stroke_text_callback,
+    canvas_context_text_baseline_getter_callback, canvas_context_text_baseline_setter_callback,
+    canvas_context_transform_callback, canvas_context_translate_callback, canvas_path_arc_callback,
+    canvas_path_arc_to_callback, canvas_path_bezier_curve_to_callback,
+    canvas_path_close_path_callback, canvas_path_ellipse_callback, canvas_path_line_to_callback,
+    canvas_path_move_to_callback, canvas_path_quadratic_curve_to_callback,
+    canvas_path_rect_callback, install_canvas_rect_bindings, install_canvas_template_bindings,
+    install_canvas_transform_bindings, offscreen_canvas_convert_to_blob_callback,
+    offscreen_canvas_get_context_callback, offscreen_canvas_transfer_to_image_bitmap_callback,
+};
+use super::file_api::{
+    file_reader_abort_callback, file_reader_read_as_array_buffer_callback,
+    file_reader_read_as_binary_string_callback, file_reader_read_as_data_url_callback,
+    file_reader_read_as_text_callback,
+};
+use crate::web_api_interfaces;
+use crate::xml_serializer;
+use aries_webapi_declare::WebApiFunctionTemplate;
+
+#[derive(WebApiFunctionTemplate)]
+#[webapi(interface = web_api_interfaces::OffscreenCanvas, enumerable)]
+struct OffscreenCanvasTemplateMethodsDeclaration {
+    #[webapi(method, length = 1, callback = offscreen_canvas_get_context_callback)]
+    get_context: (),
+
+    #[webapi(method, length = 0, callback = offscreen_canvas_transfer_to_image_bitmap_callback)]
+    transfer_to_image_bitmap: (),
+
+    #[webapi(method, length = 0, callback = offscreen_canvas_convert_to_blob_callback)]
+    convert_to_blob: (),
+}
+
+#[derive(WebApiFunctionTemplate)]
+#[webapi(interface = web_api_interfaces::FileReader, enumerable)]
+struct FileReaderTemplateMethodsDeclaration {
+    #[webapi(method, length = 1, callback = file_reader_read_as_text_callback)]
+    read_as_text: (),
+
+    #[webapi(method = "readAsDataURL", length = 1, callback = file_reader_read_as_data_url_callback)]
+    read_as_data_url: (),
+
+    #[webapi(
+        method,
+        length = 1,
+        callback = file_reader_read_as_array_buffer_callback
+    )]
+    read_as_array_buffer: (),
+
+    #[webapi(
+        method,
+        length = 1,
+        callback = file_reader_read_as_binary_string_callback
+    )]
+    read_as_binary_string: (),
+
+    #[webapi(method, length = 0, callback = file_reader_abort_callback)]
+    abort: (),
+}
+
+#[derive(WebApiFunctionTemplate)]
+#[webapi(interface = web_api_interfaces::XMLSerializer, enumerable)]
+struct XmlSerializerTemplateMethodsDeclaration {
+    #[webapi(
+        method,
+        length = 1,
+        callback = xml_serializer::xml_serializer_serialize_to_string_callback
+    )]
+    serialize_to_string: (),
+}
+
+#[derive(WebApiFunctionTemplate)]
+#[webapi(interface = web_api_interfaces::CanvasRenderingContext2D, enumerable, receiver = super::canvas::is_canvas_context_receiver)]
+struct CanvasRenderingContext2dTemplateDeclaration {
+    #[webapi(
+        accessor_property = "fillStyle",
+        getter = canvas_context_fill_style_getter_callback,
+        setter = canvas_context_fill_style_setter_callback
+    )]
+    fill_style: (),
+
+    #[webapi(
+        accessor_property = "font",
+        getter = canvas_context_font_getter_callback,
+        setter = canvas_context_font_setter_callback
+    )]
+    font: (),
+
+    #[webapi(
+        accessor_property = "textBaseline",
+        getter = canvas_context_text_baseline_getter_callback,
+        setter = canvas_context_text_baseline_setter_callback
+    )]
+    text_baseline: (),
+
+    #[webapi(
+        accessor_property = "textAlign",
+        getter = canvas_context_text_align_getter_callback,
+        setter = canvas_context_text_align_setter_callback
+    )]
+    text_align: (),
+
+    #[webapi(
+        accessor_property = "direction",
+        getter = canvas_context_direction_getter_callback,
+        setter = canvas_context_direction_setter_callback
+    )]
+    direction: (),
+
+    #[webapi(
+        accessor_property = "letterSpacing",
+        getter = canvas_context_letter_spacing_getter_callback,
+        setter = canvas_context_letter_spacing_setter_callback
+    )]
+    letter_spacing: (),
+
+    #[webapi(
+        accessor_property = "wordSpacing",
+        getter = canvas_context_word_spacing_getter_callback,
+        setter = canvas_context_word_spacing_setter_callback
+    )]
+    word_spacing: (),
+
+    #[webapi(
+        accessor_property = "shadowColor",
+        getter = canvas_context_shadow_color_getter_callback,
+        setter = canvas_context_shadow_color_setter_callback
+    )]
+    shadow_color: (),
+
+    #[webapi(
+        accessor_property = "shadowBlur",
+        getter = canvas_context_shadow_blur_getter_callback,
+        setter = canvas_context_shadow_blur_setter_callback
+    )]
+    shadow_blur: (),
+
+    #[webapi(
+        accessor_property = "shadowOffsetX",
+        getter = canvas_context_shadow_offset_x_getter_callback,
+        setter = canvas_context_shadow_offset_x_setter_callback
+    )]
+    shadow_offset_x: (),
+
+    #[webapi(
+        accessor_property = "shadowOffsetY",
+        getter = canvas_context_shadow_offset_y_getter_callback,
+        setter = canvas_context_shadow_offset_y_setter_callback
+    )]
+    shadow_offset_y: (),
+
+    #[webapi(
+        accessor_property = "filter",
+        getter = canvas_context_filter_getter_callback,
+        setter = canvas_context_filter_setter_callback
+    )]
+    filter: (),
+
+    #[webapi(
+        accessor_property = "fontKerning",
+        getter = canvas_context_font_kerning_getter_callback,
+        setter = canvas_context_font_kerning_setter_callback
+    )]
+    font_kerning: (),
+
+    #[webapi(
+        accessor_property = "fontStretch",
+        getter = canvas_context_font_stretch_getter_callback,
+        setter = canvas_context_font_stretch_setter_callback
+    )]
+    font_stretch: (),
+
+    #[webapi(
+        accessor_property = "fontVariantCaps",
+        getter = canvas_context_font_variant_caps_getter_callback,
+        setter = canvas_context_font_variant_caps_setter_callback
+    )]
+    font_variant_caps: (),
+
+    #[webapi(
+        accessor_property = "textRendering",
+        getter = canvas_context_text_rendering_getter_callback,
+        setter = canvas_context_text_rendering_setter_callback
+    )]
+    text_rendering: (),
+
+    #[webapi(
+        accessor_property = "imageSmoothingEnabled",
+        getter = canvas_context_image_smoothing_enabled_getter_callback,
+        setter = canvas_context_image_smoothing_enabled_setter_callback
+    )]
+    image_smoothing_enabled: (),
+
+    #[webapi(
+        accessor_property = "imageSmoothingQuality",
+        getter = canvas_context_image_smoothing_quality_getter_callback,
+        setter = canvas_context_image_smoothing_quality_setter_callback
+    )]
+    image_smoothing_quality: (),
+
+    #[webapi(
+        accessor_property = "globalAlpha",
+        getter = canvas_context_global_alpha_getter_callback,
+        setter = canvas_context_global_alpha_setter_callback
+    )]
+    global_alpha: (),
+
+    #[webapi(
+        accessor_property = "globalCompositeOperation",
+        getter = canvas_context_global_composite_operation_getter_callback,
+        setter = canvas_context_global_composite_operation_setter_callback
+    )]
+    global_composite_operation: (),
+
+    #[webapi(
+        accessor_property = "lineWidth",
+        getter = canvas_context_line_width_getter_callback,
+        setter = canvas_context_line_width_setter_callback
+    )]
+    line_width: (),
+
+    #[webapi(
+        accessor_property = "lineCap",
+        getter = canvas_context_line_cap_getter_callback,
+        setter = canvas_context_line_cap_setter_callback
+    )]
+    line_cap: (),
+
+    #[webapi(
+        accessor_property = "lineJoin",
+        getter = canvas_context_line_join_getter_callback,
+        setter = canvas_context_line_join_setter_callback
+    )]
+    line_join: (),
+
+    #[webapi(
+        accessor_property = "miterLimit",
+        getter = canvas_context_miter_limit_getter_callback,
+        setter = canvas_context_miter_limit_setter_callback
+    )]
+    miter_limit: (),
+
+    #[webapi(
+        accessor_property = "lineDashOffset",
+        getter = canvas_context_line_dash_offset_getter_callback,
+        setter = canvas_context_line_dash_offset_setter_callback
+    )]
+    line_dash_offset: (),
+
+    #[webapi(
+        accessor_property = "strokeStyle",
+        getter = canvas_context_stroke_style_getter_callback,
+        setter = canvas_context_stroke_style_setter_callback
+    )]
+    stroke_style: (),
+
+    #[webapi(
+        method = "setLineDash",
+        length = 1,
+        callback = canvas_context_set_line_dash_callback
+    )]
+    set_line_dash: (),
+
+    #[webapi(
+        method = "getLineDash",
+        length = 0,
+        callback = canvas_context_get_line_dash_callback
+    )]
+    get_line_dash: (),
+
+    #[webapi(
+        method = "strokeRect",
+        length = 4,
+        callback = canvas_context_stroke_rect_callback
+    )]
+    stroke_rect: (),
+
+    #[webapi(method = "fillText", length = 3, callback = canvas_context_fill_text_callback)]
+    fill_text: (),
+
+    #[webapi(
+        method = "strokeText",
+        length = 3,
+        callback = canvas_context_stroke_text_callback
+    )]
+    stroke_text: (),
+
+    #[webapi(method = "reset", length = 0, callback = canvas_context_reset_callback)]
+    reset: (),
+
+    #[webapi(
+        method = "isContextLost",
+        length = 0,
+        callback = canvas_context_is_context_lost_callback
+    )]
+    is_context_lost: (),
+
+    #[webapi(
+        method = "getContextAttributes",
+        length = 0,
+        callback = canvas_context_get_context_attributes_callback
+    )]
+    get_context_attributes: (),
+
+    #[webapi(method = "save", length = 0, callback = canvas_context_save_callback)]
+    save: (),
+
+    #[webapi(method = "restore", length = 0, callback = canvas_context_restore_callback)]
+    restore: (),
+
+    #[webapi(method = "scale", length = 2, callback = canvas_context_scale_callback)]
+    scale: (),
+
+    #[webapi(method = "translate", length = 2, callback = canvas_context_translate_callback)]
+    translate: (),
+
+    #[webapi(method = "rotate", length = 1, callback = canvas_context_rotate_callback)]
+    rotate: (),
+
+    #[webapi(method = "transform", length = 6, callback = canvas_context_transform_callback)]
+    transform: (),
+
+    #[webapi(
+        method = "setTransform",
+        length = 0,
+        callback = canvas_context_set_transform_callback
+    )]
+    set_transform: (),
+
+    #[webapi(
+        method = "resetTransform",
+        length = 0,
+        callback = canvas_context_reset_transform_callback
+    )]
+    reset_transform: (),
+
+    #[webapi(method = "beginPath", length = 0, callback = canvas_context_begin_path_callback)]
+    begin_path: (),
+
+    #[webapi(method = "closePath", length = 0, callback = canvas_path_close_path_callback)]
+    close_path: (),
+
+    #[webapi(method = "moveTo", length = 2, callback = canvas_path_move_to_callback)]
+    move_to: (),
+
+    #[webapi(method = "lineTo", length = 2, callback = canvas_path_line_to_callback)]
+    line_to: (),
+
+    #[webapi(
+        method = "quadraticCurveTo",
+        length = 4,
+        callback = canvas_path_quadratic_curve_to_callback
+    )]
+    quadratic_curve_to: (),
+
+    #[webapi(
+        method = "bezierCurveTo",
+        length = 6,
+        callback = canvas_path_bezier_curve_to_callback
+    )]
+    bezier_curve_to: (),
+
+    #[webapi(method = "arcTo", length = 5, callback = canvas_path_arc_to_callback)]
+    arc_to: (),
+
+    #[webapi(method = "arc", length = 5, callback = canvas_path_arc_callback)]
+    arc: (),
+
+    #[webapi(method = "ellipse", length = 7, callback = canvas_path_ellipse_callback)]
+    ellipse: (),
+
+    #[webapi(method = "fill", length = 0, callback = canvas_context_fill_callback)]
+    fill: (),
+
+    #[webapi(method = "stroke", length = 0, callback = canvas_context_stroke_callback)]
+    stroke: (),
+
+    #[webapi(method = "clip", length = 0, callback = canvas_context_clip_callback)]
+    clip: (),
+
+    #[webapi(method = "rect", length = 4, callback = canvas_path_rect_callback)]
+    rect: (),
+
+    #[webapi(
+        method = "isPointInPath",
+        length = 2,
+        callback = canvas_context_is_point_in_path_callback
+    )]
+    is_point_in_path: (),
+
+    #[webapi(
+        method = "isPointInStroke",
+        length = 2,
+        callback = canvas_context_is_point_in_stroke_callback
+    )]
+    is_point_in_stroke: (),
+
+    #[webapi(method = "drawImage", length = 3, callback = canvas_context_draw_image_callback)]
+    draw_image: (),
+
+    #[webapi(method = "measureText", length = 1, callback = canvas_context_measure_text_callback)]
+    measure_text: (),
+
+    #[webapi(
+        method = "createLinearGradient",
+        length = 4,
+        callback = canvas_context_create_linear_gradient_callback
+    )]
+    create_linear_gradient: (),
+
+    #[webapi(
+        method = "createRadialGradient",
+        length = 6,
+        callback = canvas_context_create_radial_gradient_callback
+    )]
+    create_radial_gradient: (),
+
+    #[webapi(
+        method = "createConicGradient",
+        length = 3,
+        callback = canvas_context_create_conic_gradient_callback
+    )]
+    create_conic_gradient: (),
+
+    #[webapi(
+        method = "createPattern",
+        length = 2,
+        callback = canvas_context_create_pattern_callback
+    )]
+    create_pattern: (),
+
+    #[webapi(method = "roundRect", length = 4, callback = canvas_path_round_rect_callback)]
+    round_rect: (),
+
+    #[webapi(
+        method = "createImageData",
+        length = 2,
+        callback = canvas_context_create_image_data_callback
+    )]
+    create_image_data: (),
+
+    #[webapi(
+        method = "putImageData",
+        length = 3,
+        callback = canvas_context_put_image_data_callback
+    )]
+    put_image_data: (),
+
+    #[webapi(
+        method = "getImageData",
+        length = 4,
+        callback = canvas_context_get_image_data_callback
+    )]
+    get_image_data: (),
+}
+
+pub(super) fn install_media_file_template_bindings<'s>(
+    scope: &mut v8::PinScope<'s, '_, ()>,
+    template: v8::Local<'s, v8::FunctionTemplate>,
+    spec_name: &str,
+) {
+    install_canvas_template_bindings(scope, template, spec_name);
+    match spec_name {
+        "Blob" => {
+            let proto = template.prototype_template(scope);
+            aries_webapi::blob::install_blob_methods(scope, proto);
+        }
+        "ImageData" => {}
+        "OffscreenCanvas" => {
+            let proto = template.prototype_template(scope);
+            OffscreenCanvasTemplateMethodsDeclaration::initialize_prototype_template(scope, proto);
+        }
+        "CanvasRenderingContext2D" | "OffscreenCanvasRenderingContext2D" => {
+            let proto = template.prototype_template(scope);
+            CanvasRenderingContext2dTemplateDeclaration::initialize_prototype_template(
+                scope, proto,
+            );
+            install_canvas_transform_bindings(scope, proto, spec_name);
+            install_canvas_rect_bindings(scope, proto, spec_name);
+        }
+        "FileReader" => {
+            let proto = template.prototype_template(scope);
+            FileReaderTemplateMethodsDeclaration::initialize_prototype_template(scope, proto);
+        }
+        "XMLSerializer" => {
+            let proto = template.prototype_template(scope);
+            XmlSerializerTemplateMethodsDeclaration::initialize_prototype_template(scope, proto);
+        }
+        _ => {}
+    }
+}

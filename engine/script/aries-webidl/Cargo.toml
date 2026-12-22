@@ -1,0 +1,18 @@
+[package]
+license.workspace = true
+name = "aries-webidl"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+aries-v8-util = { path = "../aries-v8-util" }
+aries-webapi-declare = { path = "../aries-webapi-declare" }
+aries-webidl-callback = { path = "../aries-webidl-callback" }
+aries-webidl-derive = { path = "../aries-webidl-derive" }
+v8 = "152.2.0"
+
+[dev-dependencies]
+aries-v8-test-util = { path = "../aries-v8-test-util" }
+
+[lints]
+workspace = true

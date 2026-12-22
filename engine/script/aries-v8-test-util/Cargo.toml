@@ -1,0 +1,15 @@
+[package]
+license.workspace = true
+name = "aries-v8-test-util"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+aries-v8-init = { path = "../aries-v8-init" }
+v8 = "152.2.0"
+
+[dev-dependencies]
+serde_json = "1"
+
+[lints]
+workspace = true

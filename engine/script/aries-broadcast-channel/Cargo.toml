@@ -1,0 +1,16 @@
+[package]
+license.workspace = true
+name = "aries-broadcast-channel"
+version = "0.1.0"
+edition = "2024"
+description = "Renderer-neutral BroadcastChannel routing service for Aries"
+
+[dependencies]
+aries-storage-key = { path = "../../storage/aries-storage-key" }
+parking_lot = "0.12"
+
+[dev-dependencies]
+url = "2.5.7"
+
+[lints]
+workspace = true

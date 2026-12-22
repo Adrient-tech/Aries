@@ -1,0 +1,17 @@
+[package]
+license.workspace = true
+name = "aries-protocol-webdriver-bidi"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+base64 = "0.22"
+bytes = "1"
+icu_locale_core = { version = "2.3", default-features = false, features = ["alloc"] }
+aries-header-field = { path = "../../engine/net/aries-header-field" }
+aries-protocol = { path = "../aries-protocol" }
+serde_json = "1.0.145"
+url = "2.5.7"
+
+[lints]
+workspace = true

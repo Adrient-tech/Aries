@@ -1,0 +1,51 @@
+[package]
+name = "aries-protocol-server"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+
+[features]
+ace-protocol = ["aries-protocol/ace-protocol"]
+
+[dependencies]
+aries-inspector-json = { path = "../aries-inspector-json" }
+anyhow = "1.0.100"
+axum = { version = "0.8.6", features = ["ws"] }
+base64 = "0.22"
+flate2 = "1.1.9"
+futures-util = "0.3.31"
+aries-bounded-json = { path = "../../engine/core/aries-bounded-json" }
+aries-cookie-jar = { path = "../../engine/net/aries-cookie-jar" }
+aries-core = { path = "../../engine/core/aries-core" }
+aries-fetch = { path = "../../engine/net/aries-fetch" }
+aries-html-input-type = { path = "../../engine/dom/aries-html-input-type" }
+aries-protocol = { path = "../aries-protocol" }
+aries-protocol-cdp = { path = "../aries-protocol-cdp" }
+aries-protocol-cdp-defs = { path = "../aries-protocol-cdp-defs" }
+aries-protocol-webdriver-bidi = { path = "../aries-protocol-webdriver-bidi" }
+aries-protocol-webdriver-classic = { path = "../aries-protocol-webdriver-classic" }
+aries-trace = { path = "../../engine/core/aries-trace" }
+parking_lot = "0.12"
+percent-encoding = "2.3"
+# Share the Rand version used by Axum's WebSocket stack.
+rand = "0.9.5"
+serde_json = "1.0.145"
+socket2 = { version = "0.6.3", features = ["all"] }
+thiserror = "2.0.17"
+tokio = { version = "1.53.3", features = ["io-std", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync"] }
+tracing = "0.1.41"
+tower = { version = "0.5.2", default-features = false, features = ["util"] }
+url = "2.5.7"
+uuid = { version = "1.23.1", default-features = false, features = ["v4"] }
+
+[dev-dependencies]
+aries-browser-profile = { path = "../../engine/storage/aries-browser-profile" }
+aries-protocol = { path = "../aries-protocol", features = ["test-support"] }
+aries-test-support = { path = "../../tools/aries-test-support" }
+png = "0.18"
+time = "0.3"
+tokio = { version = "1.53.3", features = ["test-util"] }
+tokio-tungstenite = "0.28.0"
+
+[lints]
+workspace = true

@@ -1,0 +1,8 @@
+/results/
+/benchmarks/
+/logs/
+/.aries-engine/
+/.venv/
+/.pytest_cache/
+/**/*.pyc
+/**/__pycache__/

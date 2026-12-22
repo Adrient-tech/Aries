@@ -1,0 +1,914 @@
+//! Background and generic CSS image-layer projection.
+//!
+//! Sizing, positioning, repeat modes, cyclic longhands, and reverse layer
+//! order and URL-image sizing are a DOM-neutral port of
+//! `blitz-paint/src/render/background.rs` at the reference engine d788124a. URL layers refer
+//! to immutable resources and leave the execution of their tile grid to paint.
+
+use std::{fmt::Debug, hash::Hash};
+
+use style::{
+    color::AbsoluteColor,
+    properties::style_structs::{Background, SVG},
+    values::{
+        computed::{
+            BackgroundRepeat, Gradient, Image as ComputedImage, Length, LengthPercentage,
+            background::BackgroundSize,
+        },
+        generics::{image::GenericImage, length::GenericLengthPercentageOrAuto},
+        specified::{background::BackgroundRepeatKeyword, image::ImageRendering},
+    },
+};
+
+use super::{
+    PaintSpace,
+    geometry::{BoxAreas, BoxModelBox},
+    push_diagnostic_once,
+};
+use crate::{
+    LayoutBox, LayoutImageContent, LayoutImageResource, LayoutRect, LayoutSize, LayoutTransform2D,
+    PaintBlendMode, PaintBrush, PaintColor, PaintCompositeMode, PaintFragment, PaintImage,
+    PaintImageSampling, PaintPixelGrid, PaintShape, PaintSnapshot, PaintSvgImage, PaintTileAxis,
+    PaintTileGrid, PaintTileSource, PaintTiles, gradient::project_gradient,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CssImageLayerKind {
+    Background,
+    Mask,
+}
+
+impl CssImageLayerKind {
+    const fn unavailable_code(self) -> &'static str {
+        match self {
+            Self::Background => "background-image-resource-unavailable",
+            Self::Mask => "mask-image-resource-unavailable",
+        }
+    }
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Background => "background",
+            Self::Mask => "mask",
+        }
+    }
+}
+
+/// Computed values for one background or mask image layer.
+///
+/// Each longhand is a cyclic list and may have a different length from the
+/// image list. This mirrors the reference engine `ImageLayerStyles`, minus its live image
+/// resource handle.
+#[derive(Clone, Copy)]
+pub(super) struct ImageLayerStyles<'a> {
+    pub(super) image: &'a ComputedImage,
+    pub(super) position_x: &'a LengthPercentage,
+    pub(super) position_y: &'a LengthPercentage,
+    pub(super) repeat: &'a BackgroundRepeat,
+    pub(super) size: &'a BackgroundSize,
+    pub(super) clip: BoxModelBox,
+    pub(super) origin: BoxModelBox,
+}
+
+impl<'a> ImageLayerStyles<'a> {
+    fn from_background(background: &'a Background, index: usize) -> Self {
+        Self {
+            image: &background.background_image.0[index],
+            position_x: get_cyclic(&background.background_position_x.0, index),
+            position_y: get_cyclic(&background.background_position_y.0, index),
+            repeat: get_cyclic(&background.background_repeat.0, index),
+            size: get_cyclic(&background.background_size.0, index),
+            clip: (*get_cyclic(&background.background_clip.0, index)).into(),
+            origin: (*get_cyclic(&background.background_origin.0, index)).into(),
+        }
+    }
+
+    pub(super) fn from_mask(svg: &'a SVG, index: usize) -> Self {
+        Self {
+            image: &svg.mask_image.0[index],
+            position_x: get_cyclic(&svg.mask_position_x.0, index),
+            position_y: get_cyclic(&svg.mask_position_y.0, index),
+            repeat: get_cyclic(&svg.mask_repeat.0, index),
+            size: get_cyclic(&svg.mask_size.0, index),
+            clip: (*get_cyclic(&svg.mask_clip.0, index)).into(),
+            origin: (*get_cyclic(&svg.mask_origin.0, index)).into(),
+        }
+    }
+}
+
+/// One paintable leaf of a computed `<image>` and its weight.
+///
+/// `image-set()` resolves to its selected candidate. `cross-fade()` expands
+/// into weighted leaves that the caller composites with `plus-lighter`, which
+/// is the weighted sum the function defines. `image(<color>)` and cross-fade
+/// colors are solid leaves.
+#[derive(Clone, Copy)]
+pub(super) enum ImageLeaf<'a> {
+    Image(&'a ComputedImage),
+    Color(&'a style::values::computed::Color),
+}
+
+pub(super) fn image_leaves<'a>(
+    image: &'a ComputedImage,
+    weight: f32,
+    out: &mut Vec<(ImageLeaf<'a>, f32)>,
+) {
+    use style::values::generics::image::GenericCrossFadeImage;
+    if out.len() >= 64 || weight <= 0.0 {
+        return;
+    }
+    match image {
+        GenericImage::ImageSet(set) => {
+            if let Some(item) = set.items.get(set.selected_index).or_else(|| set.items.first()) {
+                image_leaves(&item.image, weight, out);
+            }
+        }
+        GenericImage::Image(color) => out.push((ImageLeaf::Color(color), weight)),
+        GenericImage::CrossFade(fade) => {
+            let elements = &fade.elements;
+            let specified: f32 = elements
+                .iter()
+                .filter_map(|element| element.percent.as_ref().map(|p| p.0.clamp(0.0, 1.0)))
+                .sum();
+            let unspecified = elements
+                .iter()
+                .filter(|element| element.percent.as_ref().is_none())
+                .count();
+            let share = if unspecified > 0 {
+                (1.0 - specified).max(0.0) / unspecified as f32
+            } else {
+                0.0
+            };
+            // Percentages summing over 100% are scaled down to 100%.
+            let scale = if specified > 1.0 { 1.0 / specified } else { 1.0 };
+            for element in elements.iter() {
+                let fraction = element
+                    .percent
+                    .as_ref()
+                    .map_or(share, |p| p.0.clamp(0.0, 1.0) * scale);
+                match &element.image {
+                    GenericCrossFadeImage::Image(inner) => {
+                        image_leaves(inner, weight * fraction, out)
+                    }
+                    GenericCrossFadeImage::Color(color) => {
+                        out.push((ImageLeaf::Color(color), weight * fraction))
+                    }
+                }
+            }
+        }
+        other => out.push((ImageLeaf::Image(other), weight)),
+    }
+}
+
+/// Opens the weighted-sum group for a layer with several image leaves and
+/// returns whether one was opened.
+pub(super) fn begin_image_leaves(
+    leaves: &[(ImageLeaf<'_>, f32)],
+    clip: PaintShape,
+    transform: LayoutTransform2D,
+    snapshot: &mut PaintSnapshot,
+) -> bool {
+    let weighted = !(leaves.len() == 1 && leaves[0].1 >= 1.0);
+    if weighted {
+        snapshot.push_fragment(PaintFragment::PushLayer {
+            opacity: 1.0,
+            blend_mode: PaintBlendMode::Normal,
+            composite: PaintCompositeMode::SrcOver,
+            clip,
+            transform,
+            filter: None,
+        });
+    }
+    weighted
+}
+
+/// Opens one weighted leaf inside a group from `begin_image_leaves`.
+pub(super) fn begin_image_leaf(
+    weighted: bool,
+    weight: f32,
+    clip: PaintShape,
+    transform: LayoutTransform2D,
+    snapshot: &mut PaintSnapshot,
+) {
+    if weighted {
+        snapshot.push_fragment(PaintFragment::PushLayer {
+            opacity: weight.min(1.0),
+            blend_mode: PaintBlendMode::PlusLighter,
+            composite: PaintCompositeMode::SrcOver,
+            clip,
+            transform,
+            filter: None,
+        });
+    }
+}
+
+/// Paints a solid leaf over `clip`.
+pub(super) fn paint_color_leaf(
+    color: &style::values::computed::Color,
+    current_color: &AbsoluteColor,
+    clip: PaintShape,
+    transform: LayoutTransform2D,
+    snapshot: &mut PaintSnapshot,
+) {
+    let color = crate::style::absolute_paint_color(color.resolve_to_absolute(current_color));
+    snapshot.push_fragment(PaintFragment::Fill {
+        shape: clip,
+        brush: PaintBrush::Solid(color),
+        transform,
+        fill_rule: crate::PaintFillRule::NonZero,
+    });
+}
+
+pub(super) fn project_background_color<N>(
+    layout_box: &LayoutBox<N>,
+    areas: BoxAreas,
+    paint_space: PaintSpace,
+    color: PaintColor,
+    snapshot: &mut PaintSnapshot,
+    text_clip_mask: &mut impl FnMut(&mut PaintSnapshot),
+) where
+    N: Copy + Debug + Eq + Hash,
+{
+    if color.alpha <= 0.0 {
+        return;
+    }
+    let clip = layout_box
+        .style
+        .aries_style_computed_values()
+        .and_then(|computed| computed.get_background().background_clip.0.last().copied())
+        .map(BoxModelBox::from)
+        .unwrap_or(BoxModelBox::Border);
+    diagnose_background_clip_fallback(layout_box, clip, snapshot);
+    let clips_to_text = clip == BoxModelBox::Text;
+    let clip = areas.shape(if clips_to_text {
+        BoxModelBox::Border
+    } else {
+        clip
+    });
+    let Some(shape) = paint_space.pixel_snapped_box_shape(clip, snapshot.pixel_grid()) else {
+        return;
+    };
+    let transform = paint_space.property_transform();
+    let text_clip = clips_to_text.then(|| {
+        begin_background_text_clip_layer(&shape, transform, snapshot);
+        shape.clone()
+    });
+    snapshot.push_fragment(PaintFragment::Fill {
+        fill_rule: crate::PaintFillRule::NonZero,
+        shape,
+        brush: PaintBrush::Solid(color),
+        transform,
+    });
+    if let Some(clip) = text_clip {
+        finish_background_text_clip_layer(clip, transform, snapshot, text_clip_mask);
+    }
+}
+
+pub(super) fn project_background_layers<N>(
+    layout_box: &LayoutBox<N>,
+    areas: BoxAreas,
+    canvas_positioning_rect: Option<LayoutRect>,
+    paint_space: PaintSpace,
+    css_images: &crate::source::CssImageLookup<'_>,
+    snapshot: &mut PaintSnapshot,
+    text_clip_mask: &mut impl FnMut(&mut PaintSnapshot),
+) where
+    N: Copy + Debug + Eq + Hash,
+{
+    let clip_transform = paint_space.property_transform();
+    let grid = snapshot.pixel_grid();
+    let Some(computed) = layout_box.style.aries_style_computed_values() else {
+        return;
+    };
+    let background = computed.get_background();
+    let layer_count = background.background_image.0.len();
+    if layer_count == 0 {
+        return;
+    }
+    let current_color = computed.clone_color();
+
+    for layer_index in (0..layer_count).rev() {
+        let layer = ImageLayerStyles::from_background(background, layer_index);
+        let positioning = canvas_positioning_rect.unwrap_or_else(|| areas.rect(layer.origin));
+        let mut leaves = Vec::new();
+        image_leaves(layer.image, 1.0, &mut leaves);
+        let group_clip = paint_space.pixel_snapped_box_clip(areas.shape(layer.clip), grid);
+        let weighted = begin_image_leaves(&leaves, group_clip.clone(), clip_transform, snapshot);
+        for (leaf, weight) in leaves {
+            begin_image_leaf(weighted, weight, group_clip.clone(), clip_transform, snapshot);
+            let mut leaf_layer = layer;
+            'leaf: {
+                match leaf {
+                    ImageLeaf::Color(color) => {
+                        paint_color_leaf(
+                            color,
+                            &current_color,
+                            group_clip.clone(),
+                            clip_transform,
+                            snapshot,
+                        );
+                        break 'leaf;
+                    }
+                    ImageLeaf::Image(image) => leaf_layer.image = image,
+                }
+                match leaf_layer.image {
+                    GenericImage::None => break 'leaf,
+                    GenericImage::Gradient(gradient) => {
+                        let clips_to_text = layer.clip == BoxModelBox::Text;
+                        if !clips_to_text {
+                            diagnose_background_clip_fallback(layout_box, layer.clip, snapshot);
+                        }
+                        let clip_shape = areas.shape(if clips_to_text {
+                            BoxModelBox::Border
+                        } else {
+                            layer.clip
+                        });
+                        let Some(clip_shape) = paint_space.pixel_snapped_box_shape(clip_shape, grid) else {
+                            break 'leaf;
+                        };
+                        let Some(tiles) = gradient_tiles(
+                            gradient,
+                            &current_color,
+                            positioning,
+                            clip_shape.bounds(),
+                            &leaf_layer,
+                            paint_space,
+                            grid,
+                        ) else {
+                            break 'leaf;
+                        };
+                        let text_clip_shape = if clips_to_text {
+                            begin_background_text_clip_layer(&clip_shape, clip_transform, snapshot);
+                            Some(clip_shape)
+                        } else {
+                            snapshot.push_fragment(PaintFragment::PushClip {
+                                shape: clip_shape,
+                                transform: clip_transform,
+                            });
+                            None
+                        };
+                        snapshot.push_fragment(PaintFragment::Tiles(Box::new(tiles)));
+                        if let Some(shape) = text_clip_shape {
+                            finish_background_text_clip_layer(
+                                shape,
+                                clip_transform,
+                                snapshot,
+                                text_clip_mask,
+                            );
+                        } else {
+                            snapshot.push_fragment(PaintFragment::PopLayer);
+                        }
+                    }
+                    GenericImage::Url(_) => {
+                        let clip = paint_space.pixel_snapped_box_clip(areas.shape(layer.clip), grid);
+                        let resource = crate::source::css_image_url(leaf_layer.image)
+                            .map_or_else(crate::LayoutCssImageState::default, css_images);
+                        project_url_image_layer(
+                            layout_box,
+                            &leaf_layer,
+                            resource.ready(),
+                            positioning,
+                            clip,
+                            paint_space,
+                            snapshot,
+                            CssImageLayerKind::Background,
+                        );
+                    }
+                    GenericImage::PaintWorklet(worklet) => {
+                        let clip = paint_space.pixel_snapped_box_clip(areas.shape(layer.clip), grid);
+                        project_paint_worklet_layer(
+                            layout_box,
+                            &leaf_layer,
+                            worklet,
+                            positioning,
+                            clip,
+                            paint_space,
+                            snapshot,
+                            CssImageLayerKind::Background,
+                        );
+                    }
+                    // `image_leaves` expands image-set(), image() and cross-fade();
+                    // computed values never hold light-dark() images.
+                    GenericImage::LightDark(_)
+                    | GenericImage::CrossFade(_)
+                    | GenericImage::Image(_)
+                    | GenericImage::ImageSet(_) => {
+                        push_diagnostic_once(
+                            snapshot,
+                            "background-image-type-unsupported",
+                            format!(
+                                "{} uses an unsupported computed background image type",
+                                layout_box.source_label
+                            ),
+                        );
+                    }
+                }
+            }
+            if weighted {
+                snapshot.push_fragment(PaintFragment::PopLayer);
+            }
+        }
+        if weighted {
+            snapshot.push_fragment(PaintFragment::PopLayer);
+        }
+    }
+}
+
+/// Begins the isolated background buffer used by the reference engine
+/// `PaintFillLayerTextFillBox` algorithm.
+fn begin_background_text_clip_layer(
+    clip: &PaintShape,
+    transform: LayoutTransform2D,
+    snapshot: &mut PaintSnapshot,
+) {
+    snapshot.push_fragment(PaintFragment::PushLayer {
+        opacity: 1.0,
+        blend_mode: PaintBlendMode::Normal,
+        composite: PaintCompositeMode::SrcOver,
+        clip: clip.clone(),
+        transform,
+        filter: None,
+    });
+}
+
+/// Applies opaque glyph ink to the isolated background with `DestIn` and
+/// closes both layers. The text projection deliberately ignores foreground
+/// fill color and shadows; only glyph/decorations alpha contributes.
+fn finish_background_text_clip_layer(
+    clip: PaintShape,
+    transform: LayoutTransform2D,
+    snapshot: &mut PaintSnapshot,
+    text_clip_mask: &mut impl FnMut(&mut PaintSnapshot),
+) {
+    snapshot.push_fragment(PaintFragment::PushLayer {
+        opacity: 1.0,
+        blend_mode: PaintBlendMode::Normal,
+        composite: PaintCompositeMode::DestIn,
+        clip,
+        transform,
+        filter: None,
+    });
+    text_clip_mask(snapshot);
+    snapshot.push_fragment(PaintFragment::PopLayer); // DestIn text mask
+    snapshot.push_fragment(PaintFragment::PopLayer); // isolated background
+}
+
+pub(super) fn gradient_tiles(
+    gradient: &Gradient,
+    current_color: &AbsoluteColor,
+    origin: LayoutRect,
+    clip: LayoutRect,
+    layer: &ImageLayerStyles<'_>,
+    paint_space: PaintSpace,
+    pixel_grid: PaintPixelGrid,
+) -> Option<PaintTiles> {
+    if clip.width <= 0.0 || clip.height <= 0.0 {
+        return None;
+    }
+    // Gradients have no intrinsic size. Resolve the positioning area on the
+    // clip's pixel grid and keep brush coordinates relative to the box.
+    let origin = paint_space.pixel_snapped_rect(origin, pixel_grid)?;
+    let grid = background_tile_grid(
+        paint_space.local_rect(origin),
+        paint_space.local_rect(clip),
+        layer,
+        BackgroundSizeComputeMode::Auto,
+    )?;
+    let source_rect = LayoutRect::new(0.0, 0.0, grid.x.size as f32, grid.y.size as f32);
+    let brush = project_gradient(gradient, source_rect, current_color)?;
+    let mut grid = paint_space.pre_transform_tile_grid(grid);
+    grid.coverage = clip;
+    grid.snap_tiles = false;
+    Some(PaintTiles {
+        source: PaintTileSource::Brush(brush),
+        source_rect,
+        grid,
+        transform: paint_space.property_transform(),
+    })
+}
+
+fn background_tile_grid(
+    origin: LayoutRect,
+    clip: LayoutRect,
+    layer: &ImageLayerStyles<'_>,
+    mode: BackgroundSizeComputeMode,
+) -> Option<PaintTileGrid> {
+    use BackgroundRepeatKeyword::{NoRepeat, Repeat, Round, Space};
+
+    let (position, size) =
+        compute_layer_position_and_size(layer, origin.width, origin.height, mode);
+    let width = size.width;
+    let height = size.height;
+    if !width.is_finite() || !height.is_finite() || width <= f32::EPSILON || height <= f32::EPSILON
+    {
+        return None;
+    }
+    let BackgroundRepeat(repeat_x, repeat_y) = *layer.repeat;
+
+    // A snapped clip can extend beyond the unsnapped positioning area.
+    // Count enough repeats to cover both while keeping their original phase.
+    let repeat_area = origin.union(clip);
+    let axis =
+        |repeat, tile_size: f32, position, (origin, extent), (clip, clip_extent): (f32, f32)| {
+            let (start, count, step) = match repeat {
+                Repeat | Round => {
+                    let leading_inset = origin - clip;
+                    let extension = extend(leading_inset + position, tile_size);
+                    let count = ((clip_extent + extension) / tile_size).ceil().max(1.0) as u32;
+                    (clip - extension, count, tile_size)
+                }
+                Space => {
+                    let (count, step) = compute_space_count_and_gap(extent, tile_size);
+                    (
+                        origin + if count == 1 { position } else { 0.0 },
+                        count,
+                        step,
+                    )
+                }
+                NoRepeat => (origin + position, 1, 0.0),
+            };
+            PaintTileAxis::new(
+                f64::from(start),
+                f64::from(tile_size),
+                f64::from(step),
+                count,
+            )
+        };
+    Some(PaintTileGrid {
+        x: axis(
+            repeat_x,
+            width,
+            position.x,
+            (origin.x, origin.width),
+            (repeat_area.x, repeat_area.width),
+        ),
+        y: axis(
+            repeat_y,
+            height,
+            position.y,
+            (origin.y, origin.height),
+            (repeat_area.y, repeat_area.height),
+        ),
+        coverage: clip,
+        snap_tiles: !(matches!(repeat_x, Repeat | Round) && matches!(repeat_y, Repeat | Round)),
+    })
+}
+
+/// Projects one `paint(name, args...)` layer (background or mask). The image
+/// is rendered by the paint worklet at the layer's concrete object size, then
+/// tiled like any raster image.
+/// <https://drafts.css-houdini.org/css-paint-api/#paint-function>
+pub(super) fn project_paint_worklet_layer<N>(
+    layout_box: &LayoutBox<N>,
+    layer: &ImageLayerStyles<'_>,
+    worklet: &style::values::generics::image::PaintWorklet,
+    origin: LayoutRect,
+    clip_shape: PaintShape,
+    paint_space: PaintSpace,
+    snapshot: &mut PaintSnapshot,
+    kind: CssImageLayerKind,
+) where
+    N: Copy + Debug + Eq + Hash,
+{
+    let Some(computed) = layout_box.style.aries_style_computed_values() else {
+        return;
+    };
+    // `paint()` has no intrinsic size, so the concrete object size is the
+    // layer's tile size under `background-size: auto` rules.
+    let (_, size) = compute_layer_position_and_size(
+        layer,
+        origin.width,
+        origin.height,
+        BackgroundSizeComputeMode::Auto,
+    );
+    let device_scale = (1.0 / snapshot.pixel_grid().pixel_size()) as f32;
+    let state = crate::css_worklet::paint_image_state(
+        computed,
+        worklet,
+        size.width,
+        size.height,
+        device_scale,
+    );
+    project_url_image_layer(
+        layout_box,
+        layer,
+        state.ready(),
+        origin,
+        clip_shape,
+        paint_space,
+        snapshot,
+        kind,
+    );
+}
+
+pub(super) fn project_url_image_layer<N>(
+    layout_box: &LayoutBox<N>,
+    layer: &ImageLayerStyles<'_>,
+    resource: Option<&LayoutImageResource>,
+    origin: LayoutRect,
+    clip_shape: PaintShape,
+    paint_space: PaintSpace,
+    snapshot: &mut PaintSnapshot,
+    kind: CssImageLayerKind,
+) where
+    N: Copy + Debug + Eq + Hash,
+{
+    let Some(resource) =
+        resource.filter(|resource| !matches!(resource.content, LayoutImageContent::SvgScene(_)))
+    else {
+        push_diagnostic_once(
+            snapshot,
+            kind.unavailable_code(),
+            format!(
+                "{} uses a pending, failed, or unsupported {} URL image",
+                layout_box.source_label,
+                kind.label()
+            ),
+        );
+        return;
+    };
+    let clip = clip_shape.bounds();
+    if origin.width <= 0.0 || origin.height <= 0.0 || clip.width <= 0.0 || clip.height <= 0.0 {
+        return;
+    }
+    let Some((object_width, object_height)) = css_image_concrete_object_size(resource, origin)
+    else {
+        return;
+    };
+    let mode = BackgroundSizeComputeMode::Size(object_width, object_height);
+    let Some(mut grid) = background_tile_grid(origin, paint_space.local_rect(clip), layer, mode)
+    else {
+        return;
+    };
+    // SVG draws individual clipped tiles. A continuous raster pattern keeps
+    // its fractional tile size and phase for both backgrounds and masks.
+    grid.snap_tiles |= matches!(resource.content, LayoutImageContent::SvgSource(_));
+    let mut grid = paint_space.pre_transform_tile_grid(grid);
+    grid.coverage = clip;
+    let transform = paint_space.property_transform();
+    let single_tile = (grid.snap_tiles && grid.x.count == 1 && grid.y.count == 1).then(|| {
+        LayoutRect::new(
+            grid.x.start as f32,
+            grid.y.start as f32,
+            grid.x.size as f32,
+            grid.y.size as f32,
+        )
+    });
+
+    if kind == CssImageLayerKind::Background {
+        snapshot.push_fragment(PaintFragment::PushClip {
+            shape: clip_shape,
+            transform,
+        });
+    }
+    if let LayoutImageContent::Raster(pixels) = &resource.content {
+        let source_rect = LayoutRect::new(0.0, 0.0, pixels.width as f32, pixels.height as f32);
+        let image = snapshot.add_image(pixels.clone());
+        let sampling = layout_box.style.aries_style_computed_values().map_or(
+            PaintImageSampling::Linear,
+            |computed| match computed.clone_image_rendering() {
+                ImageRendering::Auto => PaintImageSampling::Linear,
+                ImageRendering::CrispEdges | ImageRendering::Pixelated => {
+                    PaintImageSampling::Nearest
+                }
+            },
+        );
+        if let Some(destination) = single_tile {
+            snapshot.push_fragment(PaintFragment::Image(PaintImage {
+                image,
+                destination,
+                sampling,
+                transform,
+            }));
+        } else {
+            snapshot.push_fragment(PaintFragment::Tiles(Box::new(PaintTiles {
+                source: PaintTileSource::Image(image, sampling),
+                source_rect,
+                grid,
+                transform,
+            })));
+        }
+    } else if let LayoutImageContent::SvgSource(svg) = &resource.content
+        && let Some(scene) = svg.layout(LayoutSize::new(grid.x.size as f32, grid.y.size as f32))
+    {
+        let image = snapshot.add_svg_image(scene);
+        if let Some(destination) = single_tile {
+            snapshot.push_fragment(PaintFragment::SvgImage(PaintSvgImage {
+                image,
+                destination,
+                transform,
+            }));
+        } else {
+            snapshot.push_fragment(PaintFragment::Tiles(Box::new(PaintTiles {
+                source: PaintTileSource::Svg(
+                    image,
+                    LayoutSize::new(grid.x.size as f32, grid.y.size as f32),
+                ),
+                source_rect: LayoutRect::new(0.0, 0.0, grid.x.size as f32, grid.y.size as f32),
+                grid,
+                transform,
+            })));
+        }
+    }
+    if kind == CssImageLayerKind::Background {
+        snapshot.push_fragment(PaintFragment::PopLayer);
+    }
+}
+
+pub(super) fn css_image_concrete_object_size(
+    resource: &LayoutImageResource,
+    default_object: LayoutRect,
+) -> Option<(f32, f32)> {
+    let (width, height) = if let LayoutImageContent::SvgSource(svg) = &resource.content {
+        let metadata = svg.metadata();
+        match (
+            metadata.intrinsic_width,
+            metadata.intrinsic_height,
+            metadata.intrinsic_ratio,
+        ) {
+            (Some(width), Some(height), _) => (width, height),
+            (Some(width), None, Some(ratio)) => (width, width / ratio),
+            (None, Some(height), Some(ratio)) => (height * ratio, height),
+            (Some(width), None, None) => (width, default_object.height),
+            (None, Some(height), None) => (default_object.width, height),
+            (None, None, Some(ratio)) => {
+                let width = default_object.width.min(default_object.height * ratio);
+                (width, width / ratio)
+            }
+            (None, None, None) => (default_object.width, default_object.height),
+        }
+    } else {
+        (resource.intrinsic_width, resource.intrinsic_height)
+    };
+    (width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0)
+        .then_some((width, height))
+}
+
+fn compute_layer_position_and_size(
+    layer: &ImageLayerStyles<'_>,
+    container_width: f32,
+    container_height: f32,
+    mode: BackgroundSizeComputeMode,
+) -> (crate::LayoutPoint, taffy::Size<f32>) {
+    use BackgroundRepeatKeyword::Round;
+
+    let mut size = compute_layer_size(layer, container_width, container_height, mode);
+    let position = compute_layer_position(
+        layer,
+        container_width - size.width,
+        container_height - size.height,
+    );
+    let BackgroundRepeat(repeat_x, repeat_y) = *layer.repeat;
+    if !size.width.is_finite()
+        || !size.height.is_finite()
+        || size.width <= f32::EPSILON
+        || size.height <= f32::EPSILON
+    {
+        return (position, size);
+    }
+    if repeat_x == Round {
+        let count = (container_width / size.width).round().max(1.0);
+        size.width = container_width / count;
+    }
+    if repeat_y == Round {
+        let count = (container_height / size.height).round().max(1.0);
+        size.height = container_height / count;
+    }
+    (position, size)
+}
+
+fn compute_layer_position(
+    layer: &ImageLayerStyles<'_>,
+    remaining_width: f32,
+    remaining_height: f32,
+) -> crate::LayoutPoint {
+    crate::LayoutPoint::new(
+        layer.position_x.resolve(Length::new(remaining_width)).px(),
+        layer.position_y.resolve(Length::new(remaining_height)).px(),
+    )
+}
+
+fn compute_layer_size(
+    layer: &ImageLayerStyles<'_>,
+    container_width: f32,
+    container_height: f32,
+    mode: BackgroundSizeComputeMode,
+) -> taffy::Size<f32> {
+    let (width, height) = match layer.size {
+        BackgroundSize::ExplicitSize { width, height } => {
+            let width = width.map(|value| value.0.resolve(Length::new(container_width)));
+            let height = height.map(|value| value.0.resolve(Length::new(container_height)));
+            match (width, height) {
+                (
+                    GenericLengthPercentageOrAuto::LengthPercentage(width),
+                    GenericLengthPercentageOrAuto::LengthPercentage(height),
+                ) => (width.px(), height.px()),
+                (
+                    GenericLengthPercentageOrAuto::LengthPercentage(width),
+                    GenericLengthPercentageOrAuto::Auto,
+                ) => {
+                    let width = width.px();
+                    let height = match mode {
+                        BackgroundSizeComputeMode::Auto => container_height,
+                        BackgroundSizeComputeMode::Size(intrinsic_width, intrinsic_height) => {
+                            intrinsic_height / intrinsic_width * width
+                        }
+                    };
+                    (width, height)
+                }
+                (
+                    GenericLengthPercentageOrAuto::Auto,
+                    GenericLengthPercentageOrAuto::LengthPercentage(height),
+                ) => {
+                    let height = height.px();
+                    let width = match mode {
+                        BackgroundSizeComputeMode::Auto => container_width,
+                        BackgroundSizeComputeMode::Size(intrinsic_width, intrinsic_height) => {
+                            intrinsic_width / intrinsic_height * height
+                        }
+                    };
+                    (width, height)
+                }
+                (GenericLengthPercentageOrAuto::Auto, GenericLengthPercentageOrAuto::Auto) => {
+                    match mode {
+                        BackgroundSizeComputeMode::Auto => (container_width, container_height),
+                        BackgroundSizeComputeMode::Size(width, height) => (width, height),
+                    }
+                }
+            }
+        }
+        BackgroundSize::Cover => match mode {
+            BackgroundSizeComputeMode::Auto => (container_width, container_height),
+            BackgroundSizeComputeMode::Size(intrinsic_width, intrinsic_height) => {
+                let ratio =
+                    (container_width / intrinsic_width).max(container_height / intrinsic_height);
+                (intrinsic_width * ratio, intrinsic_height * ratio)
+            }
+        },
+        BackgroundSize::Contain => match mode {
+            BackgroundSizeComputeMode::Auto => (container_width, container_height),
+            BackgroundSizeComputeMode::Size(intrinsic_width, intrinsic_height) => {
+                let ratio =
+                    (container_width / intrinsic_width).min(container_height / intrinsic_height);
+                (intrinsic_width * ratio, intrinsic_height * ratio)
+            }
+        },
+    };
+    taffy::Size { width, height }
+}
+
+#[derive(Clone, Copy)]
+enum BackgroundSizeComputeMode {
+    Auto,
+    Size(f32, f32),
+}
+
+fn compute_space_count_and_gap(container_size: f32, tile_size: f32) -> (u32, f32) {
+    let modulo = container_size % tile_size;
+    let count = (((container_size - modulo) / tile_size) as u32).max(1);
+    let gap = if count > 1 {
+        modulo / (count - 1) as f32
+    } else {
+        0.0
+    } + tile_size;
+    (count, gap)
+}
+
+fn extend(offset: f32, length: f32) -> f32 {
+    let extension = offset % length;
+    if extension > 0.0 {
+        length - extension
+    } else {
+        -extension
+    }
+}
+
+pub(super) fn get_cyclic<T>(values: &[T], index: usize) -> &T {
+    &values[index % values.len()]
+}
+
+fn diagnose_background_clip_fallback<N>(
+    layout_box: &LayoutBox<N>,
+    clip: BoxModelBox,
+    snapshot: &mut PaintSnapshot,
+) where
+    N: Copy + Debug + Eq + Hash,
+{
+    let (code, requested, fallback) = match clip {
+        BoxModelBox::Text => return,
+        BoxModelBox::BorderArea => (
+            "background-clip-border-area-fallback",
+            "border-area",
+            "border-box",
+        ),
+        BoxModelBox::Border | BoxModelBox::Padding | BoxModelBox::Content => return,
+    };
+    push_diagnostic_once(
+        snapshot,
+        code,
+        format!(
+            "{} requests background-clip:{requested}; software paint currently clips to {fallback}",
+            layout_box.source_label
+        ),
+    );
+}

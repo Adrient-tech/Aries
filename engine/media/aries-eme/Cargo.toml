@@ -1,0 +1,16 @@
+[package]
+license.workspace = true
+name = "aries-eme"
+version = "0.1.0"
+edition = "2024"
+description = "Encrypted Media Extensions core: the CDM interface, the open Clear Key CDM and Common Encryption decryption of fragmented MP4"
+
+[dependencies]
+base64 = "0.22"
+# Same AWS-LC backed openssl as aries-crypto and aries-webcrypto.
+openssl = { version = "0.10.80", features = ["aws-lc"] }
+parking_lot = "0.12"
+serde_json = "1"
+
+[lints]
+workspace = true

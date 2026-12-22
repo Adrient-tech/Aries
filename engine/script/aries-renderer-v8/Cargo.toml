@@ -1,0 +1,189 @@
+[package]
+license.workspace = true
+name = "aries-renderer-v8"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+default = ["devtools"]
+devtools = ["aries-command-types/devtools", "dep:aries-protocol-cdp"]
+media-ext = ["dep:aries-video", "aries-video?/media-ext", "aries-webapi/media-ext"]
+linux-audio = ["media-ext", "aries-video?/linux-audio", "mpris"]
+# Media Session over MPRIS (D-Bus) through aries-video.
+mpris = ["media-ext", "aries-video?/mpris"]
+# decodeAudioData through the FFmpeg decoder in aries-video. Needs
+# `aries_video::decode_audio_file` (see the Web Audio task report).
+webaudio-ffmpeg-decode = ["media-ext"]
+# Desktop viewport streaming and native editing use the existing input dispatch.
+aries = ["devtools", "aries-layout/aries"]
+# Native ACE page tasks for embedders. Public browser builds leave this disabled.
+ace-protocol = ["devtools"]
+# Diagnostic-only page-created global snapshots. Core integration tests enable
+# this through a dev-dependency; normal browser builds leave it compiled out.
+test-support = []
+# Test-harness only. Enables non-standard WPT WebDriver globals
+# (`window.webdriver` / `window.WebDriver`) used by imported WPT tests.
+# Keep disabled for normal browser builds so page scripts do not see this test surface.
+wpt-extensions = []
+
+[target.'cfg(all(any(target_os = "linux", target_os = "macos"), target_pointer_width = "64"))'.dependencies]
+aries-video = { path = "../../paint/aries-video", optional = true }
+
+[dependencies]
+aries-command-types = { path = "../../core/aries-types/aries-command-types", default-features = false }
+aries-inspector-json = { path = "../../../agent/aries-inspector-json" }
+aries-fetch-types = { path = "../../core/aries-types/aries-fetch-types" }
+anyhow = "1.0.100"
+thiserror = "2.0.17"
+app_units = "0.7.8"
+base64 = "0.22"
+bytes = "1"
+crossbeam-channel = "0.5.15"
+cssparser = "0.38"
+data-url = "0.3.2"
+dom = { package = "aries_style_dom", path = "../../../vendor/aries-style/aries_style_dom" }
+encoding_rs = "0.8"
+euclid = "0.22"
+kurbo = "0.13.1"
+futures-util = "0.3.31"
+precomputed-hash = "0.1"
+read-fonts = "0.41.0"
+percent-encoding = "2.3"
+selectors = "0.41"
+aries_style = { workspace = true }
+aries-action-window = { path = "../../../agent/aries-action-window" }
+aries-input = { path = "../../../agent/aries-input" }
+aries-broadcast-channel = { path = "../aries-broadcast-channel" }
+aries-browser-profile = { path = "../../storage/aries-browser-profile" }
+aries-content-type = { path = "../../net/aries-content-type" }
+aries-crypto = { path = "../../net/aries-crypto" }
+aries-csp = { path = "../../net/aries-csp" }
+aries-css-parse = { path = "../../style/aries-css-parse" }
+aries-dom = { path = "../../dom/aries-dom" }
+aries-disk-pool = { path = "../../core/aries-disk-pool" }
+aries-parser = { path = "../../dom/aries-parser" }
+aries-page-types = { path = "../../core/aries-types/aries-page-types" }
+aries-parkable-image = { path = "../../paint/aries-parkable-image" }
+aries-protocol-cdp = { path = "../../../agent/aries-protocol-cdp", optional = true }
+aries-protocol-cdp-defs = { path = "../../../agent/aries-protocol-cdp-defs" }
+aries-selector = { path = "../../dom/aries-selector" }
+aries-shared-worker = { path = "../aries-shared-worker" }
+aries-storage-service = { path = "../../storage/aries-storage-service" }
+aries-cookie-jar = { path = "../../net/aries-cookie-jar" }
+aries-canvas = { path = "../../paint/aries-canvas" }
+aries-encoding = { path = "../../dom/aries-encoding" }
+aries-encoding-detector = { path = "../../dom/aries-encoding-detector" }
+aries-fetch = { path = "../../net/aries-fetch" }
+aries-file-api = { path = "../aries-file-api" }
+aries-geometry = { path = "../../core/aries-geometry" }
+aries-http-cache = { path = "../../net/aries-http-cache" }
+aries-html2md = { path = "../../dom/aries-html2md" }
+aries-image = { path = "../../paint/aries-image" }
+aries-import-map = { path = "../aries-import-map" }
+aries-indexeddb = { path = "../../storage/aries-indexeddb" }
+aries-local-executor = { path = "../../core/aries-local-executor" }
+aries-layout = { path = "../../layout/aries-layout" }
+aries-message-port = { path = "../aries-message-port" }
+aries-multipart = { path = "../../net/aries-multipart" }
+aries-module-script-tree = { path = "../aries-module-script-tree" }
+aries-module-syntax = { path = "../aries-module-syntax" }
+aries-owner-queue = { path = "../../core/aries-owner-queue" }
+aries-paint = { path = "../../paint/aries-paint" }
+aries-script = { path = "../aries-script" }
+aries-site = { path = "../../net/aries-site" }
+aries-session-history = { path = "../../storage/aries-session-history" }
+aries-history = { path = "../../storage/aries-history" }
+aries-stylesheet-blocking = { path = "../../style/aries-stylesheet-blocking" }
+aries-sqlite = { path = "../../storage/aries-sqlite" }
+aries-web-storage = { path = "../../storage/aries-web-storage" }
+aries-storage-key = { path = "../../storage/aries-storage-key" }
+aries-streams = { path = "../aries-streams" }
+aries-structured-clone = { path = "../aries-structured-clone" }
+aries-svg = { path = "../../paint/aries-svg" }
+aries-svg-dom = { path = "../../dom/aries-svg-dom" }
+aries-time = { path = "../../core/aries-time" }
+aries-trace = { path = "../../core/aries-trace" }
+aries-url = { path = "../../net/aries-url" }
+aries-url-policy = { path = "../../net/aries-url-policy" }
+aries-v8-init = { path = "../aries-v8-init" }
+aries-v8-platform = { path = "../aries-v8-platform" }
+aries-v8-util = { path = "../aries-v8-util" }
+aries-web-errors = { path = "../aries-web-errors" }
+aries-web-mime = { path = "../../net/aries-web-mime" }
+aries-content-blocker = { path = "../../net/aries-content-blocker" }
+aries-webcrypto = { path = "../aries-webcrypto" }
+aries-webapi = { path = "../aries-webapi" }
+aries-webapi-declare = { path = "../aries-webapi-declare" }
+aries-webgl = { path = "../aries-webgl" }
+aries-webaudio = { path = "../aries-webaudio" }
+aries-desktop-bridge = { path = "../../platform/aries-desktop-bridge" }
+aries-devices = { path = "../../platform/aries-devices" }
+aries-eme = { path = "../../media/aries-eme" }
+aries-fs-observer = { path = "../../storage/aries-fs-observer" }
+aries-gpu-layer = { path = "../aries-gpu-layer" }
+aries-webtransport = { path = "../../net/aries-webtransport" }
+aries-webgpu = { path = "../aries-webgpu" }
+aries-webidl = { path = "../aries-webidl" }
+aries-webidl-callback = { path = "../aries-webidl-callback" }
+aries-webmcp = { path = "../../../agent/aries-webmcp" }
+aries-window-features = { path = "../../core/aries-window-features" }
+aries-websocket = { path = "../../net/aries-websocket" }
+aries-capture = { path = "../../media/aries-capture" }
+aries-webrtc = { path = "../../media/aries-webrtc" }
+aries-xpath = { path = "../../dom/aries-xpath" }
+curl = { version = "0.4.51", default-features = false, features = ["brotli", "http2", "poll_7_68_0", "ssl", "static-curl"] }
+http = "1"
+httpdate = "1.0.3"
+html5ever = "0.40"
+hashlink = "0.12.2"
+indexmap = "2.14.2"
+parking_lot = "0.12"
+fastrand = "2.3.0"
+markup5ever = "0.40"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = { version = "1.0.145", features = ["raw_value"] }
+serde_v8 = "=0.320.0"
+slotmap = "1.1.1"
+smallvec = "1.15.1"
+strum = { version = "0.28.0", features = ["derive"] }
+# Tokio >=1.53 releases a dropped mpsc receiver's waker even while context-wide
+# senders remain (tokio-rs/tokio#8095). Older versions retain stopped renderer
+# I/O drivers and leak an eventpoll/eventfd pair per closed target on Linux.
+tokio = { version = "1.53.1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tracing = "0.1.41"
+url = "2.5.7"
+urlpattern = { git = "https://github.com/lexmount/rust-urlpattern", rev = "0cb2793ad3e6bc809fb3a2ff16075d6393dca056" }
+idna = "1.0"
+uuid = { version = "1.23.1", default-features = false }
+v_xmlescape = { git = "https://github.com/lexmount/v_escape", rev = "d30e780f4d498ffae80e836bc046501f6dfde47a", default-features = false, features = ["std", "string"] }
+widestring = "1.2.1"
+style_traits = { package = "aries_style_traits", path = "../../../vendor/aries-style/style_traits" }
+xmlparser = "0.13.6"
+typed-num = { version = "0.3.0", default-features = false, features = ["serde"] }
+wasm_dep_analyzer = { path = "../../../vendor/wasm_dep_analyzer" }
+
+# rusty_v8 publishes pointer-compressed archives for these targets. Those
+# archives also provide the process-wide PartitionAlloc allocator shim.
+[target.'cfg(any(all(target_os = "linux", target_env = "gnu", target_arch = "x86_64"), all(target_os = "macos", any(target_arch = "x86_64", target_arch = "aarch64"))))'.dependencies]
+v8 = { version = "152.2.0", features = ["v8_enable_pointer_compression"] }
+
+# Keep the upstream V8 configuration on targets without an official
+# pointer-compressed archive.
+[target.'cfg(not(any(all(target_os = "linux", target_env = "gnu", target_arch = "x86_64"), all(target_os = "macos", any(target_arch = "x86_64", target_arch = "aarch64")))))'.dependencies]
+v8 = "152.2.0"
+
+[dev-dependencies]
+aries-dom = { path = "../../dom/aries-dom", features = ["test-support"] }
+tempfile = "3.23.0"
+lopdf = { version = "0.45.0", default-features = false }
+fastrand = "2.3.0"
+aries-fetch = { path = "../../net/aries-fetch", features = ["test-support"] }
+aries-parser = { path = "../../dom/aries-parser", features = ["test-support"] }
+aries-page-types = { path = "../../core/aries-types/aries-page-types", features = ["test-support"] }
+aries-v8-test-util = { path = "../aries-v8-test-util" }
+aries-websocket = { path = "../../net/aries-websocket", features = ["test-support"] }
+png = "0.18"
+wuff = "0.2.9"
+
+[lints]
+workspace = true

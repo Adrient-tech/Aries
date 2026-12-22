@@ -1,0 +1,228 @@
+//! WorkerGlobalScope bindings for dedicated, shared and service workers.
+//!
+//! Initialization, runtime state and API implementations live in the child modules.
+//! This module retains the existing worker-facing exports and shared imports.
+
+use crate::web_api_interfaces;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+use std::str::FromStr;
+use std::sync::{
+    Arc, OnceLock,
+    atomic::{AtomicBool, Ordering},
+};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use crate::{
+    broadcast_channel_runtime::SharedBroadcastChannelRegistry,
+    content_security_policy::ContentSecurityPolicyReportingEndpoints,
+    message_port_runtime::SharedMessagePortRegistry,
+    runtime::{ServiceWorkerRegistrationId, ServiceWorkerVersionId},
+    service_worker_runtime::ServiceWorkerRequestDestination,
+    worker::WorkerGlobalKind,
+};
+use anyhow::{Result, anyhow};
+use http::HeaderName;
+use aries_cookie_jar::StoredCookieSetReport;
+use aries_fetch::{
+    BrowserRequestMetadata, FetchCancelHandle, Request, RequestCredentialsMode, RequestMode,
+    RequestRedirectMode, Response, ResponseBody, ResponseHead,
+    should_request_be_blocked_due_to_bad_port,
+};
+use aries_storage_key::AriesStorageKey;
+use aries_webapi_declare::{WebApiFunctionTemplate, WebApiObject};
+use aries_websocket::{
+    ConnectOptions as WebSocketConnectOptions, ConnectionHandle as WebSocketConnectionHandle,
+    Event as WebSocketEvent, spawn_connection, spawn_failed_connection, websocket_cookie_url,
+};
+use tokio::sync::mpsc;
+use url::Url;
+
+use super::{
+    decode_data_url_script_source,
+    handle::{WorkerConsoleMessage, WorkerFetchHandlerType, WorkerToParentMessage},
+};
+use crate::context_bootstrap::WebCryptoTaskResult;
+use crate::context_bootstrap::{
+    WebCryptoRejection, initialize_simple_event_target, simple_object_event_listeners_snapshot,
+    simple_object_event_set_handler,
+};
+use crate::network::loads::{ResourceLoadDisposition, ResourceLoadKind, ResourceLoadLease};
+use crate::network_host::{
+    BLOCKED_BY_CLIENT_ERROR_TEXT, HeadersGuard, PreparedXhrSendBody, XHR_ABORTED_SLOT,
+    XHR_ACTIVE_INTERNAL_ID_SLOT, XHR_ASYNC_SLOT, XHR_METHOD_SLOT, XHR_OPEN_GENERATION_SLOT,
+    XHR_SEND_FLAG_SLOT, XHR_TIMEOUT_SLOT, XHR_TIMEOUT_START_MS_SLOT, XHR_TIMEOUT_TIMER_SLOT,
+    XHR_URL_SLOT, XHR_WITH_CREDENTIALS_SLOT, append_default_body_content_type, apply_xhr_failure,
+    apply_xhr_response, apply_xhr_response_body_source, apply_xhr_timeout, begin_xhr_send,
+    capture_xhr_upload_listener_flag, close_pending_network_body_stream,
+    convert_xhr_send_body_from_args, dispatch_xhr_loadstart, dispatch_xhr_upload_complete,
+    enqueue_pending_network_body_chunk, error_pending_network_body_stream_with_reason,
+    filter_cors_exposed_response_headers, filter_headers_for_guard, local_url_response_result,
+    parse_fetch_init, request_object_credentials_mode, resolve_context_url, set_xhr_state_number,
+    throw_synchronous_xhr_failure, xhr_author_request_headers, xhr_ensure_send_allowed,
+    xhr_state_bool_property, xhr_state_number_property, xhr_state_string_property,
+};
+use crate::opfs_task_result::OpfsTaskResult;
+use crate::protocol_types::{
+    PendingSubresourceFetchInfo, SubresourceNetworkRecord, SubresourceNetworkRequestHandle,
+    SubresourceResourceType, WebSocketFrameDirection, WebSocketFrameOpcode,
+};
+use crate::queue_microtask::worker_queue_microtask_callback;
+use crate::runtime::{
+    ServiceWorkerClientFocusError, ServiceWorkerClientNavigateError,
+    ServiceWorkerClientNavigateResult, ServiceWorkerClientQueryResult,
+    ServiceWorkerClientQueryType, ServiceWorkerClientSnapshot, ServiceWorkerClientsOpenWindowError,
+    ServiceWorkerClientsOpenWindowResult, ServiceWorkerEventId, ServiceWorkerFetchCompletion,
+    ServiceWorkerFetchResult, ServiceWorkerGetNotificationsResult,
+    ServiceWorkerLifecycleCompletion, ServiceWorkerMessageCompletion,
+    ServiceWorkerNavigationPreloadState, ServiceWorkerNavigationPreloadStateError,
+    ServiceWorkerPushGetSubscriptionResult, ServiceWorkerPushSubscribeResult,
+    ServiceWorkerPushSubscriptionSnapshot, ServiceWorkerPushUnsubscribeResult,
+    ServiceWorkerRegistrationUpdateResult, ServiceWorkerShowNotificationResult,
+    ServiceWorkerSyncGetTagsResult, ServiceWorkerSyncRegistrationResult,
+};
+use crate::types::{BroadcastChannelId, DedicatedWorkerId, MessagePortId, NetworkBodySourceId};
+use crate::util::{
+    get_private_value, global_constructor_object, global_constructor_prototype, set_private_value,
+    throw_type_error, v8_string, v8str,
+};
+use crate::webidl;
+use crate::worker::abort::{
+    WorkerAbortStore, worker_abort_error_value, worker_abort_signal_aborted,
+    worker_abort_signal_id, worker_abort_signal_reason, worker_dom_exception_value,
+};
+
+mod async_tasks;
+mod bootstrap;
+mod console;
+mod content_security_policy;
+mod event_handlers;
+mod extendable_events;
+mod fetch;
+mod font_loading;
+mod import_scripts;
+mod messaging;
+mod nested_workers;
+mod network_state;
+mod origin;
+mod performance;
+mod service_worker_api;
+mod service_worker_results;
+mod state;
+mod timers;
+mod xhr;
+
+use self::service_worker_api::*;
+pub(super) use self::service_worker_api::{
+    build_service_worker_client_object, build_service_worker_client_object_from_snapshot,
+    build_service_worker_global_service_worker,
+};
+pub(crate) use self::service_worker_api::{
+    service_worker_runtime_identity, worker_notification_permission_state,
+};
+
+use content_security_policy::*;
+pub(crate) use fetch::*;
+pub(crate) use font_loading::{queue_worker_font_task, start_worker_font_face_fetch};
+use import_scripts::*;
+use timers::*;
+pub(crate) use xhr::*;
+
+pub(super) use async_tasks::{
+    PendingWorkerWebCryptoTask, WorkerOpfsOwnerState, drain_one_worker_blob_read,
+    drain_worker_opfs_completion, drain_worker_webcrypto_completion,
+};
+pub(crate) use async_tasks::{
+    WorkerOpfsCompletion, WorkerWebCryptoCompletion, cancel_worker_opfs_task,
+    ensure_worker_opfs_directory_iterator_registry, ensure_worker_opfs_handle_registry,
+    register_worker_blob_read_task, register_worker_opfs_iterator_task,
+    register_worker_opfs_move_task, register_worker_opfs_task, register_worker_webcrypto_task,
+    worker_opfs_directory_iterator_registry, worker_opfs_handle_registry,
+};
+use bootstrap::{
+    constructor_prototype, ensure_worker_interface_constructor, set_worker_to_string_tag,
+};
+pub(super) use bootstrap::{
+    install_worker_global_scope, prepare_worker_global_scope_templates, worker_snapshot_kind,
+};
+pub(crate) use bootstrap::worker_snapshot_contents;
+use console::install_console;
+pub(super) use content_security_policy::{
+    dispatch_worker_csp_violation_event, dispatch_worker_csp_violation_event_for_state,
+};
+pub(crate) use content_security_policy::{
+    dispatch_worker_trusted_types_sink_violation_event, worker_allows_eval_code_generation_by_csp,
+    worker_allows_trusted_type_policy_name, worker_allows_trusted_types_eval,
+    worker_allows_wasm_code_generation_by_csp, worker_trusted_types_for_script_requirements,
+};
+use event_handlers::install_worker_global_event_handler_accessors;
+pub(super) use event_handlers::service_worker_fetch_handler_type;
+use extendable_events::install_service_worker_extendable_event_constructors;
+mod fetch_events;
+pub(super) use extendable_events::{
+    PendingServiceWorkerFetchEvent, PendingServiceWorkerLifecycleEvent,
+    PendingServiceWorkerMessageEvent, PendingServiceWorkerNavigationPreload,
+    PendingServiceWorkerNotificationEvent, PendingServiceWorkerPeriodicSyncEvent,
+    PendingServiceWorkerPushEvent, PendingServiceWorkerSyncEvent,
+};
+pub(in crate::worker) use fetch_events::initialize_native_fetch_event;
+use fetch_events::install_service_worker_fetch_event_constructor;
+pub(super) use import_scripts::{
+    WORKER_EXCEPTION_COLUMN_SLOT, WORKER_EXCEPTION_LINE_SLOT, WORKER_EXCEPTION_SOURCE_SLOT,
+};
+use messaging::{DedicatedWorkerGlobalPostMessageDeclaration, worker_structured_clone_callback};
+pub(super) use messaging::{
+    WorkerMessagePortDeliveryTasks, WorkerMessagePortWrapperEntry,
+    close_worker_owned_broadcast_channels, close_worker_owned_message_ports,
+};
+pub(crate) use messaging::{
+    forget_worker_broadcast_channel_wrapper, forget_worker_message_port_wrapper,
+    park_worker_message_port_task, register_shared_worker_connection_port,
+    register_worker_broadcast_channel_wrapper, register_worker_message_port_wrapper,
+    start_worker_message_port_tasks, worker_broadcast_channel_registry,
+    worker_broadcast_channel_storage_key, worker_broadcast_channel_wake_sender,
+    worker_broadcast_channel_wrapper, worker_message_port_registry,
+    worker_message_port_wake_sender, worker_message_port_wrapper,
+};
+pub(crate) use nested_workers::{
+    NestedWorkerContext, forget_nested_worker_context,
+    forward_nested_worker_error_after_owner_close, reserve_nested_worker_context,
+};
+pub(super) use nested_workers::{close_worker_owned_nested_workers, dispatch_nested_worker_event};
+pub(super) use network_state::{
+    PendingWorkerFetch, PendingWorkerXhr, WorkerWebSocketState, WorkerXhrCompletion,
+};
+pub(crate) use network_state::{
+    WorkerFetchCompletion, WorkerFetchEvent, WorkerFetchResponse, WorkerFetchStreamingChunk,
+    WorkerFetchStreamingFinished, WorkerFetchStreamingStarted,
+};
+use network_state::{merge_worker_request_headers, next_fetch_id, next_xhr_id, worker_url_blocked};
+pub(crate) use origin::worker_global_origin;
+use origin::{WorkerGlobalOriginDeclaration, WorkerGlobalOriginPrototypeDeclaration};
+use performance::monotonic_unix_epoch_millis;
+pub(super) use service_worker_results::{
+    PendingServiceWorkerClientQuery, PendingServiceWorkerClientQueryType,
+    PendingServiceWorkerRegistrationUpdate, PendingServiceWorkerRequests,
+    drain_service_worker_client_focus_result, drain_service_worker_client_navigate_result,
+    drain_service_worker_client_query_result, drain_service_worker_clients_open_window_result,
+    drain_service_worker_get_notifications_result,
+    drain_service_worker_periodic_sync_get_tags_result,
+    drain_service_worker_periodic_sync_registration_result,
+    drain_service_worker_periodic_sync_unregistration_result,
+    drain_service_worker_push_get_subscription_result, drain_service_worker_push_subscribe_result,
+    drain_service_worker_push_unsubscribe_result, drain_service_worker_registration_update_result,
+    drain_service_worker_show_notification_result, drain_service_worker_sync_get_tags_result,
+    drain_service_worker_sync_registration_result,
+};
+use state::worker_close_callback;
+pub(crate) use state::{
+    WorkerGlobalState, get_worker_state, worker_current_script_url, worker_exception_report_target,
+    worker_global_is_closed, worker_realm_secure_context_available,
+    worker_service_worker_control_state, worker_storage_key, worker_storage_partition_identity,
+    worker_termination_requested,
+};
+pub(super) use timers::{
+    TimerInfo, WorkerIsolateTimerQueues, WorkerTimerId, worker_isolate_timer_queues,
+};
+pub(crate) use timers::{cancel_worker_scheduler_task, queue_worker_scheduler_task};

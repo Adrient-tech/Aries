@@ -1,0 +1,3926 @@
+use super::*;
+
+#[tokio::test]
+async fn service_worker_get_registration_separates_api_base_url_from_native_origin() {
+    let (base_url, server) =
+        spawn_service_worker_script_server(vec!["/app/worker.js", "/other/worker.js"]).await;
+    let loader = ResourceRequestClient::new(&aries_fetch::FetchConfig::default()).unwrap();
+    let (mut vm, runtime) = new_service_worker_page_test_vm_with_loader_and_browser_context_runtime(
+        &format!("{base_url}/app/page.html"),
+        &loader,
+    );
+    vm.eval(r#"
+        globalThis.__registrationBaseDone = false;
+        (async () => {
+            const sw = navigator.serviceWorker;
+            const app = await sw.register('worker.js');
+            const other = await sw.register('/other/worker.js');
+            const checks = [await sw.getRegistration() === app];
+            const base = document.createElement('base');
+            base.href = other.scope;
+            document.head.appendChild(base);
+            checks.push(await sw.getRegistration() === other);
+            checks.push(await sw.getRegistration('page.html#fragment') === other);
+            base.href = 'https://different-origin.test/';
+            checks.push(await sw.getRegistration(app.scope + 'page.html#fragment') === app);
+            const errorName = promise => promise.then(() => 'resolved', error => error.name);
+            checks.push(await errorName(sw.getRegistration('page.html')));
+            checks.push(await errorName(sw.getRegistration('http://[')));
+            checks.push(await errorName(sw.getRegistration('data:text/html,opaque')));
+            checks.push(await sw.getRegistration({toString() {
+                base.href = other.scope;
+                return 'page.html#converted';
+            }}) === other);
+            Object.defineProperty(document, 'baseURI', {get() { throw new Error('author baseURI'); }});
+            Object.defineProperty(document, 'URL', {get() { throw new Error('author URL'); }});
+            checks.push(await sw.getRegistration() === other);
+            globalThis.__registrationBase = checks.join('|');
+        })().catch(error => { __registrationBase = 'error:' + error.name + ':' + error.message; })
+          .finally(() => { __registrationBaseDone = true; });
+    "#).unwrap();
+    drain_service_worker_test_until_eval_equals(
+        &mut vm,
+        &runtime,
+        &loader,
+        "String(__registrationBaseDone)",
+        "true",
+    )
+    .await;
+    assert_eq!(
+        vm.eval("String(__registrationBase)").unwrap(),
+        "true|true|true|true|SecurityError|TypeError|SecurityError|true|true"
+    );
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn service_worker_get_registration_uses_inherited_blank_popup_and_srcdoc_settings() {
+    let (base_url, server) =
+        spawn_service_worker_script_server(vec!["/app/worker.js", "/other/worker.js"]).await;
+    let loader = ResourceRequestClient::new(&aries_fetch::FetchConfig::default()).unwrap();
+    let (mut vm, runtime) = new_service_worker_page_test_vm_with_loader_and_browser_context_runtime(
+        &format!("{base_url}/app/page.html"),
+        &loader,
+    );
+    vm.eval(r#"
+        globalThis.__registrationInheritedDone = false;
+        globalThis.__registrationInheritedPhase = 'register';
+        (async () => {
+            const sw = navigator.serviceWorker;
+            const app = await sw.register('worker.js');
+            const other = await sw.register('/other/worker.js');
+            const checks = [];
+            const setBase = (realm, href) => {
+                const doc = realm.document;
+                const html = doc.documentElement || doc.appendChild(doc.createElement('html'));
+                const head = doc.head || html.insertBefore(doc.createElement('head'), html.firstChild);
+                const base = doc.createElement('base');
+                base.href = href;
+                head.appendChild(base);
+                return base;
+            };
+            __registrationInheritedPhase = 'blank';
+            const blank = document.createElement('iframe');
+            document.body.appendChild(blank);
+            const child = blank.contentWindow;
+            const childSw = child.navigator.serviceWorker;
+            const borrowedLookup = sw.getRegistration.call(childSw, app.scope + 'page.html#fragment');
+            checks.push(borrowedLookup instanceof Promise && (await borrowedLookup) === app);
+            const childRegistration = await childSw.getRegistration();
+            checks.push(childRegistration instanceof child.ServiceWorkerRegistration &&
+                        childRegistration === await childSw.getRegistration());
+            checks.push((await childSw.getRegistration('deep/page.html')).scope === app.scope);
+            const childBase = setBase(child, other.scope);
+            checks.push((await childSw.getRegistration()).scope === other.scope);
+            checks.push((await sw.getRegistration.call(childSw, 'page.html')) === other);
+            const reverseLookup = childSw.getRegistration.call(sw, 'page.html');
+            checks.push(reverseLookup instanceof child.Promise && (await reverseLookup) === childRegistration);
+            const borrowedLookups = childSw.getRegistrations.call(sw);
+            const borrowedResults = await borrowedLookups;
+            checks.push(borrowedLookups instanceof child.Promise &&
+                        borrowedResults instanceof child.Array &&
+                        borrowedResults.includes(childRegistration) &&
+                        borrowedResults.every(r => r instanceof child.ServiceWorkerRegistration) &&
+                        borrowedResults.some(r => r.scope === other.scope));
+            childBase.href = 'https://different-origin.test/';
+            checks.push((await childSw.getRegistration(app.scope + 'page.html')).scope === app.scope);
+            checks.push(await childSw.getRegistration('page.html').then(() => 'resolved', error => error.name));
+            __registrationInheritedPhase = 'popup';
+            const popup = open('about:blank', 'get-registration-settings');
+            const popupSw = popup.navigator.serviceWorker;
+            checks.push((await popupSw.getRegistration()).scope === app.scope);
+            const popupBase = setBase(popup, other.scope);
+            checks.push((await popupSw.getRegistration('page.html#fragment')).scope === other.scope);
+            popupBase.href = 'https://different-origin.test/';
+            checks.push((await popupSw.getRegistration(app.scope + 'page.html')).scope === app.scope);
+            checks.push(await popupSw.getRegistration('page.html').then(() => 'resolved', error => error.name));
+            __registrationInheritedPhase = 'srcdoc';
+            const srcdoc = document.createElement('iframe');
+            const loaded = new Promise(resolve => { srcdoc.onload = resolve; });
+            srcdoc.srcdoc = '<!doctype html><base href="' + other.scope + '"><title>lookup</title>';
+            document.body.appendChild(srcdoc);
+            await loaded;
+            const srcdocSw = srcdoc.contentWindow.navigator.serviceWorker;
+            checks.push((await srcdocSw.getRegistration('page.html#fragment')).scope === other.scope);
+            checks.push((await srcdocSw.getRegistration()).scope === other.scope);
+            checks.push((await srcdocSw.getRegistration(app.scope + 'page.html')).scope === app.scope);
+            globalThis.__registrationInherited = checks.join('|');
+        })().catch(error => { __registrationInherited = __registrationInheritedPhase + ':error:' + error.name + ':' + error.message; })
+          .finally(() => { __registrationInheritedDone = true; });
+    "#).unwrap();
+    drain_service_worker_test_until_eval_equals(
+        &mut vm,
+        &runtime,
+        &loader,
+        "String(__registrationInheritedDone)",
+        "true",
+    )
+    .await;
+    assert_eq!(
+        vm.eval("String(__registrationInherited)").unwrap(),
+        "true|true|true|true|true|true|true|true|SecurityError|true|true|true|SecurityError|true|true|true"
+    );
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn navigator_service_worker_update_check_failure_rejects_register_with_type_error() {
+    let (base_url, server) = spawn_service_worker_response_server_with_headers(vec![
+        (
+            "/app/worker.js",
+            "text/javascript; charset=utf-8",
+            Vec::new(),
+            r#"
+            self.addEventListener("install", event => {
+              event.waitUntil(Promise.resolve());
+            });
+            self.addEventListener("activate", event => {
+              event.waitUntil(Promise.resolve());
+            });
+            "#,
+        ),
+        (
+            "/app/worker.js",
+            "text/plain",
+            vec![("X-Content-Type-Options", "nosniff")],
+            "not javascript",
+        ),
+    ])
+    .await;
+    let loader = ResourceRequestClient::new(&aries_fetch::FetchConfig::default()).expect("loader");
+    let (mut vm, browser_context_runtime) =
+        new_service_worker_page_test_vm_with_loader_and_browser_context_runtime(
+            &format!("{base_url}/app/page.html"),
+            &loader,
+        );
+
+    vm.eval(
+        r#"
+            (() => {
+              globalThis.__serviceWorkerUpdateFailureProbe = "pending";
+              (async () => {
+                await navigator.serviceWorker.register("worker.js", { scope: "./" });
+                await navigator.serviceWorker.ready;
+                try {
+                  await navigator.serviceWorker.register("worker.js", { scope: "./" });
+                  globalThis.__serviceWorkerUpdateFailureProbe = "resolved";
+                } catch (error) {
+                  globalThis.__serviceWorkerUpdateFailureProbe = JSON.stringify({
+                    name: error && error.name,
+                    isTypeError: error instanceof TypeError,
+                    isDomException: error instanceof DOMException,
+                    messageIncludesNosniff: String(error && error.message).includes("nosniff")
+                  });
+                }
+              })().catch((error) => {
+                globalThis.__serviceWorkerUpdateFailureProbe =
+                  "setup-error:" + String(error && error.message);
+              });
+            })()
+            "#,
+    )
+    .expect("service worker update failure probe should evaluate");
+
+    drain_service_worker_test_until_eval_equals(
+        &mut vm,
+        &browser_context_runtime,
+        &loader,
+        "String(globalThis.__serviceWorkerUpdateFailureProbe)",
+        r#"{"name":"TypeError","isTypeError":true,"isDomException":false,"messageIncludesNosniff":true}"#,
+    )
+    .await;
+
+    server
+        .await
+        .expect("service worker update failure server should finish");
+}
+#[tokio::test]
+async fn navigator_service_worker_register_applies_script_path_restriction() {
+    let worker_body = r#"
+        self.addEventListener("install", event => {
+          event.waitUntil(Promise.resolve());
+        });
+    "#;
+    let (base_url, server) = spawn_service_worker_response_server_with_headers(vec![
+        (
+            "/app/worker.js",
+            "text/javascript; charset=utf-8",
+            Vec::new(),
+            worker_body,
+        ),
+        (
+            "/app/allowed-worker.js",
+            "text/javascript; charset=utf-8",
+            vec![("Service-Worker-Allowed", "/")],
+            worker_body,
+        ),
+    ])
+    .await;
+    let loader = ResourceRequestClient::new(&aries_fetch::FetchConfig::default()).expect("loader");
+    let (mut vm, browser_context_runtime) =
+        new_service_worker_page_test_vm_with_loader_and_browser_context_runtime(
+            &format!("{base_url}/app/page.html"),
+            &loader,
+        );
+
+    vm.eval(
+        r#"
+            (() => {
+              globalThis.__serviceWorkerPathRestrictionProbe = "pending";
+              (async () => {
+                const sw = navigator.serviceWorker;
+                let rejected;
+                try {
+                  await sw.register("worker.js", { scope: "/" });
+                  rejected = "resolved";
+                } catch (error) {
+                  const lookup = await sw.getRegistration("/");
+                  const all = await sw.getRegistrations();
+                  rejected = [
+                    "rejected",
+                    String(error && error.message).includes("max scope allowed"),
+                    lookup === undefined,
+                    all.length
+                  ].join("|");
+                }
+
+                try {
+                  const registration = await sw.register("allowed-worker.js", { scope: "/" });
+                  const all = await sw.getRegistrations();
+                  globalThis.__serviceWorkerPathRestrictionProbe =
+                    rejected + "||allowed:" + [registration.scope, all.length].join("|");
+                } catch (error) {
+                  globalThis.__serviceWorkerPathRestrictionProbe =
+                    rejected + "||allowed-rejected:" + (error && error.message);
+                }
+              })().catch((error) => {
+                globalThis.__serviceWorkerPathRestrictionProbe =
+                  "error:" + (error && error.message);
+              });
+            })()
+            "#,
+    )
+    .expect("service worker path restriction probe should evaluate");
+
+    let expected = format!("rejected|true|true|0||allowed:{base_url}/|1");
+    drain_service_worker_test_until_eval_equals(
+        &mut vm,
+        &browser_context_runtime,
+        &loader,
+        "String(globalThis.__serviceWorkerPathRestrictionProbe)",
+        &expected,
+    )
+    .await;
+
+    server
+        .await
+        .expect("service worker path restriction server should finish");
+}
+#[tokio::test]
+async fn navigator_service_worker_register_identical_main_script_keeps_existing_version() {
+    let worker_body = r#"
+        self.addEventListener("install", event => {
+          event.waitUntil(Promise.resolve());
+        });
+        self.addEventListener("activate", event => {
+          event.waitUntil(clients.claim());
+        });
+    "#;
+    let (base_url, server) = spawn_service_worker_response_server(vec![
+        (
+            "/app/worker.js",
+            "text/javascript; charset=utf-8",
+            worker_body,
+        ),
+        (
+            "/app/worker.js",
+            "text/javascript; charset=utf-8",
+            worker_body,
+        ),
+    ])
+    .await;
+    let loader = ResourceRequestClient::new(&aries_fetch::FetchConfig::default()).expect("loader");
+    let (mut vm, browser_context_runtime) =
+        new_service_worker_page_test_vm_with_loader_and_browser_context_runtime(
+            &format!("{base_url}/app/page.html"),
+            &loader,
+        );
+
+    vm.eval(
+        r#"
+            (() => {
+              globalThis.__serviceWorkerIdenticalUpdateProbe = "pending";
+              (async () => {
+                const sw = navigator.serviceWorker;
+                const first = await sw.register("worker.js", { scope: "./" });
+                await sw.ready;
+                let updatefoundCount = 0;
+                first.addEventListener("updatefound", () => {
+                  updatefoundCount += 1;
+                });
+                const second = await sw.register("worker.js", { scope: "./" });
+                const all = await sw.getRegistrations();
+                globalThis.__serviceWorkerIdenticalUpdateProbe = [
+                  updatefoundCount,
+                  second.installing === null,
+                  second.waiting === null,
+                  second.active && second.active.scriptURL,
+                  all.length
+                ].join("|");
+              })().catch((error) => {
+                globalThis.__serviceWorkerIdenticalUpdateProbe =
+                  "error:" + (error && error.message);
+              });
+            })()
+            "#,
+    )
+    .expect("service worker identical update probe should evaluate");
+
+    let expected_worker_url = format!("{base_url}/app/worker.js");
+    let expected = format!("0|true|true|{expected_worker_url}|1");
+    drain_service_worker_test_until_eval_equals(
+        &mut vm,
+        &browser_context_runtime,
+        &loader,
+        "String(globalThis.__serviceWorkerIdenticalUpdateProbe)",
+        &expected,
+    )
+    .await;
+
+    let diagnostics = browser_context_runtime
+        .service_worker_runtime()
+        .diagnostics_snapshot();
+    assert_eq!(diagnostics.registration_count, 1);
+    assert_eq!(diagnostics.version_count, 1);
+    assert_eq!(diagnostics.installing_version_count, 0);
+    assert_eq!(diagnostics.activated_version_count, 1);
+    assert_eq!(diagnostics.pending_main_script_update_check_count, 0);
+
+    server
+        .await
+        .expect("service worker identical update server should finish");
+}
+#[tokio::test]
+async fn navigator_service_worker_register_changed_main_script_fires_updatefound() {
+    let (base_url, server) = spawn_service_worker_response_server(vec![
+        (
+            "/app/worker.js",
+            "text/javascript; charset=utf-8",
+            r#"
+            self.addEventListener("install", event => {
+              event.waitUntil(Promise.resolve());
+            });
+            self.addEventListener("activate", event => {
+              event.waitUntil(clients.claim());
+            });
+            "#,
+        ),
+        (
+            "/app/worker.js",
+            "text/javascript; charset=utf-8",
+            r#"
+            self.addEventListener("install", event => {
+              event.waitUntil(Promise.resolve());
+            });
+            "#,
+        ),
+    ])
+    .await;
+    let loader = ResourceRequestClient::new(&aries_fetch::FetchConfig::default()).expect("loader");
+    let (mut vm, browser_context_runtime) =
+        new_service_worker_page_test_vm_with_loader_and_browser_context_runtime(
+            &format!("{base_url}/app/page.html"),
+            &loader,
+        );
+
+    vm.eval(
+        r#"
+            (() => {
+              globalThis.__serviceWorkerChangedUpdateProbe = "pending";
+              (async () => {
+                const sw = navigator.serviceWorker;
+                const registration = await sw.register("worker.js", { scope: "./" });
+                await sw.ready;
+                const events = [];
+                const installed = new Promise((resolve, reject) => {
+                  registration.addEventListener("updatefound", () => {
+                    const installing = registration.installing;
+                    events.push([
+                      "updatefound",
+                      installing && installing.scriptURL,
+                      installing && installing.state
+                    ].join(":"));
+                    if (!installing) {
+                      reject(new Error("updatefound had no installing worker"));
+                      return;
+                    }
+                    installing.addEventListener("statechange", () => {
+                      events.push("statechange:" + installing.state);
+                      if (installing.state === "installed") {
+                        resolve();
+                      } else if (installing.state === "redundant") {
+                        reject(new Error("replacement worker became redundant"));
+                      }
+                    });
+                  }, { once: true });
+                });
+                const second = await sw.register("worker.js", { scope: "./" });
+                await installed;
+                const lookup = await sw.getRegistration();
+                globalThis.__serviceWorkerChangedUpdateProbe = [
+                  events.join(","),
+                  second.installing === null,
+                  second.waiting && second.waiting.scriptURL,
+                  second.active && second.active.scriptURL,
+                  lookup.waiting && lookup.waiting.scriptURL
+                ].join("|");
+              })().catch((error) => {
+                globalThis.__serviceWorkerChangedUpdateProbe =
+                  "error:" + (error && error.message);
+              });
+            })()
+            "#,
+    )
+    .expect("service worker changed update probe should evaluate");
+
+    let expected_worker_url = format!("{base_url}/app/worker.js");
+    let expected = format!(
+        "updatefound:{expected_worker_url}:installing,statechange:installed|true|{expected_worker_url}|{expected_worker_url}|{expected_worker_url}"
+    );
+    drain_service_worker_test_until_eval_equals(
+        &mut vm,
+        &browser_context_runtime,
+        &loader,
+        "String(globalThis.__serviceWorkerChangedUpdateProbe)",
+        &expected,
+    )
+    .await;
+
+    let diagnostics = browser_context_runtime
+        .service_worker_runtime()
+        .diagnostics_snapshot();
+    assert_eq!(diagnostics.registration_count, 1);
+    assert_eq!(diagnostics.version_count, 2);
+    assert_eq!(diagnostics.installing_version_count, 0);
+    assert_eq!(diagnostics.activated_version_count, 1);
+    assert_eq!(diagnostics.pending_main_script_update_check_count, 0);
+
+    server
+        .await
+        .expect("service worker changed update server should finish");
+}
+async fn activate_service_worker_with_window_tasks_paused(
+    browser_context_runtime: &crate::runtime::RendererBrowserContextRuntime,
+) {
+    let (wake_tx, mut wake_rx) = tokio::sync::mpsc::unbounded_channel();
+    browser_context_runtime.add_service_worker_owner_wake_sender(wake_tx);
+    let runtime = browser_context_runtime.service_worker_runtime();
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            browser_context_runtime.drain_service_worker_service_lane();
+            if runtime.diagnostics_snapshot().activated_version_count == 1 {
+                break;
+            }
+            wake_rx.recv().await.expect("service lane wake source");
+        }
+    })
+    .await
+    .expect("worker should activate while the Window task source is paused");
+}
+
+#[tokio::test]
+async fn service_worker_retained_window_controller_starts_at_its_navigation_state() {
+    assert_service_worker_retained_window_controller(false).await;
+}
+
+#[tokio::test]
+async fn service_worker_retained_window_preserves_installing_worker_and_queued_transitions() {
+    assert_service_worker_retained_window_controller(true).await;
+}
+
+async fn assert_service_worker_retained_window_controller(observe_installing: bool) {
+    let (base_url, server) = spawn_service_worker_response_server(vec![
+        (
+            "/app/worker.js",
+            "text/javascript",
+            r#"
+            let finishInstall;
+            const installed = new Promise(resolve => { finishInstall = resolve; });
+            self.addEventListener('install', event => event.waitUntil(installed));
+            self.addEventListener('message', () => finishInstall());
+            "#,
+        ),
+        (
+            "/app/frame.html",
+            "text/html",
+            r#"<!doctype html><script>
+            globalThis.firstController = navigator.serviceWorker.controller;
+            globalThis.controllerStates = [firstController?.state];
+            firstController?.addEventListener('statechange', () => {
+              controllerStates.push(firstController.state);
+            });
+            </script>"#,
+        ),
+    ])
+    .await;
+    let loader = ResourceRequestClient::new(&aries_fetch::FetchConfig::default()).unwrap();
+    let (mut vm, runtime) = new_service_worker_page_test_vm_with_loader_and_browser_context_runtime(
+        &format!("{base_url}/observer.html"),
+        &loader,
+    );
+    vm.eval(
+        r#"
+        let installing;
+        navigator.serviceWorker.register('/app/worker.js').then(r => { installing = r.installing; });
+        "#,
+    )
+    .unwrap();
+    drain_service_worker_test_until_eval_equals(
+        &mut vm,
+        &runtime,
+        &loader,
+        "installing?.state === 'installing'",
+        "true",
+    )
+    .await;
+    vm.eval(
+        r#"
+        const frame = document.body.appendChild(document.createElement('iframe'));
+        const child = frame.contentWindow;
+        const originalDocument = frame.contentDocument;
+        const container = child.navigator.serviceWorker;
+        let retainedRegistration, retainedWorker;
+        const retainedStates = [];
+        container.getRegistration('/app/frame.html').then(registration => {
+          retainedRegistration = registration;
+          retainedWorker = registration.installing;
+          retainedWorker.addEventListener('statechange', () => retainedStates.push(retainedWorker.state));
+        });
+        "#,
+    )
+    .unwrap();
+    if observe_installing {
+        drain_service_worker_test_until_eval_equals(
+            &mut vm,
+            &runtime,
+            &loader,
+            "retainedWorker?.state === 'installing'",
+            "true",
+        )
+        .await;
+    }
+    vm.eval("installing.postMessage('finish')").unwrap();
+    activate_service_worker_with_window_tasks_paused(&runtime).await;
+
+    vm.eval("frame.src = '/app/frame.html'").unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            vm.run_one_page_resource_completion_selected_task_executor_turn(&loader)
+                .await
+                .unwrap();
+            vm.drain_ready_child_frame_task_executor_turns_for_setup(&loader, 16)
+                .await
+                .unwrap();
+            if vm.eval("Array.isArray(child.controllerStates)").unwrap() == "true" {
+                break;
+            }
+            assert!(vm.wait_for_task_executor_work_arrival().await);
+        }
+    })
+    .await
+    .expect("first script should execute while service worker tasks are paused");
+    let first_state = if observe_installing {
+        "installing"
+    } else {
+        "activated"
+    };
+    assert_eq!(
+        vm.eval(
+            r#"[
+            frame.contentWindow === child,
+            frame.contentDocument !== originalDocument,
+            child.firstController === container.controller,
+            retainedWorker === undefined || child.firstController === retainedWorker,
+            child.controllerStates.join(','),
+        ].join('|')"#
+        )
+        .unwrap(),
+        format!("true|true|true|true|{first_state}"),
+    );
+    vm.eval(
+        r#"
+        let finalRegistration;
+        container.getRegistration('/app/frame.html').then(r => { finalRegistration = r; });
+        "#,
+    )
+    .unwrap();
+    while vm
+        .run_one_service_worker_internal_task_executor_turn(&loader)
+        .await
+        .unwrap()
+    {}
+    let expected = if observe_installing {
+        "true|true|true|installing,installed,activating,activated|installed,activating,activated"
+    } else {
+        "false|true|true|activated|"
+    };
+    assert_eq!(
+        vm.eval(
+            r#"[
+        retainedRegistration !== undefined,
+        finalRegistration.active === child.firstController,
+        retainedRegistration === undefined || retainedRegistration === finalRegistration,
+        child.controllerStates.join(','),
+        retainedStates.join(','),
+    ].join('|')"#
+        )
+        .unwrap(),
+        expected
+    );
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn service_worker_pending_controller_keeps_its_observation_when_exposed() {
+    use std::sync::Arc;
+
+    use crate::{
+        native_bridge::OwnerDispatchScope,
+        service_worker_runtime::{
+            ServiceWorkerObjectInfo, ServiceWorkerObjectObservation, ServiceWorkerRegistrationId,
+            ServiceWorkerVersionId, ServiceWorkerVersionLifecycleState,
+            ServiceWorkerVersionSnapshot,
+        },
+        types::{
+            ServiceWorkerControllerChangeCompletion, ServiceWorkerLifecycleClientEvent,
+            ServiceWorkerLifecycleNotification, ServiceWorkerObjectStateChange,
+            ServiceWorkerRegistrationChange,
+        },
+    };
+
+    let loader = ResourceRequestClient::new(&aries_fetch::FetchConfig::default()).unwrap();
+    let (mut vm, runtime) = new_service_worker_page_test_vm_with_loader_and_browser_context_runtime(
+        "https://service-worker-controller.test/app/page.html",
+        &loader,
+    );
+    let target = vm
+        .service_worker_internal_window_client_target_for_test(OwnerDispatchScope::Top)
+        .unwrap();
+    let window = runtime
+        .service_worker_runtime()
+        .window_subscription(target.client_id, target.document_owner)
+        .unwrap()
+        .receiver
+        .clone();
+    let version = ServiceWorkerVersionId::from_u64_for_test(1);
+    let snapshot = ServiceWorkerVersionSnapshot::new(
+        version,
+        url::Url::parse("https://service-worker-controller.test/app/worker.js").unwrap(),
+        ServiceWorkerVersionLifecycleState::Activating,
+    );
+    let initial = ServiceWorkerObjectInfo::new(snapshot.clone());
+    let duplicate = ServiceWorkerObjectInfo::new(snapshot);
+    let observation = initial.observation.clone();
+    let sender = vm.current_service_worker_task_sender_for_test();
+    sender
+        .send_service_worker_controller_change(ServiceWorkerControllerChangeCompletion {
+            target,
+            controller: Some(initial),
+        })
+        .unwrap();
+    let change = |observer: &Arc<ServiceWorkerObjectObservation>, state| {
+        Arc::new(ServiceWorkerObjectStateChange {
+            version_id: version,
+            state,
+            observers: vec![Arc::downgrade(observer)],
+        })
+    };
+    let publish = |worker_states, events| {
+        sender
+            .send_service_worker_lifecycle(ServiceWorkerLifecycleNotification {
+                window: Arc::downgrade(&window),
+                storage_key: window.storage_key.clone(),
+                change: ServiceWorkerRegistrationChange {
+                    registration_id: ServiceWorkerRegistrationId::from_u64_for_binding(1),
+                    attributes: None,
+                    cleared: false,
+                    worker_states,
+                    events,
+                },
+            })
+            .unwrap();
+    };
+    let activated = change(&observation, ServiceWorkerVersionLifecycleState::Activated);
+    let stale = change(
+        &duplicate.observation,
+        ServiceWorkerVersionLifecycleState::Redundant,
+    );
+    publish(vec![activated.clone()], Vec::new());
+    publish(vec![stale.clone()], Vec::new());
+    for _ in 0..3 {
+        assert!(
+            vm.run_one_service_worker_internal_task_executor_turn(&loader)
+                .await
+                .unwrap()
+        );
+    }
+    assert!(
+        vm.service_worker_container_observer_for_test(OwnerDispatchScope::Top)
+            .is_none()
+    );
+    assert_eq!(vm.eval(r#"
+        const keptController = navigator.serviceWorker.controller;
+        const controllerStates = [keptController.state];
+        keptController.addEventListener('statechange', () => controllerStates.push(keptController.state));
+        keptController.state;
+    "#).unwrap(), "activated");
+
+    publish(
+        Vec::new(),
+        vec![ServiceWorkerLifecycleClientEvent::WorkerStateChanged(
+            activated,
+        )],
+    );
+    publish(
+        vec![stale.clone()],
+        vec![ServiceWorkerLifecycleClientEvent::WorkerStateChanged(stale)],
+    );
+    let redundant = change(&observation, ServiceWorkerVersionLifecycleState::Redundant);
+    publish(
+        vec![redundant.clone()],
+        vec![ServiceWorkerLifecycleClientEvent::WorkerStateChanged(
+            redundant,
+        )],
+    );
+    while vm
+        .run_one_service_worker_internal_task_executor_turn(&loader)
+        .await
+        .unwrap()
+    {}
+    assert_eq!(
+        vm.eval(
+            "[navigator.serviceWorker.controller === keptController, ...controllerStates].join('|')"
+        )
+        .unwrap(),
+        "true|activated|redundant"
+    );
+}
+
+#[tokio::test]
+async fn service_worker_pending_controller_consumes_a_real_activation_before_exposure() {
+    use crate::{
+        native_bridge::OwnerDispatchScope,
+        service_worker_runtime::ServiceWorkerVersionLifecycleState,
+    };
+
+    let (base_url, server) = spawn_service_worker_response_server(vec![
+        ("/app/first.js", "text/javascript", "self.version = 1;"),
+        (
+            "/app/replacement.js",
+            "text/javascript",
+            "self.addEventListener('install', event => event.waitUntil(self.skipWaiting()));",
+        ),
+    ])
+    .await;
+    let loader = ResourceRequestClient::new(&aries_fetch::FetchConfig::default()).unwrap();
+    let (mut registrar, runtime) =
+        new_service_worker_page_test_vm_with_loader_and_browser_context_runtime(
+            &format!("{base_url}/observer.html"),
+            &loader,
+        );
+    registrar
+        .eval(
+            r#"
+        let registration;
+        navigator.serviceWorker.register('/app/first.js').then(r => { registration = r; });
+    "#,
+        )
+        .unwrap();
+    drain_service_worker_test_until_eval_equals(
+        &mut registrar,
+        &runtime,
+        &loader,
+        "registration?.active?.state",
+        "activated",
+    )
+    .await;
+
+    let mut reader =
+        crate::runtime::PageVmTaskExecutorTestHarness::new_with_browser_context_runtime(
+            url::Url::parse(&format!("{base_url}/app/reader.html")).unwrap(),
+            &loader,
+            runtime.handle(),
+        );
+    let target = reader
+        .service_worker_internal_window_client_target_for_test(OwnerDispatchScope::Top)
+        .unwrap();
+    let subscription = runtime
+        .service_worker_runtime()
+        .window_subscription(target.client_id, target.document_owner)
+        .unwrap();
+    let receiver = &subscription.receiver;
+    assert_eq!(
+        receiver.pending_controller_state_for_test(),
+        Some(ServiceWorkerVersionLifecycleState::Activated)
+    );
+
+    registrar
+        .eval("navigator.serviceWorker.register('/app/replacement.js'); undefined")
+        .unwrap();
+    drain_service_worker_test_until_eval_equals(
+        &mut registrar, &runtime, &loader,
+        "registration.active?.scriptURL.endsWith('/app/replacement.js') && registration.active.state === 'activated'",
+        "true",
+    ).await;
+
+    // The replacement applies both Worker states before its controllerchange
+    // task. Stop at that boundary, while the old controller is still pending.
+    while receiver.pending_controller_state_for_test()
+        != Some(ServiceWorkerVersionLifecycleState::Redundant)
+    {
+        assert!(
+            reader
+                .run_one_service_worker_internal_task_executor_turn(&loader)
+                .await
+                .unwrap(),
+            "the old pending controller should receive its redundant state before controllerchange"
+        );
+    }
+    assert!(
+        reader
+            .service_worker_container_observer_for_test(OwnerDispatchScope::Top)
+            .is_none()
+    );
+    assert_eq!(reader.eval(r#"
+        const container = navigator.serviceWorker;
+        const original = container.controller;
+        const events = [];
+        original.addEventListener('statechange', () => events.push(`state:${original.state}`));
+        container.addEventListener('controllerchange', () => {
+          const current = container.controller;
+          events.push(`controller:${current.state}:${current.scriptURL.endsWith('/app/replacement.js')}`);
+        });
+        [original.scriptURL.endsWith('/app/first.js'), original.state].join('|');
+    "#).unwrap(), "true|redundant");
+    assert!(receiver.pending_controller_state_for_test().is_none());
+    while reader
+        .run_one_service_worker_internal_task_executor_turn(&loader)
+        .await
+        .unwrap()
+    {}
+    assert_eq!(
+        reader
+            .eval("[container.controller !== original, original.state, ...events].join('|')")
+            .unwrap(),
+        "true|redundant|controller:activated:true"
+    );
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn service_worker_borrowed_lookup_observes_lifecycle_in_the_promise_window() {
+    let (base_url, server) = spawn_service_worker_script_server(vec!["/app/worker.js"]).await;
+    let loader = ResourceRequestClient::new(&aries_fetch::FetchConfig::default()).unwrap();
+    let (mut vm, runtime) = new_service_worker_page_test_vm_with_loader_and_browser_context_runtime(
+        &format!("{base_url}/observer.html"),
+        &loader,
+    );
+    vm.eval(
+        r#"
+        let registration;
+        navigator.serviceWorker.register('/app/worker.js').then(r => { registration = r; });
+        "#,
+    )
+    .unwrap();
+    drain_service_worker_test_until_eval_equals(
+        &mut vm,
+        &runtime,
+        &loader,
+        "registration?.active?.state === 'activated'",
+        "true",
+    )
+    .await;
+    vm.eval(
+        r#"
+        let result = 'pending';
+        (async () => {
+          const sw = navigator.serviceWorker;
+          const frame = document.createElement('iframe');
+          frame.credentialless = true;
+          document.body.appendChild(frame);
+          const child = frame.contentWindow;
+          const childSw = child.navigator.serviceWorker;
+          // This Window has a separate storage key despite the shared origin.
+          const ownRegistrations = await childSw.getRegistrations();
+          const matching = childSw.getRegistration.call(sw, '/app/page.html');
+          const all = childSw.getRegistrations.call(sw);
+          const observed = await matching;
+          const registrations = await all;
+          const worker = observed.active;
+          const states = [];
+          worker.addEventListener('statechange', () => states.push(worker.state));
+          const checks = [
+            ownRegistrations.length === 0,
+            matching instanceof child.Promise,
+            all instanceof child.Promise,
+            registrations instanceof child.Array,
+            observed instanceof child.ServiceWorkerRegistration,
+            worker instanceof child.ServiceWorker,
+            observed !== registration,
+            observed === registrations[0],
+            worker.state === 'activated',
+          ];
+          checks.push(await observed.unregister());
+          result = [...checks, registration.active === null, observed.active === null,
+                    worker.state, ...states].join('|');
+        })().catch(error => { result = String(error); });
+        "#,
+    )
+    .unwrap();
+    drain_service_worker_test_until_eval_equals(
+        &mut vm,
+        &runtime,
+        &loader,
+        "result === 'pending'",
+        "false",
+    )
+    .await;
+    assert_eq!(
+        vm.eval("result").unwrap(),
+        "true|true|true|true|true|true|true|true|true|true|true|true|redundant|redundant",
+    );
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn service_worker_register_publishes_installing_before_queued_activation() {
+    let (base_url, server) = spawn_service_worker_response_server(vec![(
+        "/app/worker.js",
+        "text/javascript",
+        "self.addEventListener('activate', event => event.waitUntil(clients.claim()));",
+    )])
+    .await;
+    let loader = ResourceRequestClient::new(&aries_fetch::FetchConfig::default()).expect("loader");
+    let (mut vm, browser_context_runtime) =
+        new_service_worker_page_test_vm_with_loader_and_browser_context_runtime(
+            &format!("{base_url}/app/page.html"),
+            &loader,
+        );
+    vm.eval(
+        r#"
+        globalThis.registrationEvents = [];
+        const sw = navigator.serviceWorker;
+        sw.addEventListener('controllerchange', () => {
+          const controller = sw.controller;
+          registrationEvents.push(`controller:${controller?.state}:${controller === publishedRegistration.active}`);
+        });
+        sw.register('worker.js').then(registration => {
+          globalThis.publishedRegistration = registration;
+          const worker = registration.installing;
+          registrationEvents.push(`register:${worker?.state}:${registration.active === null}`);
+          registration.addEventListener('updatefound', () => {
+            registrationEvents.push(`updatefound:${registration.installing === worker}`);
+          });
+          if (worker) {
+            worker.addEventListener('statechange', () => {
+              registrationEvents.push(worker.state);
+              if (worker.state === 'activated') {
+                registrationEvents.push(`active:${registration.active === worker}:${registration.installing === null}`);
+              }
+            });
+          }
+        });
+        "#,
+    )
+    .expect("start register job");
+
+    activate_service_worker_with_window_tasks_paused(&browser_context_runtime).await;
+    vm.eval(r#"
+        globalThis.earlyController = sw.controller;
+        sw.getRegistration().then(r => {
+          registrationEvents.push(`match:${r.active?.state}:${r === globalThis.publishedRegistration}`);
+        });
+        sw.getRegistrations().then(([r]) => {
+          registrationEvents.push(`all:${r.active?.state}:${r === globalThis.publishedRegistration}`);
+        });
+        "#).unwrap();
+    // The lookup results were captured after activation, but must be delivered
+    // after the existing registration and lifecycle tasks.
+    assert_eq!(vm.eval("registrationEvents.join('|')").unwrap(), "");
+    assert_eq!(vm.eval("earlyController === null").unwrap(), "true");
+
+    let mut published = Vec::new();
+    for transition in [
+        "register:installing:true",
+        "updatefound:true",
+        "installed",
+        "activating",
+        "activated|active:true:true",
+    ] {
+        assert!(
+            vm.run_one_service_worker_internal_task_executor_turn(&loader)
+                .await
+                .expect("drain Window lifecycle task")
+        );
+        published.push(transition);
+        assert_eq!(
+            vm.eval("registrationEvents.join('|')").unwrap(),
+            published.join("|")
+        );
+    }
+    while vm
+        .run_one_service_worker_internal_task_executor_turn(&loader)
+        .await
+        .unwrap()
+    {}
+    published.extend([
+        "controller:activated:true",
+        "match:activated:true",
+        "all:activated:true",
+    ]);
+    assert_eq!(
+        vm.eval("registrationEvents.join('|')").unwrap(),
+        published.join("|")
+    );
+    server.await.expect("worker script served");
+}
+
+#[tokio::test]
+async fn service_worker_document_open_restores_registration_phase_after_owner_replacement() {
+    let (base_url, server) = spawn_service_worker_response_server(vec![(
+        "/app/worker.js",
+        "text/javascript",
+        "self.addEventListener('activate', event => event.waitUntil(clients.claim()));",
+    )])
+    .await;
+    let loader = ResourceRequestClient::new(&aries_fetch::FetchConfig::default()).expect("loader");
+    let (mut vm, runtime) = new_service_worker_page_test_vm_with_loader_and_browser_context_runtime(
+        &format!("{base_url}/app/page.html"),
+        &loader,
+    );
+    let old_owner = vm.current_main_document_task_owner();
+    vm.eval(
+        r#"
+        const sw = navigator.serviceWorker;
+        sw.ready.then(r => { globalThis.readyAfterOpen = r === keptRegistration; });
+        sw.register('worker.js').then(r => {
+          globalThis.keptRegistration = r;
+          globalThis.keptWorker = r.installing;
+          document.open();
+          sw.addEventListener('controllerchange', () => {
+            globalThis.controllerAfterOpen = [sw.controller === keptWorker, keptRegistration.active === keptWorker, keptWorker.state].join('|');
+          });
+        });
+        "#,
+    )
+    .unwrap();
+    activate_service_worker_with_window_tasks_paused(&runtime).await;
+    assert!(
+        vm.run_one_service_worker_internal_task_executor_turn(&loader)
+            .await
+            .unwrap()
+    );
+    assert_ne!(vm.current_main_document_task_owner(), old_owner);
+    assert_eq!(vm.eval("keptWorker.state").unwrap(), "installing");
+
+    while vm
+        .run_one_service_worker_internal_task_executor_turn(&loader)
+        .await
+        .unwrap()
+    {}
+    assert_eq!(vm.eval("[keptRegistration.installing === null, keptRegistration.active === keptWorker, keptWorker.state].join('|')").unwrap(), "true|true|activated");
+    assert_eq!(
+        vm.eval("controllerAfterOpen").unwrap(),
+        "true|true|activated"
+    );
+    assert_eq!(vm.eval("readyAfterOpen").unwrap(), "true");
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn service_worker_pending_lookups_survive_document_open_and_observe_clear() {
+    let (base_url, server) = spawn_service_worker_script_server(vec!["/app/worker.js"]).await;
+    let loader = ResourceRequestClient::new(&aries_fetch::FetchConfig::default()).expect("loader");
+    let document_url = format!("{base_url}/app/page.html");
+    let (mut registrar, runtime) =
+        new_service_worker_page_test_vm_with_loader_and_browser_context_runtime(
+            &document_url,
+            &loader,
+        );
+    registrar.eval("navigator.serviceWorker.register('worker.js').then(r => { globalThis.registrationToClear = r; }); 'queued'").unwrap();
+    activate_service_worker_with_window_tasks_paused(&runtime).await;
+    while registrar
+        .run_one_service_worker_internal_task_executor_turn(&loader)
+        .await
+        .unwrap()
+    {}
+
+    let mut reader =
+        crate::runtime::PageVmTaskExecutorTestHarness::new_with_browser_context_runtime(
+            url::Url::parse(&format!("{base_url}/observer.html")).unwrap(),
+            &loader,
+            runtime.handle(),
+        );
+    let old_owner = reader.current_main_document_task_owner();
+    reader
+        .eval(
+            r#"
+        const sw = navigator.serviceWorker;
+        globalThis.lookupResults = [];
+        sw.getRegistration('/app/page.html').then(registration => {
+          globalThis.lookupRegistration = registration;
+          globalThis.lookupWorker = registration.active;
+          lookupResults.push(`match:${lookupWorker.state}`);
+        });
+        sw.getRegistrations().then(([registration]) => {
+          lookupResults.push(`all:${registration === lookupRegistration}`);
+        });
+        sw.getRegistration('/unmatched').then(registration => {
+          lookupResults.push(`missing:${registration === undefined}`);
+        });
+        document.open();
+        document.close();
+        document.open();
+        document.close();
+    "#,
+        )
+        .unwrap();
+    assert_ne!(reader.current_main_document_task_owner(), old_owner);
+    assert_eq!(reader.eval("lookupResults.join('|')").unwrap(), "");
+
+    // Clear the registration before the reader constructs any wrapper from
+    // its queued lookups. The replacement Document must still learn the clear.
+    registrar
+        .eval("registrationToClear.unregister(); 'queued'")
+        .unwrap();
+    while registrar
+        .run_one_service_worker_internal_task_executor_turn(&loader)
+        .await
+        .unwrap()
+    {}
+    assert_eq!(
+        registrar
+            .eval("registrationToClear.active === null")
+            .unwrap(),
+        "true"
+    );
+    while reader
+        .run_one_service_worker_internal_task_executor_turn(&loader)
+        .await
+        .unwrap()
+    {}
+    assert_eq!(
+        reader.eval("lookupResults.join('|')").unwrap(),
+        "match:activated|all:true|missing:true"
+    );
+    assert_eq!(
+        reader
+            .eval("[lookupRegistration.active === null, lookupWorker.state].join('|')")
+            .unwrap(),
+        "true|redundant"
+    );
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn service_worker_late_register_cannot_subscribe_a_retired_document() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let (requested_tx, requested_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let (mut worker, _) = listener.accept().await.unwrap();
+        let request = read_storage_bucket_partition_request_head(&mut worker)
+            .await
+            .unwrap();
+        assert!(request.starts_with("GET /app/worker.js "));
+        requested_tx.send(()).unwrap();
+
+        let (mut frame, _) = listener.accept().await.unwrap();
+        let request = read_storage_bucket_partition_request_head(&mut frame)
+            .await
+            .unwrap();
+        assert!(request.starts_with("GET /next.html "));
+        let body = "<!doctype html><title>replacement</title>";
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len(),
+        );
+        frame.write_all(response.as_bytes()).await.unwrap();
+        drop(frame);
+
+        release_rx.await.unwrap();
+        let source = "self.addEventListener('install', () => {});";
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/javascript\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{source}",
+            source.len(),
+        );
+        worker.write_all(response.as_bytes()).await.unwrap();
+    });
+    let loader = ResourceRequestClient::new(&aries_fetch::FetchConfig::default()).expect("loader");
+    let (mut vm, runtime) = new_service_worker_page_test_vm_with_loader_and_browser_context_runtime(
+        &format!("{base_url}/observer.html"),
+        &loader,
+    );
+    vm.eval(
+        r#"
+        const frame = document.createElement('iframe');
+        (document.body || document.documentElement || document).appendChild(frame);
+        const oldWindow = frame.contentWindow;
+        const oldDocument = frame.contentDocument;
+        let oldRegisterSettled = false;
+        oldWindow.navigator.serviceWorker.register(location.origin + '/app/worker.js').then(
+          () => { oldRegisterSettled = true; },
+          () => { oldRegisterSettled = true; }
+        );
+        "#,
+    )
+    .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(30), requested_rx)
+        .await
+        .expect("worker script should be requested before navigation")
+        .unwrap();
+    vm.eval(
+        r#"
+        const nextURL = new URL('/next.html', location.href).href;
+        let loaded = false;
+        frame.onload = () => { loaded = frame.contentDocument.URL === nextURL; };
+        frame.src = nextURL;
+        "#,
+    )
+    .unwrap();
+    drain_service_worker_test_until_eval_equals(&mut vm, &runtime, &loader, "loaded", "true").await;
+    assert_eq!(
+        vm.eval(
+            "[frame.contentWindow === oldWindow, frame.contentDocument !== oldDocument].join('|')"
+        )
+        .unwrap(),
+        "true|true"
+    );
+    release_tx.send(()).unwrap();
+    activate_service_worker_with_window_tasks_paused(&runtime).await;
+
+    vm.eval(
+        r#"
+        let result = 'pending';
+        (async () => {
+          const child = frame.contentWindow.navigator.serviceWorker;
+          const registration = await child.getRegistration('/app/page.html');
+          const worker = registration.active;
+          const states = [];
+          worker.addEventListener('statechange', () => states.push(worker.state));
+          const other = await navigator.serviceWorker.getRegistration('/app/page.html');
+          const removed = await other.unregister();
+          // A lookup is delivered after earlier lifecycle tasks on this Page.
+          const matching = await child.getRegistration('/app/page.html');
+          result = [oldRegisterSettled, removed, matching === undefined,
+                    registration.active === null, worker.state, ...states].join('|');
+        })().catch(error => { result = String(error); });
+        "#,
+    )
+    .unwrap();
+    drain_service_worker_test_until_eval_equals(
+        &mut vm,
+        &runtime,
+        &loader,
+        "result === 'pending'",
+        "false",
+    )
+    .await;
+    assert_eq!(
+        vm.eval("result").unwrap(),
+        "false|true|true|true|redundant|redundant"
+    );
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn service_worker_retained_window_keeps_objects_and_subscriptions_after_navigation() {
+    let (base_url, server) = spawn_service_worker_response_server(vec![
+        ("/app/worker.js", "text/javascript", "self.worker = 'app';"),
+        (
+            "/other/worker.js",
+            "text/javascript",
+            "self.worker = 'other';",
+        ),
+        (
+            "/next.html",
+            "text/html",
+            "<!doctype html><title>replacement</title>",
+        ),
+    ])
+    .await;
+    let loader = ResourceRequestClient::new(&aries_fetch::FetchConfig::default()).unwrap();
+    let (mut vm, runtime) = new_service_worker_page_test_vm_with_loader_and_browser_context_runtime(
+        &format!("{base_url}/observer.html"),
+        &loader,
+    );
+    vm.eval(
+        r#"
+        const topContainer = navigator.serviceWorker;
+        const registrations = [];
+        (async () => {
+          for (const scope of ['/app/', '/other/']) {
+            registrations.push(await topContainer.register(scope + 'worker.js'));
+          }
+        })();
+        "#,
+    )
+    .unwrap();
+    drain_service_worker_test_until_eval_equals(
+        &mut vm,
+        &runtime,
+        &loader,
+        "registrations.length === 2 && registrations.every(r => r.active?.state === 'activated')",
+        "true",
+    )
+    .await;
+    vm.eval(
+        r#"
+        let result = 'pending';
+        (async () => {
+          const frame = document.createElement('iframe');
+          (document.body || document.documentElement || document).appendChild(frame);
+          const child = frame.contentWindow;
+          const originalObject = child.Object;
+          const originalDocument = frame.contentDocument;
+          const container = child.navigator.serviceWorker;
+          const retained = [];
+          for (const path of ['/app/page.html', '/other/page.html']) {
+            const registration = await container.getRegistration(path);
+            const worker = registration.active;
+            const states = [];
+            worker.addEventListener('statechange', () => states.push(worker.state));
+            retained.push({registration, worker, states});
+          }
+
+          const url = new URL('/next.html', location.href).href;
+          const loaded = new Promise(resolve => {
+            frame.onload = () => { if (frame.contentDocument.URL === url) resolve(); };
+          });
+          frame.src = url;
+          await loaded;
+          const after = await container.getRegistration('/app/page.html');
+          const identity = [
+            child.Object === originalObject,
+            frame.contentDocument !== originalDocument,
+            child.navigator.serviceWorker === container,
+            after === retained[0].registration,
+            after.active === retained[0].worker,
+          ];
+
+          // The second registration has no new lookup to restore its subscription.
+          const removed = await Promise.all(registrations.map(r => r.unregister()));
+          await container.getRegistrations();
+          result = [
+            ...identity,
+            removed.every(Boolean),
+            ...retained.map(({registration, worker, states}) =>
+              [registration.active === null, worker.state, ...states].join(':')),
+          ].join('|');
+        })().catch(error => { result = String(error); });
+        "#,
+    )
+    .unwrap();
+    drain_service_worker_test_until_eval_equals(
+        &mut vm,
+        &runtime,
+        &loader,
+        "result === 'pending'",
+        "false",
+    )
+    .await;
+    assert_eq!(
+        vm.eval("result").unwrap(),
+        "true|true|true|true|true|true|true:redundant:redundant|true:redundant:redundant"
+    );
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn service_worker_registration_lifecycle_reaches_each_world() {
+    let (base_url, server) =
+        spawn_service_worker_script_server(vec!["/app/one.js", "/app/two.js"]).await;
+    let loader = ResourceRequestClient::new(&aries_fetch::FetchConfig::default()).expect("loader");
+    let (mut vm, runtime) = new_service_worker_page_test_vm_with_loader_and_browser_context_runtime(
+        &format!("{base_url}/app/page.html"),
+        &loader,
+    );
+    vm.eval("navigator.serviceWorker.register('one.js'); 'queued'")
+        .unwrap();
+    activate_service_worker_with_window_tasks_paused(&runtime).await;
+    while vm
+        .run_one_service_worker_internal_task_executor_turn(&loader)
+        .await
+        .unwrap()
+    {}
+
+    let observe = r#"
+        globalThis.updates = [];
+        navigator.serviceWorker.getRegistration().then(registration => {
+          globalThis.observedRegistration = registration;
+          registration.addEventListener('updatefound', event => {
+            const worker = registration.installing;
+            updates.push(`updatefound:${event.target === registration}:${worker.state}`);
+            worker.addEventListener('statechange', () => updates.push(worker.state));
+          });
+        });
+    "#;
+    vm.eval(observe).unwrap();
+    while vm
+        .run_one_service_worker_internal_task_executor_turn(&loader)
+        .await
+        .unwrap()
+    {}
+    let isolated = vm
+        .create_isolated_world("service-worker-registration", false)
+        .unwrap();
+    vm.eval_in_isolated_context(isolated, observe).unwrap();
+    while vm
+        .run_one_service_worker_internal_task_executor_turn(&loader)
+        .await
+        .unwrap()
+    {}
+
+    vm.eval("observedRegistration.testMarker = 'main'").unwrap();
+    vm.eval_in_isolated_context(isolated, "observedRegistration.testMarker = 'isolated'")
+        .unwrap();
+    assert_eq!(vm.eval("observedRegistration.testMarker").unwrap(), "main");
+
+    let isolated_context = vm
+        .page_isolated_world_contexts
+        .context(isolated)
+        .unwrap()
+        .context
+        .clone();
+    vm.with_default_context_scope_for_test(|scope, _| {
+        let context = v8::Local::new(scope, &isolated_context);
+        let view = {
+            let scope = &mut v8::ContextScope::new(scope, context);
+            let name = v8::String::new(scope, "observedRegistration").unwrap();
+            context.global(scope).get(scope, name.into()).unwrap()
+        };
+        let name = v8::String::new(scope, "isolatedRegistration").unwrap();
+        let global = scope.get_current_context().global(scope);
+        assert_eq!(global.set(scope, name.into(), view), Some(true));
+        Ok(())
+    })
+    .unwrap();
+    vm.eval(
+        r#"
+        let observedBothRealms = false;
+        observedRegistration.addEventListener('updatefound', () => {
+          observedBothRealms = observedRegistration !== isolatedRegistration
+            && isolatedRegistration.installing !== observedRegistration.installing
+            && isolatedRegistration.installing?.state === 'installing';
+        });
+        "#,
+    )
+    .unwrap();
+
+    vm.eval("navigator.serviceWorker.register('two.js'); 'queued'")
+        .unwrap();
+    drain_service_worker_test_until_eval_equals(
+        &mut vm,
+        &runtime,
+        &loader,
+        "updates.join('|')",
+        "updatefound:true:installing|installed|activating|activated",
+    )
+    .await;
+    let final_state =
+        "[updates.join('|'), observedRegistration.active.scriptURL.endsWith('/two.js')].join('|')";
+    let expected = "updatefound:true:installing|installed|activating|activated|true";
+    assert_eq!(vm.eval(final_state).unwrap(), expected);
+    assert_eq!(
+        vm.eval_in_isolated_context(isolated, final_state).unwrap(),
+        expected
+    );
+    assert_eq!(vm.eval("observedBothRealms").unwrap(), "true");
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn service_worker_message_source_is_published_before_message_and_observes_state() {
+    let (base_url, server) = spawn_service_worker_response_server(vec![(
+        "/app/worker.js",
+        "text/javascript",
+        r#"
+        self.addEventListener('message', event => event.waitUntil((async () => {
+          for (const client of await clients.matchAll({includeUncontrolled: true})) {
+            if (client.url.endsWith('/observer.html')) client.postMessage('from-worker');
+          }
+        })()));
+        "#,
+    )])
+    .await;
+    let loader = ResourceRequestClient::new(&aries_fetch::FetchConfig::default()).expect("loader");
+    let (mut registrar, runtime) =
+        new_service_worker_page_test_vm_with_loader_and_browser_context_runtime(
+            &format!("{base_url}/app/page.html"),
+            &loader,
+        );
+    let mut observer =
+        crate::runtime::PageVmTaskExecutorTestHarness::new_with_browser_context_runtime(
+            url::Url::parse(&format!("{base_url}/observer.html")).unwrap(),
+            &loader,
+            runtime.handle(),
+        );
+    observer.eval(r#"
+        globalThis.messageStates = [];
+        navigator.serviceWorker.onmessage = event => {
+          globalThis.sourceWorker = event.source;
+          messageStates.push(event.data + ':' + sourceWorker.state);
+          sourceWorker.addEventListener('statechange', () => messageStates.push(sourceWorker.state));
+        };
+    "#).unwrap();
+    registrar
+        .eval(
+            r#"
+            navigator.serviceWorker.register('worker.js');
+            navigator.serviceWorker.ready.then(r => { globalThis.registration = r; });
+            'queued'
+            "#,
+        )
+        .unwrap();
+    drain_service_worker_test_until_eval_equals(
+        &mut registrar,
+        &runtime,
+        &loader,
+        "String(globalThis.registration?.active?.state)",
+        "activated",
+    )
+    .await;
+
+    let (wake_tx, mut wake_rx) = tokio::sync::mpsc::unbounded_channel();
+    runtime.add_service_worker_owner_wake_sender(wake_tx);
+    registrar
+        .eval("registration.active.postMessage('send')")
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            runtime.drain_service_worker_service_lane();
+            assert!(
+                !observer
+                    .run_one_service_worker_client_message_executor_turn(&loader)
+                    .await
+                    .unwrap()
+            );
+            if observer
+                .run_one_service_worker_internal_task_executor_turn(&loader)
+                .await
+                .unwrap()
+            {
+                break;
+            }
+            wake_rx.recv().await.expect("service lane wake source");
+        }
+    })
+    .await
+    .expect("message source should arrive on the internal task source");
+    assert_eq!(observer.eval("messageStates.join('|')").unwrap(), "");
+    assert!(
+        observer
+            .run_one_service_worker_client_message_executor_turn(&loader)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        observer.eval("messageStates.join('|')").unwrap(),
+        "from-worker:activated"
+    );
+
+    // The observer has only seen the worker through MessageEvent.source.
+    // Clearing the registration must still publish the worker's final state.
+    registrar
+        .eval("registration.unregister().then(result => { globalThis.unregistered = result; }); 'queued'")
+        .unwrap();
+    drain_service_worker_test_until_eval_equals(
+        &mut registrar,
+        &runtime,
+        &loader,
+        "String(globalThis.unregistered)",
+        "true",
+    )
+    .await;
+    drain_service_worker_test_until_eval_equals(
+        &mut observer,
+        &runtime,
+        &loader,
+        "messageStates.join('|')",
+        "from-worker:activated|redundant",
+    )
+    .await;
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn service_worker_lookup_retires_with_its_isolated_realm() {
+    let loader = ResourceRequestClient::new(&aries_fetch::FetchConfig::default()).expect("loader");
+    let mut vm = new_storage_page_task_executor_test_vm_with_loader(
+        "https://service-worker-realm.test/page.html",
+        &loader,
+    );
+    let isolated = vm.create_isolated_world("pending-lookup", false).unwrap();
+    let observe = "navigator.serviceWorker.getRegistrations().then(() => { document.documentElement.setAttribute('data-retired-lookup', 'settled'); });";
+    vm.eval_in_isolated_context(isolated, observe).unwrap();
+    vm.eval("navigator.serviceWorker.getRegistrations().then(() => { globalThis.mainLookupSettled = true; });").unwrap();
+    assert_eq!(
+        vm._context_host
+            .borrow()
+            .pending_service_worker_registration_owners_for_test()
+            .len(),
+        2
+    );
+    vm.destroy_isolated_world_context(isolated);
+    assert_eq!(
+        vm._context_host
+            .borrow()
+            .pending_service_worker_registration_owners_for_test()
+            .len(),
+        1
+    );
+    while vm
+        .run_one_service_worker_internal_task_executor_turn(&loader)
+        .await
+        .unwrap()
+    {}
+    assert_eq!(vm.eval("[mainLookupSettled, document.documentElement.hasAttribute('data-retired-lookup')].join('|')").unwrap(), "true|false");
+}
+
+#[tokio::test]
+async fn service_worker_pending_ready_observes_clear_queued_before_its_wrapper_exists() {
+    let (base_url, server) = spawn_service_worker_script_server(vec!["/app/worker.js"]).await;
+    let loader = ResourceRequestClient::new(&aries_fetch::FetchConfig::default()).expect("loader");
+    let document_url = format!("{base_url}/app/page.html");
+    let (mut registrar, runtime) =
+        new_service_worker_page_test_vm_with_loader_and_browser_context_runtime(
+            &document_url,
+            &loader,
+        );
+    registrar
+        .eval(
+            r#"
+        navigator.serviceWorker.register('worker.js').then(r => {
+          globalThis.registrationToClear = r;
+        });
+        "#,
+        )
+        .unwrap();
+    let mut reader =
+        crate::runtime::PageVmTaskExecutorTestHarness::new_with_browser_context_runtime(
+            url::Url::parse(&document_url).unwrap(),
+            &loader,
+            runtime.handle(),
+        );
+    reader
+        .eval(
+            r#"
+        navigator.serviceWorker.ready.then(r => {
+          globalThis.readyRegistration = r;
+          globalThis.readyWorker = r.active;
+        });
+        "#,
+        )
+        .unwrap();
+
+    activate_service_worker_with_window_tasks_paused(&runtime).await;
+    while registrar
+        .run_one_service_worker_internal_task_executor_turn(&loader)
+        .await
+        .unwrap()
+    {}
+    registrar
+        .eval(
+            r#"
+        registrationToClear.unregister().then(result => { globalThis.didUnregister = result; });
+        "#,
+        )
+        .unwrap();
+    while registrar
+        .run_one_service_worker_internal_task_executor_turn(&loader)
+        .await
+        .unwrap()
+    {}
+    assert_eq!(
+        registrar.eval("String(globalThis.didUnregister)").unwrap(),
+        "true"
+    );
+    assert_eq!(
+        registrar
+            .eval("registrationToClear.active === null")
+            .unwrap(),
+        "true"
+    );
+
+    assert!(
+        reader
+            .run_one_service_worker_internal_task_executor_turn(&loader)
+            .await
+            .unwrap()
+    );
+    assert_eq!(reader.eval("readyWorker.state").unwrap(), "activated");
+    assert!(
+        reader
+            .run_one_service_worker_internal_task_executor_turn(&loader)
+            .await
+            .unwrap()
+    );
+    assert_eq!(reader.eval("[readyRegistration.active === null, readyRegistration.installing === null, readyWorker.state].join('|')").unwrap(), "true|true|redundant");
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn service_worker_cache_mode_publication_hides_identical_script_comparison() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let document_url = format!("http://{}/app/page.html", listener.local_addr().unwrap());
+    let (second_request_tx, second_request_rx) = tokio::sync::oneshot::channel();
+    let (release_response_tx, release_response_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let source = "self.addEventListener('install', () => {});";
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/javascript\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{source}",
+            source.len(),
+        );
+        let mut gate = Some((second_request_tx, release_response_rx));
+        for attempt in 0..2 {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let request = read_storage_bucket_partition_request_head(&mut stream)
+                .await
+                .unwrap();
+            assert!(request.starts_with("GET /app/worker.js "));
+            if attempt == 1 {
+                let (started, release) = gate.take().unwrap();
+                started.send(()).unwrap();
+                release.await.unwrap();
+            }
+            stream.write_all(response.as_bytes()).await.unwrap();
+        }
+    });
+    let loader = ResourceRequestClient::new(&aries_fetch::FetchConfig::default()).expect("loader");
+    let (mut registrar, runtime) =
+        new_service_worker_page_test_vm_with_loader_and_browser_context_runtime(
+            &document_url,
+            &loader,
+        );
+    registrar
+        .eval("navigator.serviceWorker.register('worker.js'); 'started'")
+        .unwrap();
+    activate_service_worker_with_window_tasks_paused(&runtime).await;
+    while registrar
+        .run_one_service_worker_internal_task_executor_turn(&loader)
+        .await
+        .unwrap()
+    {}
+
+    let new_reader = || {
+        crate::runtime::PageVmTaskExecutorTestHarness::new_with_browser_context_runtime(
+            url::Url::parse(&document_url).unwrap(),
+            &loader,
+            runtime.handle(),
+        )
+    };
+    let mut reader = new_reader();
+    reader
+        .eval(
+            r#"
+        navigator.serviceWorker.getRegistration().then(r => {
+          globalThis.observedRegistration = r;
+          globalThis.observedWorker = r.active;
+          globalThis.updateEvents = 0;
+          r.addEventListener('updatefound', () => { updateEvents++; });
+        });
+        "#,
+        )
+        .unwrap();
+    while reader
+        .run_one_service_worker_internal_task_executor_turn(&loader)
+        .await
+        .unwrap()
+    {}
+    assert_eq!(
+        reader.eval("observedRegistration.updateViaCache").unwrap(),
+        "imports"
+    );
+
+    registrar
+        .eval(
+            r#"
+        navigator.serviceWorker.register('worker.js', { updateViaCache: 'none' }).then(r => {
+          globalThis.updatedMode = r.updateViaCache;
+        });
+        "#,
+        )
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(30), second_request_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut late_reader = new_reader();
+    late_reader.eval(r#"
+        navigator.serviceWorker.getRegistrations().then(([r]) => {
+          globalThis.lookupDuringComparison = [r.installing === null, r.active?.state, r.updateViaCache].join('|');
+        });
+        "#).unwrap();
+    while late_reader
+        .run_one_service_worker_internal_task_executor_turn(&loader)
+        .await
+        .unwrap()
+    {}
+    assert_eq!(
+        late_reader.eval("lookupDuringComparison").unwrap(),
+        "true|activated|none"
+    );
+
+    release_response_tx.send(()).unwrap();
+    drain_service_worker_test_until_eval_equals(
+        &mut registrar,
+        &runtime,
+        &loader,
+        "String(globalThis.updatedMode)",
+        "none",
+    )
+    .await;
+    while reader
+        .run_one_service_worker_internal_task_executor_turn(&loader)
+        .await
+        .unwrap()
+    {}
+    assert_eq!(reader.eval("[observedRegistration.updateViaCache, observedRegistration.installing === null, observedRegistration.active === observedWorker, updateEvents].join('|')").unwrap(), "none|true|true|0");
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn navigator_service_worker_registration_lifecycle_attributes_reflect_active_runtime() {
+    let (base_url, server) =
+        spawn_service_worker_script_server(vec!["/app/lifecycle-worker.js"]).await;
+    let loader = ResourceRequestClient::new(&aries_fetch::FetchConfig::default()).expect("loader");
+    let (mut vm, browser_context_runtime) =
+        new_service_worker_page_test_vm_with_loader_and_browser_context_runtime(
+            &format!("{base_url}/app/page.html"),
+            &loader,
+        );
+
+    vm.eval(
+        r#"
+            (() => {
+              globalThis.__serviceWorkerLifecycleProbe = "started";
+              (async () => {
+                const sw = navigator.serviceWorker;
+                await sw.register("lifecycle-worker.js", {
+                  scope: "./"
+                });
+                const registration = await sw.ready;
+                const newest = registration.active;
+                const log = [
+                  [
+                    "active",
+                    newest instanceof ServiceWorker,
+                    newest && newest.state,
+                    registration.installing === null,
+                    registration.waiting === null,
+                    registration.active === newest,
+                    typeof registration.addEventListener,
+                    typeof newest.addEventListener
+                  ].join(":")
+                ];
+                const active = registration.active;
+                await Promise.all([
+                  new Promise((resolve) => {
+                    active.addEventListener("statechange", () => {
+                      log.push([
+                        "redundant",
+                        active.state,
+                        registration.installing === null,
+                        registration.waiting === null,
+                        registration.active === null
+                      ].join(":"));
+                      if (active.state === "redundant") {
+                        resolve();
+                      }
+                    }, { once: true });
+                  }),
+                  registration.unregister()
+                ]);
+                log.push([
+                  "after-unregister",
+                  registration.installing === null,
+                  registration.waiting === null,
+                  registration.active === null
+                ].join(":"));
+                globalThis.__serviceWorkerLifecycleProbe = log.join("|");
+              })().catch((error) => {
+                globalThis.__serviceWorkerLifecycleProbe = "error:" + String(error);
+              });
+            })()
+            "#,
+    )
+    .expect("service worker lifecycle probe should evaluate");
+
+    drain_service_worker_test_until_eval_equals(
+        &mut vm,
+        &browser_context_runtime,
+        &loader,
+        "String(globalThis.__serviceWorkerLifecycleProbe.includes('after-unregister'))",
+        "true",
+    )
+    .await;
+    let result = vm
+        .eval("JSON.stringify(globalThis.__serviceWorkerLifecycleProbe)")
+        .expect("service worker lifecycle promises should settle");
+
+    assert_eq!(
+        result,
+        r#""active:true:activated:true:true:true:function:function|redundant:redundant:true:true:true|after-unregister:true:true:true""#
+    );
+    server
+        .await
+        .expect("service worker lifecycle script server should finish");
+}
+#[tokio::test]
+async fn navigator_service_worker_update_via_cache_option_reflects_registration() {
+    let (base_url, server) =
+        spawn_service_worker_script_server(vec!["/app/worker.js", "/app/worker-all.js"]).await;
+    let loader = ResourceRequestClient::new(&aries_fetch::FetchConfig::default()).expect("loader");
+    let (mut vm, browser_context_runtime) =
+        new_service_worker_page_test_vm_with_loader_and_browser_context_runtime(
+            &format!("{base_url}/app/page.html"),
+            &loader,
+        );
+
+    vm.eval(
+        r#"
+            (() => {
+              globalThis.__serviceWorkerUpdateViaCacheProbe = "pending";
+              (async () => {
+                const first = await navigator.serviceWorker.register("worker.js", {
+                  scope: "./",
+                  updateViaCache: "none"
+                });
+                const second = await navigator.serviceWorker.register("worker-all.js", {
+                  scope: "./",
+                  updateViaCache: "all"
+                });
+                let invalid = "not-rejected";
+                try {
+                  await navigator.serviceWorker.register("worker.js", {
+                    scope: "./",
+                    updateViaCache: "invalid"
+                  });
+                } catch (error) {
+                  invalid = error && error.name;
+                }
+                globalThis.__serviceWorkerUpdateViaCacheProbe = [
+                  first.updateViaCache,
+                  second.updateViaCache,
+                  invalid
+                ].join("|");
+              })().catch((error) => {
+                globalThis.__serviceWorkerUpdateViaCacheProbe =
+                  "error:" + String(error && error.message);
+              });
+            })()
+            "#,
+    )
+    .expect("service worker updateViaCache probe should evaluate");
+
+    drain_service_worker_test_until_eval_equals(
+        &mut vm,
+        &browser_context_runtime,
+        &loader,
+        "String(globalThis.__serviceWorkerUpdateViaCacheProbe)",
+        "all|all|TypeError",
+    )
+    .await;
+    server
+        .await
+        .expect("service worker updateViaCache script server should finish");
+}
+#[tokio::test]
+async fn navigator_service_worker_update_via_cache_all_uses_fresh_main_script_cache() {
+    let cache_dir = service_worker_http_cache_test_root("update-via-cache-all");
+    let (base_url, server) = spawn_service_worker_response_server_with_headers(vec![(
+        "/app/worker.js",
+        "text/javascript; charset=utf-8",
+        vec![("Cache-Control", "max-age=60")],
+        r#"
+        self.addEventListener("install", event => {
+          event.waitUntil(Promise.resolve());
+        });
+        self.addEventListener("activate", event => {
+          event.waitUntil(clients.claim());
+        });
+        "#,
+    )])
+    .await;
+    let mut fetch_config = aries_fetch::FetchConfig::default();
+    fetch_config.set_http_cache_dir(Some(cache_dir.display().to_string()));
+    let loader = ResourceRequestClient::new(&fetch_config).expect("loader");
+    let (mut vm, browser_context_runtime) =
+        new_service_worker_page_test_vm_with_loader_and_browser_context_runtime(
+            &format!("{base_url}/app/page.html"),
+            &loader,
+        );
+
+    vm.eval(
+        r#"
+            (() => {
+              globalThis.__serviceWorkerUpdateViaCacheAllProbe = "pending";
+              (async () => {
+                const sw = navigator.serviceWorker;
+                const registration = await sw.register("worker.js", {
+                  scope: "./",
+                  updateViaCache: "all"
+                });
+                await sw.ready;
+                let updatefoundCount = 0;
+                registration.addEventListener("updatefound", () => {
+                  updatefoundCount += 1;
+                });
+                const second = await sw.register("worker.js", {
+                  scope: "./",
+                  updateViaCache: "all"
+                });
+                const all = await sw.getRegistrations();
+                globalThis.__serviceWorkerUpdateViaCacheAllProbe = [
+                  updatefoundCount,
+                  second.installing === null,
+                  second.waiting === null,
+                  second.active && second.active.scriptURL,
+                  all.length
+                ].join("|");
+              })().catch((error) => {
+                globalThis.__serviceWorkerUpdateViaCacheAllProbe =
+                  "error:" + (error && error.message);
+              });
+            })()
+            "#,
+    )
+    .expect("service worker updateViaCache all cache probe should evaluate");
+
+    let expected_worker_url = format!("{base_url}/app/worker.js");
+    let expected = format!("0|true|true|{expected_worker_url}|1");
+    drain_service_worker_test_until_eval_equals(
+        &mut vm,
+        &browser_context_runtime,
+        &loader,
+        "String(globalThis.__serviceWorkerUpdateViaCacheAllProbe)",
+        &expected,
+    )
+    .await;
+
+    let diagnostics = browser_context_runtime
+        .service_worker_runtime()
+        .diagnostics_snapshot();
+    assert_eq!(diagnostics.registration_count, 1);
+    assert_eq!(diagnostics.version_count, 1);
+    assert_eq!(diagnostics.pending_main_script_update_check_count, 0);
+
+    server
+        .await
+        .expect("service worker updateViaCache all cache server should finish");
+    let _ = std::fs::remove_dir_all(cache_dir);
+}
+#[tokio::test]
+async fn navigator_service_worker_default_update_via_cache_revalidates_fresh_main_script_cache() {
+    let cache_dir = service_worker_http_cache_test_root("update-via-cache-imports");
+    let (base_url, server) = spawn_service_worker_response_server_with_headers(vec![
+        (
+            "/app/worker.js",
+            "text/javascript; charset=utf-8",
+            vec![("Cache-Control", "max-age=60")],
+            r#"
+            self.addEventListener("install", event => {
+              event.waitUntil(Promise.resolve());
+            });
+            self.addEventListener("activate", event => {
+              event.waitUntil(clients.claim());
+            });
+            "#,
+        ),
+        (
+            "/app/worker.js",
+            "text/javascript; charset=utf-8",
+            vec![("Cache-Control", "max-age=60")],
+            r#"
+            self.addEventListener("install", event => {
+              event.waitUntil(Promise.resolve());
+            });
+            "#,
+        ),
+    ])
+    .await;
+    let mut fetch_config = aries_fetch::FetchConfig::default();
+    fetch_config.set_http_cache_dir(Some(cache_dir.display().to_string()));
+    let loader = ResourceRequestClient::new(&fetch_config).expect("loader");
+    let (mut vm, browser_context_runtime) =
+        new_service_worker_page_test_vm_with_loader_and_browser_context_runtime(
+            &format!("{base_url}/app/page.html"),
+            &loader,
+        );
+
+    vm.eval(
+        r#"
+            (() => {
+              globalThis.__serviceWorkerUpdateViaCacheImportsProbe = "pending";
+              (async () => {
+                const sw = navigator.serviceWorker;
+                const registration = await sw.register("worker.js", { scope: "./" });
+                await sw.ready;
+                const events = [];
+                const installed = new Promise((resolve, reject) => {
+                  registration.addEventListener("updatefound", () => {
+                    const installing = registration.installing;
+                    events.push([
+                      "updatefound",
+                      installing && installing.scriptURL,
+                      installing && installing.state
+                    ].join(":"));
+                    if (!installing) {
+                      reject(new Error("updatefound had no installing worker"));
+                      return;
+                    }
+                    installing.addEventListener("statechange", () => {
+                      events.push("statechange:" + installing.state);
+                      if (installing.state === "installed") {
+                        resolve();
+                      } else if (installing.state === "redundant") {
+                        reject(new Error("replacement worker became redundant"));
+                      }
+                    });
+                  }, { once: true });
+                });
+                const second = await sw.register("worker.js", { scope: "./" });
+                await installed;
+                const lookup = await sw.getRegistration();
+                globalThis.__serviceWorkerUpdateViaCacheImportsProbe = [
+                  events.join(","),
+                  second.installing === null,
+                  second.waiting && second.waiting.scriptURL,
+                  second.active && second.active.scriptURL,
+                  lookup.waiting && lookup.waiting.scriptURL
+                ].join("|");
+              })().catch((error) => {
+                globalThis.__serviceWorkerUpdateViaCacheImportsProbe =
+                  "error:" + (error && error.message);
+              });
+            })()
+            "#,
+    )
+    .expect("service worker updateViaCache imports cache probe should evaluate");
+
+    let expected_worker_url = format!("{base_url}/app/worker.js");
+    let expected = format!(
+        "updatefound:{expected_worker_url}:installing,statechange:installed|true|{expected_worker_url}|{expected_worker_url}|{expected_worker_url}"
+    );
+    drain_service_worker_test_until_eval_equals(
+        &mut vm,
+        &browser_context_runtime,
+        &loader,
+        "String(globalThis.__serviceWorkerUpdateViaCacheImportsProbe)",
+        &expected,
+    )
+    .await;
+
+    let diagnostics = browser_context_runtime
+        .service_worker_runtime()
+        .diagnostics_snapshot();
+    assert_eq!(diagnostics.registration_count, 1);
+    assert_eq!(diagnostics.version_count, 2);
+    assert_eq!(diagnostics.pending_main_script_update_check_count, 0);
+
+    server
+        .await
+        .expect("service worker updateViaCache imports cache server should finish");
+    let _ = std::fs::remove_dir_all(cache_dir);
+}
+#[tokio::test]
+async fn navigator_service_worker_register_resolves_when_activate_wait_until_rejects() {
+    let (base_url, server) = spawn_service_worker_response_server(vec![(
+        "/app/activate-reject-worker.js",
+        "text/javascript; charset=utf-8",
+        r#"
+        self.addEventListener("install", event => {
+          event.waitUntil(Promise.resolve());
+        });
+        self.addEventListener("activate", event => {
+          event.waitUntil(Promise.reject(new Error("activate failed")));
+        });
+        "#,
+    )])
+    .await;
+    let loader = ResourceRequestClient::new(&aries_fetch::FetchConfig::default()).expect("loader");
+    let (mut vm, browser_context_runtime) =
+        new_service_worker_page_test_vm_with_loader_and_browser_context_runtime(
+            &format!("{base_url}/app/page.html"),
+            &loader,
+        );
+
+    vm.eval(
+        r#"
+        (() => {
+          globalThis.__serviceWorkerActivateRejectProbe = "pending";
+          navigator.serviceWorker.register("activate-reject-worker.js", { scope: "./" })
+            .then(
+              async registration => {
+                const registerState = [
+                  Boolean(registration.installing),
+                  Boolean(registration.waiting),
+                  registration.waiting && registration.waiting.state,
+                  Boolean(registration.active)
+                ].join(":");
+                const readyRegistration = await navigator.serviceWorker.ready;
+                globalThis.__serviceWorkerActivateRejectProbe =
+                  "resolved:" + registerState + "|" +
+                  Boolean(readyRegistration.active) + ":" +
+                  (readyRegistration.active && readyRegistration.active.state);
+              },
+              error => {
+                globalThis.__serviceWorkerActivateRejectProbe =
+                  "rejected:" + (error && error.message);
+              }
+            );
+        })()
+        "#,
+    )
+    .expect("service worker activate rejection probe should evaluate");
+
+    drain_service_worker_test_until_eval_equals(
+        &mut vm,
+        &browser_context_runtime,
+        &loader,
+        "String(globalThis.__serviceWorkerActivateRejectProbe)",
+        "resolved:true:false::false|true:activated",
+    )
+    .await;
+    let diagnostics = browser_context_runtime
+        .service_worker_runtime()
+        .diagnostics_snapshot();
+    assert_eq!(diagnostics.activated_version_count, 1);
+    assert_eq!(diagnostics.redundant_version_count, 0);
+    assert_eq!(diagnostics.in_flight_event_count, 0);
+    assert_eq!(diagnostics.failed_start_count, 1);
+    server
+        .await
+        .expect("service worker activate rejection script server should finish");
+}
+#[tokio::test]
+async fn navigator_service_worker_update_waits_without_skip_waiting() {
+    let (base_url, server) = spawn_service_worker_response_server(vec![
+        (
+            "/app/worker-v1.js",
+            "text/javascript; charset=utf-8",
+            r#"
+            self.addEventListener("install", event => {
+              event.waitUntil(Promise.resolve());
+            });
+            self.addEventListener("activate", event => {
+              event.waitUntil(clients.claim());
+            });
+            "#,
+        ),
+        (
+            "/app/worker-v2.js",
+            "text/javascript; charset=utf-8",
+            r#"
+            self.addEventListener("install", event => {
+              event.waitUntil(Promise.resolve());
+            });
+            self.addEventListener("activate", event => {
+              event.waitUntil(Promise.resolve());
+            });
+            "#,
+        ),
+    ])
+    .await;
+    let loader = ResourceRequestClient::new(&aries_fetch::FetchConfig::default()).expect("loader");
+    let (mut vm, browser_context_runtime) =
+        new_service_worker_page_test_vm_with_loader_and_browser_context_runtime(
+            &format!("{base_url}/app/page.html"),
+            &loader,
+        );
+
+    vm.eval(
+        r#"
+        (() => {
+          globalThis.__serviceWorkerUpdateProbe = "pending";
+          (async () => {
+            const sw = navigator.serviceWorker;
+            await sw.register("worker-v1.js", { scope: "./" });
+            await sw.ready;
+            const update = await sw.register("worker-v2.js", { scope: "./" });
+            let lookup = await sw.getRegistration();
+            for (let i = 0; i < 20 && !lookup.waiting; i++) {
+              await new Promise(resolve => setTimeout(resolve, 0));
+              lookup = await sw.getRegistration();
+            }
+            globalThis.__serviceWorkerUpdateProbe = [
+              "controller",
+              sw.controller && sw.controller.scriptURL,
+              "returned",
+              update.installing && update.installing.scriptURL,
+              update.waiting && update.waiting.scriptURL,
+              update.active && update.active.scriptURL,
+              "lookup",
+              lookup.installing === null,
+              lookup.waiting && lookup.waiting.scriptURL,
+              lookup.active && lookup.active.scriptURL
+            ].join("|");
+          })().catch(error => {
+            globalThis.__serviceWorkerUpdateProbe = "error:" + String(error);
+          });
+        })()
+        "#,
+    )
+    .expect("service worker update waiting probe should evaluate");
+
+    let expected_v1_url = format!("{base_url}/app/worker-v1.js");
+    let expected_v2_url = format!("{base_url}/app/worker-v2.js");
+    let expected = format!(
+        "controller|{expected_v1_url}|returned||{expected_v2_url}|{expected_v1_url}|lookup|true|{expected_v2_url}|{expected_v1_url}"
+    );
+    drain_service_worker_test_until_eval_equals(
+        &mut vm,
+        &browser_context_runtime,
+        &loader,
+        "String(globalThis.__serviceWorkerUpdateProbe)",
+        &expected,
+    )
+    .await;
+    let diagnostics = browser_context_runtime
+        .service_worker_runtime()
+        .diagnostics_snapshot();
+    assert_eq!(diagnostics.activated_version_count, 1);
+    assert_eq!(diagnostics.version_count, 2);
+    assert_eq!(diagnostics.in_flight_event_count, 0);
+    server
+        .await
+        .expect("service worker update waiting script server should finish");
+}
+#[tokio::test]
+async fn navigator_service_worker_updatefound_and_statechange_are_runtime_driven() {
+    let (base_url, server) = spawn_service_worker_response_server(vec![
+        (
+            "/app/worker-v1.js",
+            "text/javascript; charset=utf-8",
+            r#"
+            self.addEventListener("install", event => {
+              event.waitUntil(self.skipWaiting());
+            });
+            self.addEventListener("activate", event => {
+              event.waitUntil(self.clients.claim());
+            });
+            "#,
+        ),
+        (
+            "/app/worker-v2.js",
+            "text/javascript; charset=utf-8",
+            r#"
+            self.addEventListener("install", event => {
+              event.waitUntil(self.skipWaiting());
+            });
+            self.addEventListener("activate", event => {
+              event.waitUntil(self.clients.claim());
+            });
+            "#,
+        ),
+    ])
+    .await;
+    let loader = ResourceRequestClient::new(&aries_fetch::FetchConfig::default()).expect("loader");
+    let (mut vm, browser_context_runtime) =
+        new_service_worker_page_test_vm_with_loader_and_browser_context_runtime(
+            &format!("{base_url}/app/page.html"),
+            &loader,
+        );
+
+    vm.eval(
+        r#"
+        (() => {
+          globalThis.__serviceWorkerRuntimeEventsProbe = "pending";
+          (async () => {
+            const sw = navigator.serviceWorker;
+            const registration = await sw.register("worker-v1.js", { scope: "./" });
+            await sw.ready;
+            const events = [];
+            const expectedV2Url = new URL("worker-v2.js", location.href).href;
+            const publishProbe = () => {
+              globalThis.__serviceWorkerRuntimeEventsProbe = [
+                events.join(","),
+                registration.installing === null,
+                registration.waiting === null,
+                registration.active && registration.active.scriptURL
+              ].join("|");
+            };
+            const controllerChanged = new Promise((resolve, reject) => {
+              sw.addEventListener("controllerchange", () => {
+                events.push("controllerchange");
+                publishProbe();
+                const controller = sw.controller;
+                if (!controller || controller.scriptURL !== expectedV2Url) {
+                  reject(new Error("replacement controllerchange had the wrong controller"));
+                  return;
+                }
+                resolve();
+              }, { once: true });
+            });
+            const activated = new Promise((resolve, reject) => {
+              registration.addEventListener("updatefound", () => {
+                const installing = registration.installing;
+                events.push([
+                  "updatefound",
+                  installing && installing.scriptURL,
+                  installing && installing.state
+                ].join(":"));
+                publishProbe();
+                if (!installing || installing.scriptURL !== expectedV2Url) {
+                  reject(new Error("updatefound had the wrong installing worker"));
+                  return;
+                }
+                installing.addEventListener("statechange", () => {
+                  events.push("statechange:" + installing.state);
+                  publishProbe();
+                  if (installing.state === "activated") {
+                    resolve();
+                  } else if (installing.state === "redundant") {
+                    reject(new Error("replacement worker became redundant"));
+                  }
+                });
+              }, { once: true });
+            });
+            await sw.register("worker-v2.js", { scope: "./" });
+            await Promise.all([activated, controllerChanged]);
+            publishProbe();
+          })().catch(error => {
+            globalThis.__serviceWorkerRuntimeEventsProbe = "error:" + String(error);
+          });
+        })()
+        "#,
+    )
+    .expect("service worker runtime event probe should evaluate");
+
+    let expected_v2_url = format!("{base_url}/app/worker-v2.js");
+    let expected = format!(
+        "updatefound:{expected_v2_url}:installing,statechange:installed,statechange:activating,controllerchange,statechange:activated|true|true|{expected_v2_url}"
+    );
+    drain_service_worker_test_until_eval_equals(
+        &mut vm,
+        &browser_context_runtime,
+        &loader,
+        "String(globalThis.__serviceWorkerRuntimeEventsProbe)",
+        &expected,
+    )
+    .await;
+    server
+        .await
+        .expect("service worker runtime event script server should finish");
+}
+#[tokio::test]
+async fn navigator_service_worker_sync_register_dispatches_sync_event() {
+    let (base_url, server) = spawn_service_worker_response_server(vec![(
+        "/app/worker.js",
+        "text/javascript; charset=utf-8",
+        r#"
+            self.addEventListener("install", event => {
+              event.waitUntil(self.skipWaiting());
+            });
+            self.addEventListener("activate", event => {
+              event.waitUntil(clients.claim());
+            });
+            self.addEventListener("message", event => {
+              if (event.data === "register-worker-sync") {
+                event.waitUntil(self.registration.sync.register("worker-sync"));
+              }
+            });
+            self.addEventListener("sync", event => {
+              event.waitUntil((async () => {
+                const tags = await self.registration.sync.getTags();
+                const windows = await clients.matchAll({ includeUncontrolled: true });
+                if (windows[0]) {
+                  windows[0].postMessage(JSON.stringify({
+                    type: event.type,
+                    tag: event.tag,
+                    lastChance: event.lastChance,
+                    tags: tags.slice().sort().join("|")
+                  }));
+                }
+              })());
+            });
+            "#,
+    )])
+    .await;
+    let loader = ResourceRequestClient::new(&aries_fetch::FetchConfig::default()).expect("loader");
+    let (mut vm, browser_context_runtime) =
+        new_service_worker_page_test_vm_with_loader_and_browser_context_runtime(
+            &format!("{base_url}/app/page.html"),
+            &loader,
+        );
+
+    vm.eval(
+        r#"
+        (() => {
+          globalThis.__serviceWorkerSyncProbe = "pending";
+          globalThis.__serviceWorkerSyncRegisterProbe = "pending";
+          globalThis.__serviceWorkerSyncMessages = [];
+          (async () => {
+            const sw = navigator.serviceWorker;
+            sw.onmessage = event => {
+              globalThis.__serviceWorkerSyncMessages.push(event.data);
+              globalThis.__serviceWorkerSyncProbe =
+                JSON.stringify(globalThis.__serviceWorkerSyncMessages);
+              if (globalThis.__serviceWorkerSyncMessages.length === 1) {
+                globalThis.__serviceWorkerSyncRegistration.active.postMessage(
+                  "register-worker-sync"
+                );
+              }
+            };
+            const registration = await sw.register("worker.js", { scope: "./" });
+            await sw.ready;
+            globalThis.__serviceWorkerSyncRegistration = registration;
+            const tagsBefore = await registration.sync.getTags();
+            const registerValue = await registration.sync.register("sync-tag");
+            globalThis.__serviceWorkerSyncRegisterProbe = JSON.stringify({
+              syncType: typeof registration.sync,
+              registerType: typeof registration.sync.register,
+              getTagsType: typeof registration.sync.getTags,
+              tagsBeforeLength: tagsBefore.length,
+              registerValue: String(registerValue)
+            });
+          })().catch(error => {
+            globalThis.__serviceWorkerSyncProbe = "error:" + error.name + ":" + error.message;
+          });
+        })()
+        "#,
+    )
+    .expect("service worker sync setup should evaluate");
+
+    drain_service_worker_test_until_eval_equals(
+        &mut vm,
+        &browser_context_runtime,
+        &loader,
+        "String(globalThis.__serviceWorkerSyncRegisterProbe)",
+        r#"{"syncType":"object","registerType":"function","getTagsType":"function","tagsBeforeLength":0,"registerValue":"undefined"}"#,
+    )
+    .await;
+    drain_service_worker_test_until_eval_equals(
+        &mut vm,
+        &browser_context_runtime,
+        &loader,
+        "String(globalThis.__serviceWorkerSyncProbe)",
+        r#"["{\"type\":\"sync\",\"tag\":\"sync-tag\",\"lastChance\":false,\"tags\":\"sync-tag\"}","{\"type\":\"sync\",\"tag\":\"worker-sync\",\"lastChance\":false,\"tags\":\"worker-sync\"}"]"#,
+    )
+    .await;
+
+    server
+        .await
+        .expect("service worker sync script server should finish");
+}
+#[tokio::test]
+async fn navigator_service_worker_sync_register_respects_background_sync_permission() {
+    let (base_url, server) = spawn_service_worker_response_server(vec![(
+        "/app/worker.js",
+        "text/javascript; charset=utf-8",
+        r#"
+            self.addEventListener("install", event => {
+              event.waitUntil(self.skipWaiting());
+            });
+            self.addEventListener("activate", event => {
+              event.waitUntil(clients.claim());
+            });
+            "#,
+    )])
+    .await;
+    let loader = ResourceRequestClient::new(&aries_fetch::FetchConfig::default()).expect("loader");
+    let (mut vm, browser_context_runtime) =
+        new_service_worker_page_test_vm_with_loader_and_browser_context_runtime(
+            &format!("{base_url}/app/page.html"),
+            &loader,
+        );
+    vm.set_permission_overrides(&[crate::protocol_types::PermissionOverrideRegistration {
+        permission: serde_json::Value::String("background-sync".to_owned()),
+        setting: "denied".to_owned(),
+        origin: None,
+        embedded_origin: None,
+    }]);
+
+    vm.eval(
+        r#"
+        (() => {
+          globalThis.__serviceWorkerSyncPermissionProbe = "pending";
+          (async () => {
+            const permission = await navigator.permissions.query({
+              name: "background-sync"
+            });
+            const registration = await navigator.serviceWorker.register("worker.js", {
+              scope: "./"
+            });
+            await navigator.serviceWorker.ready;
+            let registerError = null;
+            try {
+              await registration.sync.register("denied-sync");
+            } catch (error) {
+              registerError = {
+                name: error && error.name,
+                message: error && error.message,
+                isDomException: error instanceof DOMException
+              };
+            }
+            const tags = await registration.sync.getTags();
+            globalThis.__serviceWorkerSyncPermissionProbe = JSON.stringify({
+              permission: permission.state,
+              registerError,
+              tagsLength: tags.length
+            });
+          })().catch(error => {
+            globalThis.__serviceWorkerSyncPermissionProbe =
+              "error:" + error.name + ":" + error.message;
+          });
+        })()
+        "#,
+    )
+    .expect("service worker sync permission probe should evaluate");
+
+    drain_service_worker_test_until_eval_equals(
+        &mut vm,
+        &browser_context_runtime,
+        &loader,
+        "String(globalThis.__serviceWorkerSyncPermissionProbe)",
+        r#"{"permission":"denied","registerError":{"name":"NotAllowedError","message":"Background Sync permission has not been granted.","isDomException":true},"tagsLength":0}"#,
+    )
+    .await;
+
+    server
+        .await
+        .expect("service worker sync permission script server should finish");
+}
+#[tokio::test]
+async fn navigator_service_worker_periodic_sync_register_respects_permission() {
+    let (base_url, server) = spawn_service_worker_response_server(vec![(
+        "/app/worker.js",
+        "text/javascript; charset=utf-8",
+        r#"
+            self.addEventListener("install", event => {
+              event.waitUntil(self.skipWaiting());
+            });
+            self.addEventListener("activate", event => {
+              event.waitUntil(clients.claim());
+            });
+            "#,
+    )])
+    .await;
+    let loader = ResourceRequestClient::new(&aries_fetch::FetchConfig::default()).expect("loader");
+    let (mut vm, browser_context_runtime) =
+        new_service_worker_page_test_vm_with_loader_and_browser_context_runtime(
+            &format!("{base_url}/app/page.html"),
+            &loader,
+        );
+    vm.set_permission_overrides(&[crate::protocol_types::PermissionOverrideRegistration {
+        permission: serde_json::Value::String("periodic-background-sync".to_owned()),
+        setting: "denied".to_owned(),
+        origin: None,
+        embedded_origin: None,
+    }]);
+
+    vm.eval(
+        r#"
+        (() => {
+          globalThis.__serviceWorkerPeriodicSyncPermissionProbe = "pending";
+          (async () => {
+            const permission = await navigator.permissions.query({
+              name: "periodic-background-sync"
+            });
+            const registration = await navigator.serviceWorker.register("worker.js", {
+              scope: "./"
+            });
+            await navigator.serviceWorker.ready;
+            let registerError = null;
+            try {
+              await registration.periodicSync.register("denied-periodic", {
+                minInterval: 60000
+              });
+            } catch (error) {
+              registerError = {
+                name: error && error.name,
+                message: error && error.message,
+                isDomException: error instanceof DOMException
+              };
+            }
+            const tags = await registration.periodicSync.getTags();
+            globalThis.__serviceWorkerPeriodicSyncPermissionProbe = JSON.stringify({
+              permission: permission.state,
+              registerError,
+              tagsLength: tags.length
+            });
+          })().catch(error => {
+            globalThis.__serviceWorkerPeriodicSyncPermissionProbe =
+              "error:" + error.name + ":" + error.message;
+          });
+        })()
+        "#,
+    )
+    .expect("service worker periodic sync permission probe should evaluate");
+
+    drain_service_worker_test_until_eval_equals(
+        &mut vm,
+        &browser_context_runtime,
+        &loader,
+        "String(globalThis.__serviceWorkerPeriodicSyncPermissionProbe)",
+        r#"{"permission":"denied","registerError":{"name":"NotAllowedError","message":"Periodic Background Sync permission has not been granted.","isDomException":true},"tagsLength":0}"#,
+    )
+    .await;
+
+    server
+        .await
+        .expect("service worker periodic sync permission script server should finish");
+}
+
+#[tokio::test]
+async fn service_worker_registration_update_resolves_for_identical_script_and_validates_receiver() {
+    let worker_body = r#"
+        self.addEventListener("install", event => {
+          event.waitUntil(self.skipWaiting());
+        });
+        self.addEventListener("activate", event => {
+          event.waitUntil(clients.claim());
+        });
+    "#;
+    let (base_url, server) = spawn_service_worker_response_server(vec![
+        (
+            "/app/worker.js",
+            "text/javascript; charset=utf-8",
+            worker_body,
+        ),
+        (
+            "/app/worker.js",
+            "text/javascript; charset=utf-8",
+            worker_body,
+        ),
+    ])
+    .await;
+    let loader = ResourceRequestClient::new(&aries_fetch::FetchConfig::default()).expect("loader");
+    let (mut vm, browser_context_runtime) =
+        new_service_worker_page_test_vm_with_loader_and_browser_context_runtime(
+            &format!("{base_url}/app/page.html"),
+            &loader,
+        );
+
+    vm.eval(
+        r#"
+        (() => {
+          globalThis.__swUpdateIdenticalDone = false;
+          globalThis.__swUpdateIdenticalProbe = "pending";
+          (async () => {
+            const reg = await navigator.serviceWorker.register("worker.js", { scope: "./" });
+            await navigator.serviceWorker.ready;
+            let updateFoundCount = 0;
+            reg.addEventListener("updatefound", () => {
+              updateFoundCount += 1;
+            });
+            const updateFn = reg.update;
+            const updated = await reg.update();
+            let invalidReceiver = "resolved";
+            let syncThrew = false;
+            try {
+              const p = updateFn.call({});
+              try {
+                await p;
+              } catch (error) {
+                invalidReceiver = error instanceof TypeError ? "TypeError" : String(error);
+              }
+            } catch (_error) {
+              syncThrew = true;
+            }
+            globalThis.__swUpdateIdenticalProbe = JSON.stringify({
+              type: typeof updateFn,
+              name: updateFn && updateFn.name,
+              length: updateFn && updateFn.length,
+              sameRegistration: updated === reg,
+              updateFoundCount,
+              invalidReceiver,
+              syncThrew
+            });
+          })().catch(error => {
+            globalThis.__swUpdateIdenticalProbe =
+              "error:" + (error && error.name) + ":" + (error && error.message);
+          }).finally(() => {
+            globalThis.__swUpdateIdenticalDone = true;
+          });
+        })()
+        "#,
+    )
+    .expect("service worker update identical probe should evaluate");
+
+    drain_service_worker_test_until_eval_equals(
+        &mut vm,
+        &browser_context_runtime,
+        &loader,
+        "String(globalThis.__swUpdateIdenticalDone)",
+        "true",
+    )
+    .await;
+    assert_eq!(
+        vm.eval("String(globalThis.__swUpdateIdenticalProbe)")
+            .unwrap(),
+        r#"{"type":"function","name":"update","length":0,"sameRegistration":true,"updateFoundCount":0,"invalidReceiver":"TypeError","syncThrew":false}"#
+    );
+
+    server
+        .await
+        .expect("service worker update identical server should receive both requests");
+}
+
+#[tokio::test]
+async fn service_worker_registration_update_installs_changed_script_and_fires_updatefound() {
+    let worker_v1 = r#"
+        self.addEventListener("install", event => {
+          event.waitUntil(self.skipWaiting());
+        });
+        self.addEventListener("activate", event => {
+          event.waitUntil(clients.claim());
+        });
+        self.addEventListener("message", event => {
+          event.ports[0].postMessage("v1");
+        });
+    "#;
+    let worker_v2 = r#"
+        self.addEventListener("install", event => {
+          event.waitUntil(self.skipWaiting());
+        });
+        self.addEventListener("activate", event => {
+          event.waitUntil(clients.claim());
+        });
+        self.addEventListener("message", event => {
+          event.ports[0].postMessage("v2");
+        });
+    "#;
+    let (base_url, server) = spawn_service_worker_response_server(vec![
+        (
+            "/app/worker.js",
+            "text/javascript; charset=utf-8",
+            worker_v1,
+        ),
+        (
+            "/app/worker.js",
+            "text/javascript; charset=utf-8",
+            worker_v2,
+        ),
+    ])
+    .await;
+    let loader = ResourceRequestClient::new(&aries_fetch::FetchConfig::default()).expect("loader");
+    let (mut vm, browser_context_runtime) =
+        new_service_worker_page_test_vm_with_loader_and_browser_context_runtime(
+            &format!("{base_url}/app/page.html"),
+            &loader,
+        );
+
+    vm.eval(
+        r#"
+        (() => {
+          globalThis.__swUpdateChangedDone = false;
+          globalThis.__swUpdateChangedProbe = "pending";
+          const askWorker = worker => new Promise(resolve => {
+            const channel = new MessageChannel();
+            channel.port1.onmessage = event => resolve(event.data);
+            worker.postMessage("ping", [channel.port2]);
+          });
+          (async () => {
+            const reg = await navigator.serviceWorker.register("worker.js", { scope: "./" });
+            const active = (await navigator.serviceWorker.ready).active;
+            // Wait for the first worker's activate event and initial claim.
+            if (active.state !== "activated") {
+              await new Promise(resolve => active.addEventListener("statechange", () => {
+                if (active.state === "activated") resolve();
+              }));
+            }
+            const beforeVersion = await askWorker(active);
+            let updateFoundCount = 0;
+            const controllerChanged = new Promise(resolve => {
+              navigator.serviceWorker.addEventListener("controllerchange", () => resolve(true), { once: true });
+            });
+            reg.addEventListener("updatefound", () => {
+              updateFoundCount += 1;
+            });
+            const updated = await reg.update();
+            await controllerChanged;
+            const afterVersion = await askWorker(reg.active);
+            globalThis.__swUpdateChangedProbe = JSON.stringify({
+              beforeVersion,
+              sameRegistration: updated === reg,
+              updateFoundCount,
+              afterVersion
+            });
+          })().catch(error => {
+            globalThis.__swUpdateChangedProbe =
+              "error:" + (error && error.name) + ":" + (error && error.message);
+          }).finally(() => {
+            globalThis.__swUpdateChangedDone = true;
+          });
+        })()
+        "#,
+    )
+    .expect("service worker update changed probe should evaluate");
+
+    drain_service_worker_test_until_eval_equals(
+        &mut vm,
+        &browser_context_runtime,
+        &loader,
+        "String(globalThis.__swUpdateChangedDone)",
+        "true",
+    )
+    .await;
+    assert_eq!(
+        vm.eval("String(globalThis.__swUpdateChangedProbe)")
+            .unwrap(),
+        r#"{"beforeVersion":"v1","sameRegistration":true,"updateFoundCount":1,"afterVersion":"v2"}"#
+    );
+
+    server
+        .await
+        .expect("service worker update changed server should finish");
+}
+
+#[tokio::test]
+async fn service_worker_explicit_update_waits_for_the_install_job_and_refetches() {
+    assert_service_worker_job_waits_for_install("registrationUnderTest.update()").await;
+}
+
+#[tokio::test]
+async fn service_worker_late_register_waits_after_the_first_promise_resolves() {
+    assert_service_worker_job_waits_for_install(
+        r#"navigator.serviceWorker.register("worker.js", {updateViaCache: "none"})"#,
+    )
+    .await;
+}
+
+async fn assert_service_worker_job_waits_for_install(start_job: &str) {
+    let (base_url, server) = spawn_service_worker_response_server(vec![
+        (
+            "/app/worker.js",
+            "text/javascript",
+            r#"
+            let releaseInstall;
+            const installGate = new Promise(resolve => { releaseInstall = resolve; });
+            self.addEventListener("install", event => event.waitUntil(installGate));
+            self.addEventListener("message", () => releaseInstall());
+            "#,
+        ),
+        ("/app/worker.js", "text/javascript", "self.version = 2;"),
+    ])
+    .await;
+    let loader = ResourceRequestClient::new(&aries_fetch::FetchConfig::default()).unwrap();
+    let (mut vm, runtime) = new_service_worker_page_test_vm_with_loader_and_browser_context_runtime(
+        &format!("{base_url}/app/page.html"),
+        &loader,
+    );
+    vm.eval(
+        r#"navigator.serviceWorker.register("worker.js", {updateViaCache: "none"})
+            .then(registration => { globalThis.registrationUnderTest = registration; });
+            undefined"#,
+    )
+    .unwrap();
+    drain_service_worker_test_until_eval_equals(
+        &mut vm,
+        &runtime,
+        &loader,
+        "String(globalThis.registrationUnderTest?.installing?.state)",
+        "installing",
+    )
+    .await;
+
+    vm.eval(&format!(
+        "globalThis.installJobResult = 'pending';
+         {start_job}.then(
+             result => installJobResult = String(result === registrationUnderTest),
+             error => installJobResult = String(error)
+         );
+         undefined"
+    ))
+    .unwrap();
+    assert_eq!(
+        runtime
+            .service_worker_runtime()
+            .diagnostics_snapshot()
+            .queued_register_job_count,
+        1
+    );
+    assert_eq!(vm.eval("installJobResult").unwrap(), "pending");
+    vm.eval("registrationUnderTest.installing.postMessage('release')")
+        .unwrap();
+    drain_service_worker_test_until_eval_equals(
+        &mut vm,
+        &runtime,
+        &loader,
+        "installJobResult",
+        "true",
+    )
+    .await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), server)
+        .await
+        .expect("the queued job should request the script again")
+        .unwrap();
+}
+
+#[tokio::test]
+async fn service_worker_queued_update_continues_after_an_install_failure() {
+    let active_script = "self.version = 1;";
+    let (base_url, server) = spawn_service_worker_response_server(vec![
+        ("/app/worker.js", "text/javascript", active_script),
+        (
+            "/app/worker.js",
+            "text/javascript",
+            r#"
+            let rejectInstall;
+            const installGate = new Promise((resolve, reject) => { rejectInstall = reject; });
+            self.addEventListener("install", event => event.waitUntil(installGate));
+            self.addEventListener("message", () => rejectInstall(new Error("install rejected")));
+            "#,
+        ),
+        ("/app/worker.js", "text/javascript", active_script),
+    ])
+    .await;
+    let loader = ResourceRequestClient::new(&aries_fetch::FetchConfig::default()).unwrap();
+    let (mut vm, runtime) = new_service_worker_page_test_vm_with_loader_and_browser_context_runtime(
+        &format!("{base_url}/app/page.html"),
+        &loader,
+    );
+    vm.eval(
+        r#"navigator.serviceWorker.register("worker.js", {updateViaCache: "none"})
+            .then(registration => { globalThis.registrationUnderTest = registration; });
+            undefined"#,
+    )
+    .unwrap();
+    drain_service_worker_test_until_eval_equals(
+        &mut vm,
+        &runtime,
+        &loader,
+        "String(globalThis.registrationUnderTest?.active?.state)",
+        "activated",
+    )
+    .await;
+
+    vm.eval(
+        r#"
+        const activeWorker = registrationUnderTest.active;
+        registrationUnderTest.update().then(registration => {
+            globalThis.failingWorker = registration.installing;
+        });
+        undefined
+        "#,
+    )
+    .unwrap();
+    drain_service_worker_test_until_eval_equals(
+        &mut vm,
+        &runtime,
+        &loader,
+        "String(globalThis.failingWorker?.state)",
+        "installing",
+    )
+    .await;
+
+    vm.eval(
+        r#"
+        globalThis.queuedUpdateResult = "pending";
+        registrationUnderTest.update().then(
+            result => queuedUpdateResult = String(result === registrationUnderTest),
+            error => queuedUpdateResult = String(error)
+        );
+        undefined
+        "#,
+    )
+    .unwrap();
+    assert_eq!(
+        runtime
+            .service_worker_runtime()
+            .diagnostics_snapshot()
+            .queued_register_job_count,
+        1
+    );
+    assert_eq!(vm.eval("queuedUpdateResult").unwrap(), "pending");
+    vm.eval("failingWorker.postMessage('reject install')")
+        .unwrap();
+    drain_service_worker_test_until_eval_equals(
+        &mut vm,
+        &runtime,
+        &loader,
+        "queuedUpdateResult",
+        "true",
+    )
+    .await;
+    assert_eq!(
+        vm.eval("JSON.stringify([registrationUnderTest.active === activeWorker, failingWorker.state, registrationUnderTest.installing])")
+            .unwrap(),
+        r#"[true,"redundant",null]"#,
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(5), server)
+        .await
+        .expect("the queued update should request the script after the install rejection")
+        .unwrap();
+}
+
+#[tokio::test]
+async fn service_worker_registration_update_rejects_on_script_error_and_after_unregister() {
+    let worker_body = r#"
+        self.addEventListener("install", event => {
+          event.waitUntil(self.skipWaiting());
+        });
+        self.addEventListener("activate", event => {
+          event.waitUntil(clients.claim());
+        });
+    "#;
+    let (base_url, server) = spawn_service_worker_response_server_with_headers(vec![
+        (
+            "/app/worker.js",
+            "text/javascript; charset=utf-8",
+            Vec::new(),
+            worker_body,
+        ),
+        (
+            "/app/worker.js",
+            "text/plain",
+            vec![("X-Content-Type-Options", "nosniff")],
+            "not javascript",
+        ),
+    ])
+    .await;
+    let loader = ResourceRequestClient::new(&aries_fetch::FetchConfig::default()).expect("loader");
+    let (mut vm, browser_context_runtime) =
+        new_service_worker_page_test_vm_with_loader_and_browser_context_runtime(
+            &format!("{base_url}/app/page.html"),
+            &loader,
+        );
+
+    vm.eval(
+        r#"
+        (() => {
+          globalThis.__swUpdateErrorDone = false;
+          globalThis.__swUpdateErrorProbe = "pending";
+          (async () => {
+            const reg = await navigator.serviceWorker.register("worker.js", { scope: "./" });
+            await navigator.serviceWorker.ready;
+            if (typeof reg.update !== "function") {
+              throw new Error("missing reg.update");
+            }
+            let scriptError = "resolved";
+            try {
+              await reg.update();
+            } catch (error) {
+              scriptError = (
+                error instanceof TypeError
+                && !(error instanceof DOMException)
+                && !String(error.message).includes("is not a function")
+              )
+                ? "TypeError"
+                : String(error && error.name) + ":" + String(error && error.message);
+            }
+            const activePreserved = reg.active !== null;
+            const unregistered = await reg.unregister();
+            let afterUnregister = "resolved";
+            try {
+              await reg.update();
+            } catch (error) {
+              afterUnregister = (
+                error instanceof TypeError
+                && !(error instanceof DOMException)
+                && !String(error.message).includes("is not a function")
+              )
+                ? "TypeError"
+                : String(error && error.name) + ":" + String(error && error.message);
+            }
+            const lookupAfter = await navigator.serviceWorker.getRegistration();
+            globalThis.__swUpdateErrorProbe = JSON.stringify({
+              scriptError,
+              activePreserved,
+              unregistered,
+              afterUnregister,
+              stillUnregistered: lookupAfter === undefined
+            });
+          })().catch(error => {
+            globalThis.__swUpdateErrorProbe =
+              "error:" + (error && error.name) + ":" + (error && error.message);
+          }).finally(() => {
+            globalThis.__swUpdateErrorDone = true;
+          });
+        })()
+        "#,
+    )
+    .expect("service worker update error probe should evaluate");
+
+    drain_service_worker_test_until_eval_equals(
+        &mut vm,
+        &browser_context_runtime,
+        &loader,
+        "String(globalThis.__swUpdateErrorDone)",
+        "true",
+    )
+    .await;
+    assert_eq!(
+        vm.eval("String(globalThis.__swUpdateErrorProbe)").unwrap(),
+        r#"{"scriptError":"TypeError","activePreserved":true,"unregistered":true,"afterUnregister":"TypeError","stillUnregistered":true}"#
+    );
+
+    server
+        .await
+        .expect("service worker update error server should finish");
+}
+
+#[tokio::test]
+async fn service_worker_registration_update_uses_receiver_realm_when_borrowed() {
+    let worker_body = r#"
+        self.addEventListener("install", event => {
+          event.waitUntil(self.skipWaiting());
+        });
+        self.addEventListener("activate", event => {
+          event.waitUntil(clients.claim());
+        });
+    "#;
+    let (base_url, server) = spawn_service_worker_response_server(vec![(
+        "/app/worker.js",
+        "text/javascript; charset=utf-8",
+        worker_body,
+    )])
+    .await;
+    let loader = ResourceRequestClient::new(&aries_fetch::FetchConfig::default()).expect("loader");
+    let (mut vm, browser_context_runtime) =
+        new_service_worker_page_test_vm_with_loader_and_browser_context_runtime(
+            &format!("{base_url}/app/page.html"),
+            &loader,
+        );
+
+    vm.eval(
+        r#"
+        (() => {
+          globalThis.__swUpdateRealmDone = false;
+          globalThis.__swUpdateRealmProbe = "pending";
+          (async () => {
+            const parentReg = await navigator.serviceWorker.register("worker.js", { scope: "./" });
+            await navigator.serviceWorker.ready;
+            const frame = document.createElement("iframe");
+            document.body.appendChild(frame);
+            const child = frame.contentWindow;
+            const childReg = await child.navigator.serviceWorker.getRegistration();
+            await parentReg.unregister();
+            const promise = parentReg.update.call(childReg);
+            const promiseInChildRealm =
+              promise instanceof child.Promise && !(promise instanceof window.Promise);
+            const errorInChildRealm = await promise.then(
+              () => false,
+              error => error instanceof child.TypeError && !(error instanceof window.TypeError)
+            );
+            globalThis.__swUpdateRealmProbe = JSON.stringify({
+              promiseInChildRealm,
+              errorInChildRealm
+            });
+          })().catch(error => {
+            globalThis.__swUpdateRealmProbe =
+              "error:" + (error && error.name) + ":" + (error && error.message);
+          }).finally(() => {
+            globalThis.__swUpdateRealmDone = true;
+          });
+        })()
+        "#,
+    )
+    .expect("service worker update realm probe should evaluate");
+
+    drain_service_worker_test_until_eval_equals(
+        &mut vm,
+        &browser_context_runtime,
+        &loader,
+        "String(globalThis.__swUpdateRealmDone)",
+        "true",
+    )
+    .await;
+    assert_eq!(
+        vm.eval("String(globalThis.__swUpdateRealmProbe)").unwrap(),
+        r#"{"promiseInChildRealm":true,"errorInChildRealm":true}"#
+    );
+
+    server
+        .await
+        .expect("service worker update realm server should finish");
+}
+
+#[tokio::test]
+async fn service_worker_register_after_queued_unregister_keeps_the_controlled_page() {
+    assert_queued_reregistration_keeps_the_controlled_page(None).await;
+}
+
+#[tokio::test]
+async fn service_worker_register_after_queued_unregister_survives_a_failed_update_install() {
+    assert_queued_reregistration_keeps_the_controlled_page(Some(
+        r#"
+        self.addEventListener("install", event => {
+            event.waitUntil(Promise.reject(new Error("reject update install")));
+        });
+        "#,
+    ))
+    .await;
+}
+
+async fn assert_queued_reregistration_keeps_the_controlled_page(
+    update_script: Option<&'static str>,
+) {
+    let worker = r#"
+        self.addEventListener("activate", event => event.waitUntil(clients.claim()));
+    "#;
+    let (base_url, server) = spawn_service_worker_response_server(vec![
+        ("/app/worker.js", "text/javascript", worker),
+        (
+            "/app/worker.js",
+            "text/javascript",
+            update_script.unwrap_or(worker),
+        ),
+        ("/app/worker.js", "text/javascript", worker),
+    ])
+    .await;
+    let loader = ResourceRequestClient::new(&aries_fetch::FetchConfig::default()).unwrap();
+    let (mut vm, runtime) = new_service_worker_page_test_vm_with_loader_and_browser_context_runtime(
+        &format!("{base_url}/app/page.html"),
+        &loader,
+    );
+
+    vm.eval(
+        r#"
+        globalThis.registrationOrder = "pending";
+        (async () => {
+            const sw = navigator.serviceWorker;
+            const claimed = new Promise(resolve => {
+                sw.addEventListener("controllerchange", resolve, { once: true });
+            });
+            const options = { scope: "./", updateViaCache: "none" };
+            const registration = await sw.register("worker.js", options);
+            if (!sw.controller) await claimed;
+            const controller = sw.controller;
+            const order = [];
+            // Queue all three calls before the test server can answer the update.
+            const updating = registration.update().then(updated => {
+                order.push("update");
+                return updated;
+            });
+            const unregistering = registration.unregister().then(removed => {
+                order.push("unregister");
+                return removed;
+            });
+            const registering = sw.register("worker.js", options).then(registered => {
+                order.push("register");
+                return registered;
+            });
+            const [updated, removed, registered] =
+                await Promise.all([updating, unregistering, registering]);
+            registrationOrder = JSON.stringify({
+                order, removed, updatedInPlace: updated === registration,
+                registeredInPlace: registered === registration,
+                keptController: controller !== null && sw.controller === controller
+            });
+        })().catch(error => { registrationOrder = String(error); });
+        "#,
+    )
+    .unwrap();
+    drain_service_worker_test_until_eval_equals(
+        &mut vm,
+        &runtime,
+        &loader,
+        "String(registrationOrder !== 'pending')",
+        "true",
+    )
+    .await;
+    assert_eq!(
+        vm.eval("registrationOrder").unwrap(),
+        r#"{"order":["update","unregister","register"],"removed":true,"updatedInPlace":true,"registeredInPlace":true,"keptController":true}"#
+    );
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn service_worker_registration_update_uses_the_original_registration_after_scope_reuse() {
+    let worker = "self.oninstall = event => event.waitUntil(self.skipWaiting());";
+    let updated_worker =
+        "self.addEventListener('install', event => event.waitUntil(self.skipWaiting()));";
+    let (base_url, server) = spawn_service_worker_response_server(vec![
+        ("/app/old-worker.js", "text/javascript", worker),
+        ("/app/new-worker.js", "text/javascript", worker),
+        ("/app/new-worker.js", "text/javascript", updated_worker),
+    ])
+    .await;
+    let loader = ResourceRequestClient::new(&aries_fetch::FetchConfig::default()).unwrap();
+    let (mut vm, runtime) = new_service_worker_page_test_vm_with_loader_and_browser_context_runtime(
+        &format!("{base_url}/page.html"),
+        &loader,
+    );
+
+    vm.eval(
+        r#"
+        globalThis.scopeReuse = "pending";
+        globalThis.updateReplacement = "pending";
+        globalThis.oldUpdateFound = 0;
+        globalThis.newUpdateFound = 0;
+        (async () => {
+            const sw = navigator.serviceWorker;
+            const waitForActivation = registration => {
+                const worker = registration.installing || registration.waiting || registration.active;
+                if (worker.state === "activated") return;
+                return new Promise(resolve => {
+                    worker.addEventListener("statechange", () => {
+                        if (worker.state === "activated") resolve();
+                    });
+                });
+            };
+            const outcome = registration => registration.update().then(
+                () => "resolved",
+                error => error instanceof DOMException ? error.name : error.constructor.name
+            );
+            const original = await sw.register("/app/old-worker.js");
+            await waitForActivation(original);
+            original.addEventListener("updatefound", () => { oldUpdateFound++; });
+            const removed = await original.unregister();
+            const afterClear = await outcome(original);
+            globalThis.replacement = await sw.register("/app/new-worker.js");
+            await waitForActivation(replacement);
+            replacement.addEventListener("updatefound", () => { newUpdateFound++; });
+            const fromLookup = await sw.getRegistration("/app/page.html");
+            scopeReuse = JSON.stringify({
+                removed, afterClear, afterReplacement: await outcome(original),
+                sameObject: original === replacement, lookupReusesObject: fromLookup === replacement,
+                oldActive: original.active !== null
+            });
+        })().catch(error => { scopeReuse = String(error); });
+        "#,
+    )
+    .unwrap();
+    drain_service_worker_test_until_eval_equals(
+        &mut vm,
+        &runtime,
+        &loader,
+        "String(scopeReuse !== 'pending')",
+        "true",
+    )
+    .await;
+    assert_eq!(
+        vm.eval("scopeReuse").unwrap(),
+        r#"{"removed":true,"afterClear":"InvalidStateError","afterReplacement":"InvalidStateError","sameObject":false,"lookupReusesObject":true,"oldActive":false}"#
+    );
+    vm.eval(
+        r#"
+        const updateFound = new Promise(resolve => {
+            replacement.addEventListener("updatefound", resolve, {once: true});
+        });
+        replacement.update().then(
+            async updated => {
+                await updateFound;
+                updateReplacement = JSON.stringify({
+                    sameRegistration: updated === replacement,
+                    oldUpdateFound, newUpdateFound
+                });
+            },
+            error => { updateReplacement = String(error); }
+        );
+        "#,
+    )
+    .unwrap();
+    drain_service_worker_test_until_eval_equals(
+        &mut vm,
+        &runtime,
+        &loader,
+        "String(updateReplacement !== 'pending')",
+        "true",
+    )
+    .await;
+    assert_eq!(
+        vm.eval("updateReplacement").unwrap(),
+        r#"{"sameRegistration":true,"oldUpdateFound":0,"newUpdateFound":1}"#
+    );
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn service_worker_registration_update_rejects_a_receiver_from_a_navigated_iframe() {
+    let worker = "self.oninstall = event => event.waitUntil(self.skipWaiting());";
+    let (base_url, server) = spawn_service_worker_response_server(vec![
+        (
+            "/before.html",
+            "text/html",
+            "<!doctype html><title>First document</title>",
+        ),
+        ("/app/worker.js", "text/javascript", worker),
+        (
+            "/after.html",
+            "text/html",
+            "<!doctype html><title>Replacement document</title>",
+        ),
+        ("/app/worker.js", "text/javascript", worker),
+    ])
+    .await;
+    let loader = ResourceRequestClient::new(&aries_fetch::FetchConfig::default()).unwrap();
+    let (mut vm, runtime) = new_service_worker_page_test_vm_with_loader_and_browser_context_runtime(
+        &format!("{base_url}/page.html"),
+        &loader,
+    );
+
+    vm.eval(
+        r#"
+        globalThis.staleUpdate = "pending";
+        globalThis.currentUpdate = "pending";
+        (async () => {
+            const frame = document.createElement("iframe");
+            const navigate = (path, title) => new Promise(resolve => {
+                const onLoad = () => {
+                    if (frame.contentDocument?.title === title) {
+                        frame.removeEventListener("load", onLoad);
+                        resolve();
+                    }
+                };
+                frame.addEventListener("load", onLoad);
+                frame.src = path;
+            });
+            const firstLoad = navigate("/before.html", "First document");
+            document.body.appendChild(frame);
+            await firstLoad;
+            const firstDocument = frame.contentDocument;
+            const OldDOMException = frame.contentWindow.DOMException;
+            const oldRegistration = await frame.contentWindow.navigator.serviceWorker.register(
+                "/app/worker.js", { updateViaCache: "none" }
+            );
+            await navigate("/after.html", "Replacement document");
+            globalThis.currentRegistration =
+                await frame.contentWindow.navigator.serviceWorker.getRegistration("/app/page.html");
+            const stalePromise = oldRegistration.update();
+            const outcome = await stalePromise.then(
+                () => "resolved",
+                error => error instanceof OldDOMException ? error.name : error.constructor.name
+            );
+            staleUpdate = JSON.stringify({
+                outcome,
+                callerPromise: stalePromise instanceof Promise,
+                navigated: frame.contentDocument !== firstDocument,
+                freshWrapper: currentRegistration !== oldRegistration
+            });
+        })().catch(error => { staleUpdate = String(error); });
+        "#,
+    )
+    .unwrap();
+    drain_service_worker_test_until_eval_equals(
+        &mut vm,
+        &runtime,
+        &loader,
+        "String(staleUpdate !== 'pending')",
+        "true",
+    )
+    .await;
+    assert_eq!(
+        vm.eval("staleUpdate").unwrap(),
+        r#"{"outcome":"InvalidStateError","callerPromise":true,"navigated":true,"freshWrapper":true}"#
+    );
+    vm.eval(
+        r#"
+        currentRegistration.update().then(
+            updated => { currentUpdate = String(updated === currentRegistration); },
+            error => { currentUpdate = String(error); }
+        );
+        "#,
+    )
+    .unwrap();
+    drain_service_worker_test_until_eval_equals(
+        &mut vm,
+        &runtime,
+        &loader,
+        "String(currentUpdate !== 'pending')",
+        "true",
+    )
+    .await;
+    assert_eq!(vm.eval("currentUpdate").unwrap(), "true");
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn service_worker_global_scope_registration_update_rejects_while_installing_and_updates_when_active()
+ {
+    let worker_v1 = r#"
+        let installUpdateOutcome = "not-run";
+        self.addEventListener("install", event => {
+          event.waitUntil(
+            Promise.resolve().then(() => {
+              if (typeof self.registration.update !== "function") {
+                throw new Error("missing self.registration.update");
+              }
+              return self.registration.update();
+            }).then(
+              () => { installUpdateOutcome = "resolved"; },
+              error => {
+                installUpdateOutcome = (
+                  error instanceof DOMException
+                  && error.name === "InvalidStateError"
+                  && String(error.message).includes("installing")
+                )
+                  ? "InvalidStateError"
+                  : String(error && error.name) + ":" + String(error && error.message);
+              }
+            ).then(() => self.skipWaiting())
+          );
+        });
+        self.addEventListener("activate", event => {
+          event.waitUntil(clients.claim());
+        });
+        self.addEventListener("message", event => {
+          if (event.data === "update") {
+            Promise.resolve().then(() => self.registration.update()).then(
+              updated => event.ports[0].postMessage(JSON.stringify({
+                installUpdateOutcome,
+                sameRegistration: updated === self.registration,
+                outcome: "resolved"
+              })),
+              error => event.ports[0].postMessage(JSON.stringify({
+                installUpdateOutcome,
+                outcome: "rejected:" + (error && error.name) + ":" + (error && error.message)
+              }))
+            );
+          }
+        });
+    "#;
+    let worker_v2 = r#"
+        self.addEventListener("install", event => {
+          event.waitUntil(self.skipWaiting());
+        });
+        self.addEventListener("activate", event => {
+          event.waitUntil(clients.claim());
+        });
+        self.addEventListener("message", event => {
+          event.ports[0].postMessage("v2");
+        });
+    "#;
+    let (base_url, server) = spawn_service_worker_response_server(vec![
+        (
+            "/app/worker.js",
+            "text/javascript; charset=utf-8",
+            worker_v1,
+        ),
+        (
+            "/app/worker.js",
+            "text/javascript; charset=utf-8",
+            worker_v2,
+        ),
+    ])
+    .await;
+    let loader = ResourceRequestClient::new(&aries_fetch::FetchConfig::default()).expect("loader");
+    let (mut vm, browser_context_runtime) =
+        new_service_worker_page_test_vm_with_loader_and_browser_context_runtime(
+            &format!("{base_url}/app/page.html"),
+            &loader,
+        );
+
+    vm.eval(
+        r#"
+        (() => {
+          globalThis.__swWorkerSelfUpdateDone = false;
+          globalThis.__swWorkerSelfUpdateProbe = "pending";
+          const askWorker = (worker, payload) => new Promise(resolve => {
+            const channel = new MessageChannel();
+            channel.port1.onmessage = event => resolve(event.data);
+            worker.postMessage(payload, [channel.port2]);
+          });
+          (async () => {
+            const reg = await navigator.serviceWorker.register("worker.js", { scope: "./" });
+            await navigator.serviceWorker.ready;
+            const controllerChanged = new Promise(resolve => {
+              navigator.serviceWorker.addEventListener("controllerchange", () => resolve(true), { once: true });
+            });
+            const workerReply = JSON.parse(await askWorker(reg.active, "update"));
+            if (workerReply.outcome !== "resolved") {
+              globalThis.__swWorkerSelfUpdateProbe = JSON.stringify(workerReply);
+              return;
+            }
+            await controllerChanged;
+            const afterVersion = await askWorker(reg.active, "ping");
+            globalThis.__swWorkerSelfUpdateProbe = JSON.stringify({
+              installUpdateOutcome: workerReply.installUpdateOutcome,
+              sameRegistration: workerReply.sameRegistration,
+              outcome: workerReply.outcome,
+              afterVersion
+            });
+          })().catch(error => {
+            globalThis.__swWorkerSelfUpdateProbe =
+              "error:" + (error && error.name) + ":" + (error && error.message);
+          }).finally(() => {
+            globalThis.__swWorkerSelfUpdateDone = true;
+          });
+        })()
+        "#,
+    )
+    .expect("service worker self update probe should evaluate");
+
+    drain_service_worker_test_until_eval_equals(
+        &mut vm,
+        &browser_context_runtime,
+        &loader,
+        "String(globalThis.__swWorkerSelfUpdateDone)",
+        "true",
+    )
+    .await;
+    assert_eq!(
+        vm.eval("String(globalThis.__swWorkerSelfUpdateProbe)")
+            .unwrap(),
+        r#"{"installUpdateOutcome":"InvalidStateError","sameRegistration":true,"outcome":"resolved","afterVersion":"v2"}"#
+    );
+
+    server
+        .await
+        .expect("service worker self update server should finish");
+}
+
+#[tokio::test]
+async fn service_worker_global_scope_top_level_update_succeeds_after_worker_restart() {
+    let worker_v1 = r#"
+        const topLevelUpdatePromise = self.registration.update().then(
+          updated => ({
+            outcome: "resolved",
+            sameRegistration: updated === self.registration
+          }),
+          error => ({
+            outcome: "rejected",
+            name: error && error.name,
+            message: String(error && error.message)
+          })
+        );
+        self.addEventListener("install", event => {
+          event.waitUntil(self.skipWaiting());
+        });
+        self.addEventListener("activate", event => {
+          event.waitUntil(clients.claim());
+        });
+        self.addEventListener("message", event => {
+          event.waitUntil(
+            topLevelUpdatePromise.then(result => {
+              event.ports[0].postMessage(JSON.stringify({
+                version: "v1",
+                topLevelUpdate: result
+              }));
+            })
+          );
+        });
+    "#;
+    let worker_v2 = r#"
+        self.addEventListener("activate", event => {
+          event.waitUntil(clients.claim());
+        });
+        self.addEventListener("message", event => {
+          if (event.data === "activate") {
+            event.waitUntil(self.skipWaiting());
+            return;
+          }
+          event.ports[0].postMessage(JSON.stringify({ version: "v2" }));
+        });
+    "#;
+    let (base_url, server) = spawn_service_worker_response_server(vec![
+        (
+            "/app/worker.js",
+            "text/javascript; charset=utf-8",
+            worker_v1,
+        ),
+        (
+            "/app/worker.js",
+            "text/javascript; charset=utf-8",
+            worker_v1,
+        ),
+        (
+            "/app/worker.js",
+            "text/javascript; charset=utf-8",
+            worker_v2,
+        ),
+    ])
+    .await;
+    let loader = ResourceRequestClient::new(&aries_fetch::FetchConfig::default()).expect("loader");
+    let (mut vm, browser_context_runtime) =
+        new_service_worker_page_test_vm_with_loader_and_browser_context_runtime(
+            &format!("{base_url}/app/page.html"),
+            &loader,
+        );
+
+    vm.eval(
+        r#"
+        (() => {
+          globalThis.__swRestartStep1Done = false;
+          globalThis.__swRestartStep1Probe = "pending";
+          globalThis.__swRestartAskWorker = worker => new Promise(resolve => {
+            const channel = new MessageChannel();
+            channel.port1.onmessage = event => resolve(JSON.parse(event.data));
+            worker.postMessage("status", [channel.port2]);
+          });
+          (async () => {
+            const reg = await navigator.serviceWorker.register("worker.js", { scope: "./" });
+            await navigator.serviceWorker.ready;
+            globalThis.__swRestartReg = reg;
+            const initialReply = await globalThis.__swRestartAskWorker(reg.active);
+            globalThis.__swRestartStep1Probe = JSON.stringify({
+              version: initialReply.version,
+              outcome: initialReply.topLevelUpdate.outcome,
+              name: initialReply.topLevelUpdate.name,
+              mentionsInstalling: String(initialReply.topLevelUpdate.message).includes("installing")
+            });
+          })().catch(error => {
+            globalThis.__swRestartStep1Probe =
+              "error:" + (error && error.name) + ":" + (error && error.message);
+          }).finally(() => {
+            globalThis.__swRestartStep1Done = true;
+          });
+        })()
+        "#,
+    )
+    .expect("step 1 probe should evaluate");
+
+    drain_service_worker_test_until_eval_equals(
+        &mut vm,
+        &browser_context_runtime,
+        &loader,
+        "String(globalThis.__swRestartStep1Done)",
+        "true",
+    )
+    .await;
+    assert_eq!(
+        vm.eval("String(globalThis.__swRestartStep1Probe)").unwrap(),
+        r#"{"version":"v1","outcome":"rejected","name":"InvalidStateError","mentionsInstalling":true}"#
+    );
+
+    // Stop the active worker so the next message restarts it while already installed.
+    browser_context_runtime
+        .service_worker_runtime()
+        .stop_all_running_hosts_for_test();
+
+    vm.eval(
+        r#"
+        (() => {
+          globalThis.__swRestartStep2Done = false;
+          globalThis.__swRestartStep2Probe = "pending";
+          (async () => {
+            const reg = globalThis.__swRestartReg;
+            const controllerChanged = new Promise(resolve => {
+              navigator.serviceWorker.addEventListener("controllerchange", () => resolve(true), { once: true });
+            });
+            const updateFound = new Promise(resolve => {
+              reg.addEventListener("updatefound", resolve, { once: true });
+            });
+            const restartedReply = await globalThis.__swRestartAskWorker(reg.active);
+            if (restartedReply.topLevelUpdate.outcome !== "resolved") {
+              throw new Error(JSON.stringify(restartedReply.topLevelUpdate));
+            }
+            // Activation can retire v1, so request it after v1 reports the update result.
+            await updateFound;
+            const replacement = reg.waiting || reg.installing;
+            if (replacement.state !== "installed") {
+              await new Promise(resolve => replacement.addEventListener("statechange", () => {
+                if (replacement.state === "installed") resolve();
+              }));
+            }
+            replacement.postMessage("activate");
+            await controllerChanged;
+            const updatedReply = await globalThis.__swRestartAskWorker(reg.active);
+            globalThis.__swRestartStep2Probe = JSON.stringify({
+              restartedVersion: restartedReply.version,
+              topLevelOutcome: restartedReply.topLevelUpdate.outcome,
+              topLevelSameRegistration: restartedReply.topLevelUpdate.sameRegistration,
+              afterVersion: updatedReply.version
+            });
+          })().catch(error => {
+            globalThis.__swRestartStep2Probe =
+              "error:" + (error && error.name) + ":" + (error && error.message);
+          }).finally(() => {
+            globalThis.__swRestartStep2Done = true;
+          });
+        })()
+        "#,
+    )
+    .expect("step 2 probe should evaluate");
+
+    drain_service_worker_test_until_eval_equals(
+        &mut vm,
+        &browser_context_runtime,
+        &loader,
+        "String(globalThis.__swRestartStep2Done)",
+        "true",
+    )
+    .await;
+    assert_eq!(
+        vm.eval("String(globalThis.__swRestartStep2Probe)").unwrap(),
+        r#"{"restartedVersion":"v1","topLevelOutcome":"resolved","topLevelSameRegistration":true,"afterVersion":"v2"}"#
+    );
+
+    server
+        .await
+        .expect("service worker restart update server should finish");
+}

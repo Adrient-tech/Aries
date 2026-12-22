@@ -1,0 +1,18 @@
+[package]
+license.workspace = true
+name = "aries-v8-init"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+parking_lot = "0.12"
+v8 = "152.2.0"
+
+[target.aarch64-apple-ios.dependencies]
+v8 = { version = "152.2.0", features = ["v8_enable_pointer_compression"] }
+
+[target.'cfg(target_env = "ohos")'.dependencies]
+v8 = { version = "152.2.0", features = ["v8_enable_pointer_compression"] }
+
+[lints]
+workspace = true

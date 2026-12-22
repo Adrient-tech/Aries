@@ -1,0 +1,83 @@
+[package]
+license.workspace = true
+name = "aries-core"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+default = ["devtools"]
+devtools = ["aries-renderer-v8/devtools"]
+# Audio and video playback (engine/paint/aries-video): FFmpeg 8.1 through
+# rsmpeg, linked statically from scripts/build_ffmpeg.sh. Decodes H.264,
+# H.265, VP8, VP9, AV1 (dav1d), Theora, AAC, Opus, Vorbis, MP3, FLAC and PCM
+# from MP4, WebM, Ogg, MP3, FLAC and WAV, with VA-API hardware decoding.
+media-ext = ["aries-renderer-v8/media-ext"]
+# Speaker output on Linux through cpal (ALSA; PipeWire and PulseAudio
+# provide ALSA devices). Needs libasound2-dev to build.
+linux-audio = ["media-ext", "aries-renderer-v8/linux-audio"]
+aries = ["devtools", "dep:aries-paint", "aries-paint?/aries", "aries-renderer-v8/aries"]
+ace-protocol = ["devtools", "aries-renderer-v8/ace-protocol"]
+# Compile renderer-only testing and diagnostic projections. This is not part of
+# normal browser behavior and must stay disabled in production builds.
+test-support = ["aries-renderer-v8/test-support"]
+# Forward the renderer's WPT-only test harness globals. This must stay opt-in:
+# normal Aries pages should not expose `window.webdriver` / `window.WebDriver`.
+wpt-extensions = ["aries-renderer-v8/wpt-extensions"]
+
+[dependencies]
+anyhow = "1.0.100"
+bytes = "1"
+http = "1"
+aries-browser-profile = { path = "../../storage/aries-browser-profile" }
+# Ad and tracker blocking (adblock-rust with EasyList / EasyPrivacy).
+aries-content-blocker = { path = "../../net/aries-content-blocker" }
+aries-dom = { path = "../../dom/aries-dom" }
+aries-gpu-layer = { path = "../../script/aries-gpu-layer" }
+aries-compositor = { path = "../../compositor/aries-compositor" }
+aries-layout = { path = "../../layout/aries-layout" }
+aries-file-api = { path = "../../script/aries-file-api" }
+aries-header-field = { path = "../../net/aries-header-field" }
+aries-parser = { path = "../../dom/aries-parser" }
+aries-page-types = { path = "../aries-types/aries-page-types" }
+aries-paint = { path = "../../paint/aries-paint", optional = true }
+aries-renderer-v8 = { path = "../../script/aries-renderer-v8", default-features = false }
+aries-selector = { path = "../../dom/aries-selector" }
+aries-sqlite = { path = "../../storage/aries-sqlite" }
+aries-storage-key = { path = "../../storage/aries-storage-key" }
+aries-storage-service = { path = "../../storage/aries-storage-service" }
+aries-url = { path = "../../net/aries-url" }
+aries-web-mime = { path = "../../net/aries-web-mime" }
+aries-cookie-db = { path = "../../net/aries-cookie-db" }
+aries-web-storage = { path = "../../storage/aries-web-storage" }
+aries-cookie-jar = { path = "../../net/aries-cookie-jar" }
+aries-fetch = { path = "../../net/aries-fetch" }
+parking_lot = "0.12"
+percent-encoding = "2.3"
+sanitize-filename = "=0.6.0"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.145"
+tempfile = "3.27.0"
+tokio = { version = "1.51.0", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+thiserror = "2.0.17"
+tracing = "0.1.41"
+url = "2.5.7"
+
+[dev-dependencies]
+aries-indexeddb = { path = "../../storage/aries-indexeddb" }
+aries-fetch = { path = "../../net/aries-fetch", features = ["test-support"] }
+aries-parser = { path = "../../dom/aries-parser", features = ["test-support"] }
+# Integration tests compile aries-core as a normal dependency, so `cfg(test)` in
+# aries-renderer-v8 would not apply. Enable the renderer feature through this
+# dev-dependency instead; production dependencies keep it disabled by default.
+aries-renderer-v8 = { path = "../../script/aries-renderer-v8", features = ["test-support", "wpt-extensions"] }
+aries-test-support = { path = "../../../tools/aries-test-support" }
+aries-wpt-compat = { path = "../../../tools/aries-wpt-compat" }
+strip-ansi-escapes = "0.2.1"
+static_assertions = "1.1.0"
+
+[[test]]
+name = "viewport"
+required-features = ["aries"]
+
+[lints]
+workspace = true

@@ -1,0 +1,17 @@
+[package]
+license.workspace = true
+name = "aries-process"
+version = "0.1.0"
+edition = "2024"
+description = "Aries process model: helper process spawning, the network helper, renderer-process protocol and site isolation keys."
+
+[dependencies]
+aries-ipc = { path = "../aries-ipc" }
+aries-sandbox = { path = "../aries-sandbox" }
+aries-site = { path = "../../net/aries-site" }
+# Same features as the browser crate and aries-fetch, so nothing new is built.
+curl = { version = "0.4.51", default-features = false, features = ["http2", "ssl", "static-curl"] }
+url = "2.5.7"
+
+[lints]
+workspace = true

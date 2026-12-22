@@ -1,0 +1,13 @@
+[package]
+license.workspace = true
+name = "aries-compositor"
+version = "0.1.0"
+edition = "2024"
+description = "Aries compositor: layer tree, threaded scrolling, compositor animations, tiling and the compositor thread."
+
+[dependencies]
+aries-ipc = { path = "../../core/aries-ipc" }
+parking_lot = "0.12"
+
+[lints]
+workspace = true

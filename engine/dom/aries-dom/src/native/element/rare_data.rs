@@ -1,0 +1,272 @@
+use std::sync::{Arc, LazyLock};
+
+use super::svg::SvgDomState;
+use super::{Attribute, CustomElementState, ElementControlState};
+use crate::forms::{InputType, InputValueSanitizationContext};
+use crate::native::NativeNodeId;
+
+static EMPTY_CONTROL_STATE: LazyLock<ElementControlState> =
+    LazyLock::new(ElementControlState::default);
+
+/// State that is absent from the common `Element` record until an element
+/// actually needs one of the stateful Web API surfaces.
+///
+/// The boxed header keeps uncommon identity fields and optional state components
+/// behind one pointer. Node snapshots share each component until it is changed.
+#[derive(Debug, Clone, Default)]
+pub(super) struct ElementRareData {
+    payload: Option<Box<ElementRareDataPayload>>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct ElementRareDataPayload {
+    control_state: Option<Arc<ElementControlState>>,
+    svg_state: Option<Arc<SvgDomState>>,
+    custom_element_state: Option<CustomElementState>,
+    custom_element_is_name: Option<String>,
+    parser_associated_form_owner: Option<NativeNodeId>,
+    template_contents: Option<NativeNodeId>,
+}
+
+impl ElementRareDataPayload {
+    fn is_empty(&self) -> bool {
+        self.control_state.is_none()
+            && self.svg_state.is_none()
+            && self.custom_element_state.is_none()
+            && self.custom_element_is_name.is_none()
+            && self.parser_associated_form_owner.is_none()
+            && self.template_contents.is_none()
+    }
+}
+
+impl ElementRareData {
+    pub(super) fn from_element_parts(
+        namespace: &str,
+        local_name: &str,
+        attributes: &[Attribute],
+        custom_element_state: CustomElementState,
+    ) -> Self {
+        let control_state =
+            ElementControlState::from_element_parts(namespace, local_name, attributes)
+                .map(Arc::new);
+        let custom_element_state = (custom_element_state != CustomElementState::Uncustomized)
+            .then_some(custom_element_state);
+        if control_state.is_none() && custom_element_state.is_none() {
+            return Self::default();
+        }
+        Self {
+            payload: Some(Box::new(ElementRareDataPayload {
+                control_state,
+                svg_state: None,
+                custom_element_state,
+                custom_element_is_name: None,
+                parser_associated_form_owner: None,
+                template_contents: None,
+            })),
+        }
+    }
+
+    pub(super) fn control_state(&self) -> &ElementControlState {
+        self.payload
+            .as_deref()
+            .and_then(|payload| payload.control_state.as_deref())
+            .unwrap_or(&EMPTY_CONTROL_STATE)
+    }
+
+    pub(super) fn control_state_mut(&mut self) -> &mut ElementControlState {
+        Arc::make_mut(
+            self.payload_mut()
+                .control_state
+                .get_or_insert_with(Arc::default),
+        )
+    }
+
+    pub(super) fn svg_state(&self) -> Option<&SvgDomState> {
+        self.payload.as_deref()?.svg_state.as_deref()
+    }
+
+    pub(super) fn svg_state_mut(&mut self) -> &mut SvgDomState {
+        Arc::make_mut(
+            self.payload_mut()
+                .svg_state
+                .get_or_insert_with(Arc::default),
+        )
+    }
+
+    pub(super) fn invalidate_svg_attribute(&mut self, namespace: &str, local_name: &str) {
+        let Some(payload) = self.payload.as_deref_mut() else {
+            return;
+        };
+        let Some(svg_state) = payload.svg_state.as_mut() else {
+            return;
+        };
+        if let Some(index) = svg_state.attribute_index(namespace, local_name)
+            && Arc::make_mut(svg_state).remove(index)
+        {
+            payload.svg_state = None;
+            self.release_empty_payload();
+        }
+    }
+
+    pub(super) fn clear_explicit_element_references(&mut self, attribute: &str) {
+        if let Some(control_state) = self
+            .payload
+            .as_deref_mut()
+            .and_then(|payload| payload.control_state.as_mut())
+        {
+            Arc::make_mut(control_state).clear_explicit_element_references(attribute);
+        }
+    }
+
+    pub(super) fn custom_element_state(&self) -> CustomElementState {
+        self.payload
+            .as_deref()
+            .and_then(|payload| payload.custom_element_state)
+            .unwrap_or(CustomElementState::Uncustomized)
+    }
+
+    pub(super) fn set_custom_element_state(&mut self, state: CustomElementState) -> bool {
+        if self.custom_element_state() == state {
+            return false;
+        }
+
+        if state == CustomElementState::Uncustomized {
+            if let Some(payload) = self.payload.as_deref_mut() {
+                payload.custom_element_state = None;
+            }
+        } else {
+            self.payload_mut().custom_element_state = Some(state);
+        }
+        self.release_empty_payload();
+        true
+    }
+
+    pub(super) fn custom_element_is_name(&self) -> Option<&str> {
+        self.payload
+            .as_deref()
+            .and_then(|payload| payload.custom_element_is_name.as_deref())
+    }
+
+    pub(super) fn set_custom_element_is_name(&mut self, is_name: Option<String>) -> bool {
+        if self.custom_element_is_name() == is_name.as_deref() {
+            return false;
+        }
+
+        if let Some(is_name) = is_name {
+            self.payload_mut().custom_element_is_name = Some(is_name);
+        } else if let Some(payload) = self.payload.as_deref_mut() {
+            payload.custom_element_is_name = None;
+        }
+        self.release_empty_payload();
+        true
+    }
+
+    pub(super) fn parser_associated_form_owner(&self) -> Option<NativeNodeId> {
+        self.payload
+            .as_deref()
+            .and_then(|payload| payload.parser_associated_form_owner)
+    }
+
+    pub(super) fn set_parser_associated_form_owner(&mut self, owner: Option<NativeNodeId>) -> bool {
+        if self.parser_associated_form_owner() == owner {
+            return false;
+        }
+
+        if let Some(owner) = owner {
+            self.payload_mut().parser_associated_form_owner = Some(owner);
+        } else if let Some(payload) = self.payload.as_deref_mut() {
+            payload.parser_associated_form_owner = None;
+        }
+        self.release_empty_payload();
+        true
+    }
+
+    pub(super) fn template_contents(&self) -> Option<NativeNodeId> {
+        self.payload
+            .as_deref()
+            .and_then(|payload| payload.template_contents)
+    }
+
+    pub(super) fn set_template_contents(&mut self, template_contents: Option<NativeNodeId>) {
+        if self.template_contents() == template_contents {
+            return;
+        }
+
+        if let Some(template_contents) = template_contents {
+            self.payload_mut().template_contents = Some(template_contents);
+        } else if let Some(payload) = self.payload.as_deref_mut() {
+            payload.template_contents = None;
+        }
+        self.release_empty_payload();
+    }
+
+    pub(super) fn sync_control_state_from_attribute(
+        &mut self,
+        namespace: &str,
+        local_name: &str,
+        input_type: InputType,
+        input_context: InputValueSanitizationContext<'_>,
+        attribute_name: &str,
+        attribute_value: Option<&str>,
+    ) {
+        if let Some(control_state) = self
+            .payload
+            .as_deref_mut()
+            .and_then(|payload| payload.control_state.as_mut())
+        {
+            Arc::make_mut(control_state).sync_from_attribute_parts(
+                namespace,
+                local_name,
+                input_type,
+                input_context,
+                attribute_name,
+                attribute_value,
+            );
+            return;
+        }
+
+        // A nonce has an observable distinction between null and the empty
+        // string. Other attribute-backed control state belongs to element
+        // kinds whose state is materialized during construction. Setting or
+        // removing an unrelated attribute must leave an ordinary element
+        // allocation-free.
+        if attribute_name != "nonce" || attribute_value.is_none() {
+            return;
+        }
+
+        self.control_state_mut().sync_from_attribute_parts(
+            namespace,
+            local_name,
+            input_type,
+            input_context,
+            attribute_name,
+            attribute_value,
+        );
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_materialized(&self) -> bool {
+        self.payload.is_some()
+    }
+
+    fn payload_mut(&mut self) -> &mut ElementRareDataPayload {
+        self.payload
+            .get_or_insert_with(|| Box::new(ElementRareDataPayload::default()))
+    }
+
+    fn release_empty_payload(&mut self) {
+        if self
+            .payload
+            .as_deref()
+            .is_some_and(ElementRareDataPayload::is_empty)
+        {
+            self.payload = None;
+        }
+    }
+}
+
+#[test]
+fn rare_header_contains_only_component_pointers_and_associations() {
+    assert_eq!(size_of::<ElementRareData>(), size_of::<usize>());
+    assert!(size_of::<ElementRareDataPayload>() <= 64);
+}

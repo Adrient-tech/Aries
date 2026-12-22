@@ -1,0 +1,11 @@
+[package]
+name = "aries-url-policy"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+aries-url = { path = "../aries-url" }
+url = "2.5.7"
+
+[lints]
+workspace = true

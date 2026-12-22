@@ -1,0 +1,15 @@
+[package]
+license.workspace = true
+name = "aries-parkable-image"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+aries-disk-pool = { path = "../../core/aries-disk-pool" }
+parking_lot = "0.12"
+
+[dev-dependencies]
+aries-disk-pool = { path = "../../core/aries-disk-pool", features = ["test-support"] }
+
+[lints]
+workspace = true

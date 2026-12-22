@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Name=Aries
+GenericName=Web Browser
+Comment=The AI Browser that Thinks Ahead, by Adrient
+# @EXEC@ is replaced by scripts/install.sh with the installed binary path.
+# %u (one address) because Aries opens a single start address per launch.
+Exec=@EXEC@ %u
+Icon=org.adrient.aries
+Terminal=false
+Categories=Network;WebBrowser;
+Keywords=browser;web;internet;ai;
+MimeType=text/html;application/xhtml+xml;x-scheme-handler/http;x-scheme-handler/https;
+StartupNotify=true
+StartupWMClass=org.adrient.aries

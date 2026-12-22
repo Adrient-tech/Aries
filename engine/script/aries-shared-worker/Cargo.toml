@@ -1,0 +1,12 @@
+[package]
+license.workspace = true
+name = "aries-shared-worker"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+aries-storage-key = { path = "../../storage/aries-storage-key" }
+parking_lot = "0.12"
+
+[lints]
+workspace = true

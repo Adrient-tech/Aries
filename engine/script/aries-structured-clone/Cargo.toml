@@ -1,0 +1,9 @@
+[package]
+license.workspace = true
+name = "aries-structured-clone"
+version = "0.1.0"
+edition = "2024"
+description = "Renderer-neutral structured clone wire payload types for Aries"
+
+[lints]
+workspace = true

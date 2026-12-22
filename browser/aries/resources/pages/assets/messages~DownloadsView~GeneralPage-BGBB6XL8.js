@@ -1,0 +1,1 @@
+import{t as e}from"./messages~OnboardingApp~AriesPage-C0ZObcal.js";var t=((t={},n={})=>(n.locale??e(),`Downloads are temporarily unavailable. Try again.`)),n=((t={},n={})=>(n.locale??e(),`Downloads are not supported on this platform yet.`));export{t as n,n as t};

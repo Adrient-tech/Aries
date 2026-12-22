@@ -1,0 +1,14 @@
+{
+  "name": "aries-cdp-smoke-node-clients",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT OR Apache-2.0",
+  "description": "Pinned Node client dependencies for the Aries CDP smoke suite",
+  "engines": {
+    "node": ">=22"
+  },
+  "devDependencies": {
+    "chrome-remote-interface": "0.34.0",
+    "puppeteer-core": "24.30.0"
+  }
+}

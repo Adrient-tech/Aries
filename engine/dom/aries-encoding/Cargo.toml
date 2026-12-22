@@ -1,0 +1,15 @@
+[package]
+license.workspace = true
+name = "aries-encoding"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+aries-header-field = { path = "../../net/aries-header-field" }
+encoding_rs = "0.8"
+aries-charset-parser = { path = "../../net/aries-charset-parser" }
+aries-content-type = { path = "../../net/aries-content-type" }
+aries-web-mime = { path = "../../net/aries-web-mime" }
+
+[lints]
+workspace = true

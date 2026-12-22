@@ -1,0 +1,20 @@
+[package]
+license.workspace = true
+name = "aries-webgl"
+version = "0.1.0"
+edition = "2024"
+description = "Headless OpenGL ES context and drawing buffer for Aries WebGL 1/2 (EGL, no windowing)"
+
+[dependencies]
+# Shared dmabuf image and layer slot types (zero-copy path to the window).
+aries-gpu-layer = { path = "../aries-gpu-layer" }
+# Loads libEGL at run time. When it is missing, WebGL is simply unavailable
+# (getContext returns null); the browser still starts.
+khronos-egl = { version = "6", features = ["dynamic"] }
+# The start-up probe renders into a shared image and reads it back through
+# Vulkan (same versions as aries-gpu-layer and aries-paint).
+wgpu = "29"
+pollster = "0.4"
+
+[lints]
+workspace = true

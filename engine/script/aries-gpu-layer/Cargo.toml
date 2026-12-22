@@ -1,0 +1,19 @@
+[package]
+license.workspace = true
+name = "aries-gpu-layer"
+version = "0.1.0"
+edition = "2024"
+description = "GPU layers for Aries: canvas frames (WebGL, WebGPU, video) that reach the window without a CPU copy"
+
+[dependencies]
+# Raw Vulkan calls to allocate dmabuf-exportable images on the window's device.
+# Same version wgpu-hal 29 uses.
+ash = "0.38"
+libc = "0.2"
+tracing = "0.1.41"
+# Same major version and default features as engine/paint/aries-paint and the
+# window renderer, so the workspace builds one wgpu.
+wgpu = "29"
+
+[lints]
+workspace = true

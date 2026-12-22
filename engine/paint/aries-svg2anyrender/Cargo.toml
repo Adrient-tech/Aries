@@ -1,0 +1,21 @@
+[package]
+name = "aries-svg2anyrender"
+version = "0.1.0"
+edition = "2024"
+description = "Append native Aries SVG scenes to an AnyRender paint scene"
+license.workspace = true
+
+[dependencies]
+anyrender.workspace = true
+aries-layout = { path = "../../layout/aries-layout" }
+aries-paint = { path = "../aries-paint", default-features = false }
+thiserror = "2.0.17"
+
+[dev-dependencies]
+anyrender_vello_cpu.workspace = true
+aries-svg-dom = { path = "../../dom/aries-svg-dom" }
+peniko = "0.6.0"
+url = "2.5.7"
+
+[lints]
+workspace = true

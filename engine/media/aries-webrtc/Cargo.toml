@@ -1,0 +1,40 @@
+[package]
+name = "aries-webrtc"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+description = "Aries WebRTC: RTCPeerConnection and RTCDataChannel on webrtc-rs, with H.264, VP8, VP9, AV1, Opus and G.711."
+
+[features]
+# H.264 through Cisco OpenH264 built from source. OWNER DECISION: that build does
+# not carry Cisco's patent licence (only Cisco's prebuilt binary does). Build with
+# `--no-default-features` to ship without H.264; VP8/VP9/AV1 then carry video.
+default = ["h264"]
+h264 = ["dep:openh264"]
+
+[dependencies]
+aries-capture = { path = "../aries-capture", default-features = false }
+aries-image = { path = "../../paint/aries-image" }
+async-trait = "0.1"
+base64 = "0.22"
+bytes = "1"
+parking_lot = "0.12"
+# Key pair for RTCPeerConnection.generateCertificate(); must match the rcgen
+# version `webrtc` uses (check `cargo tree -i rcgen`).
+rcgen = "0.13"
+serde_json = "1"
+tokio = { version = "1.51.0", features = ["rt-multi-thread", "sync", "time", "macros"] }
+# Classic async webrtc-rs API (0.18 and later move to a sans-IO rewrite).
+# The `pem` feature exposes the certificate expiry through `serialize_pem`.
+webrtc = { version = "0.17", features = ["pem"] }
+# Cisco OpenH264 built from bundled source (feature `h264`): encodes and decodes H.264 with no
+# system codec library. Install `nasm` for a 3x speed-up (optional).
+openh264 = { version = "0.9", optional = true }
+# libopus, bundled by audiopus_sys (needs cmake at build time).
+opus = "0.3"
+# FFmpeg 8.1 as linked by aries-video (scripts/build_ffmpeg.sh): VP8, VP9 and
+# AV1 (dav1d) decoders for receiving.
+rsmpeg = { git = "https://github.com/lexmount/rsmpeg", rev = "a9fb542d8e2f0ca45e5d53ebe7a5033bb6487d2e", default-features = false, features = ["ffmpeg8_1"] }
+
+[lints]
+workspace = true

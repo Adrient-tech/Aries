@@ -1,0 +1,11 @@
+[package]
+license.workspace = true
+name = "aries-trace"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+libc = "0.2"
+
+[lints]
+workspace = true

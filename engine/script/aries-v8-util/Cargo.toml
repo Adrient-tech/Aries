@@ -1,0 +1,18 @@
+[package]
+license.workspace = true
+name = "aries-v8-util"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+widestring = "1.2.1"
+aries-inspector-json = { path = "../../../agent/aries-inspector-json" }
+aries-web-errors = { path = "../aries-web-errors" }
+serde_json = "1.0.145"
+v8 = "152.2.0"
+
+[dev-dependencies]
+aries-v8-test-util = { path = "../aries-v8-test-util" }
+
+[lints]
+workspace = true

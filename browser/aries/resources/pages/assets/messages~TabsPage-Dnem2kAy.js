@@ -1,0 +1,1 @@
+import{t as e}from"./messages~OnboardingApp~AriesPage-C0ZObcal.js";var t=((t={},n={})=>(n.locale??e(),`Archive`)),n=((t={},n={})=>(n.locale??e(),`Closing`)),r=((t={},n={})=>(n.locale??e(),`Opening`));export{n,t as r,r as t};

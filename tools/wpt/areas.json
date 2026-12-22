@@ -1,0 +1,285 @@
+{
+ "_comment": "Curated WPT paths per feature area. paths are WPT-root relative; a directory expands to every testharness test below it. task = the wave-2 task (docs/ARIES_FEATURE_PLAN.md) that should move this area's pass rate.",
+ "areas": {
+  "dom-core": {
+   "task": "W0",
+   "title": "DOM core: nodes, events, ranges, traversal, abort",
+   "paths": [
+    "dom/nodes/",
+    "dom/events/",
+    "dom/ranges/",
+    "dom/traversal/",
+    "dom/collections/",
+    "dom/lists/",
+    "dom/abort/"
+   ]
+  },
+  "html-dom": {
+   "task": "W0",
+   "title": "HTML DOM reflection and elements",
+   "paths": [
+    "html/dom/",
+    "html/semantics/forms/",
+    "html/semantics/scripting-1/"
+   ]
+  },
+  "canvas": {
+   "task": "W21",
+   "title": "Canvas 2D and OffscreenCanvas",
+   "paths": [
+    "html/canvas/element/",
+    "html/canvas/offscreen/"
+   ]
+  },
+  "web-animations": {
+   "task": "W1",
+   "title": "Web Animations, CSS animations and transitions",
+   "paths": [
+    "web-animations/",
+    "css/css-animations/",
+    "css/css-transitions/"
+   ]
+  },
+  "svg-smil": {
+   "task": "W2",
+   "title": "SVG animation and SVG DOM",
+   "paths": [
+    "svg/animations/",
+    "svg/types/scripted/",
+    "svg/linking/scripted/"
+   ]
+  },
+  "scroll-css": {
+   "task": "W3",
+   "title": "scroll-behavior, scroll snap, scroll-driven animations",
+   "paths": [
+    "css/css-scroll-snap/",
+    "scroll-animations/",
+    "css/cssom-view/"
+   ]
+  },
+  "web-audio": {
+   "task": "W4",
+   "title": "Web Audio",
+   "paths": [
+    "webaudio/"
+   ]
+  },
+  "webrtc": {
+   "task": "W5",
+   "title": "WebRTC",
+   "paths": [
+    "webrtc/"
+   ]
+  },
+  "media-capture": {
+   "task": "W5",
+   "title": "getUserMedia, enumerateDevices, getDisplayMedia",
+   "paths": [
+    "mediacapture-streams/",
+    "mediacapture-fromelement/",
+    "screen-capture/",
+    "mediacapture-image/"
+   ]
+  },
+  "workers": {
+   "task": "W6",
+   "title": "Workers, shared workers, service workers, Cache, Background Sync",
+   "paths": [
+    "workers/",
+    "service-workers/",
+    "background-sync/"
+   ]
+  },
+  "webcodecs": {
+   "task": "W7",
+   "title": "WebCodecs, MediaRecorder, PiP, Media Session",
+   "paths": [
+    "webcodecs/",
+    "mediacapture-record/",
+    "picture-in-picture/",
+    "mediasession/"
+   ]
+  },
+  "platform-ui": {
+   "task": "W8",
+   "title": "Popover, dialog, EyeDropper, Wake Lock, Cookie Store, Sanitizer, Trusted Types, Highlight",
+   "paths": [
+    "html/semantics/popovers/",
+    "html/semantics/interactive-elements/the-dialog-element/",
+    "screen-wake-lock/",
+    "cookiestore/",
+    "sanitizer-api/",
+    "trusted-types/",
+    "css/css-highlight-api/"
+   ]
+  },
+  "notifications-push": {
+   "task": "W8",
+   "title": "Notifications and Push",
+   "paths": [
+    "notifications/",
+    "push-api/"
+   ]
+  },
+  "speech": {
+   "task": "W8",
+   "title": "Speech synthesis and recognition",
+   "paths": [
+    "speech-api/"
+   ]
+  },
+  "platform-io": {
+   "task": "W8",
+   "title": "Geolocation, Clipboard, File System Access, Payment Request",
+   "paths": [
+    "geolocation/",
+    "clipboard-apis/",
+    "file-system-access/",
+    "payment-request/"
+   ]
+  },
+  "devices": {
+   "task": "W9",
+   "title": "WebXR, WebUSB, WebHID, Web Serial, Web MIDI, Web Bluetooth, Gamepad",
+   "paths": [
+    "webxr/",
+    "webusb/",
+    "webhid/",
+    "serial/",
+    "webmidi/",
+    "bluetooth/",
+    "gamepad/"
+   ]
+  },
+  "webauthn": {
+   "task": "W12",
+   "title": "WebAuthn and credential management",
+   "paths": [
+    "webauthn/",
+    "credential-management/"
+   ]
+  },
+  "layout-fonts": {
+   "task": "W14",
+   "title": "Fonts and text layout",
+   "paths": [
+    "css/css-fonts/",
+    "css/css-font-loading/",
+    "css/css-text/",
+    "css/css-writing-modes/"
+   ]
+  },
+  "print-find": {
+   "task": "W13",
+   "title": "Printing and page media",
+   "paths": [
+    "css/css-page/",
+    "css/css-break/"
+   ]
+  },
+  "storage": {
+   "task": "W10",
+   "title": "Web storage, IndexedDB, StorageManager, Storage Buckets",
+   "paths": [
+    "webstorage/",
+    "IndexedDB/",
+    "storage/"
+   ]
+  },
+  "fetch-net": {
+   "task": "W0",
+   "title": "Fetch, XHR, URL, WebSocket, streams, encoding",
+   "paths": [
+    "fetch/api/",
+    "xhr/",
+    "url/",
+    "websockets/",
+    "streams/",
+    "encoding/"
+   ]
+  },
+  "css-core": {
+   "task": "W0",
+   "title": "CSS selectors, values, cascade, OM",
+   "paths": [
+    "css/selectors/",
+    "css/css-values/",
+    "css/css-cascade/",
+    "css/cssom/",
+    "css/css-variables/"
+   ]
+  },
+  "css-layout": {
+   "task": "W14",
+   "title": "Flexbox, grid, box model",
+   "paths": [
+    "css/css-flexbox/",
+    "css/css-grid/",
+    "css/css-box/",
+    "css/css-position/"
+   ]
+  },
+  "observers": {
+   "task": "W0",
+   "title": "Intersection, Resize, Mutation, Performance observers; hr-time",
+   "paths": [
+    "intersection-observer/",
+    "resize-observer/",
+    "performance-timeline/",
+    "hr-time/",
+    "resource-timing/"
+   ]
+  },
+  "crypto": {
+   "task": "W0",
+   "title": "Web Crypto",
+   "paths": [
+    "WebCryptoAPI/"
+   ]
+  },
+  "input-events": {
+   "task": "W13",
+   "title": "UI events and pointer events",
+   "paths": [
+    "uievents/",
+    "pointerevents/",
+    "touch-events/",
+    "input-events/"
+   ]
+  },
+  "navigation-permissions": {
+   "task": "W15",
+   "title": "Navigation API, history, permissions, permissions-policy",
+   "paths": [
+    "navigation-api/",
+    "permissions/",
+    "permissions-policy/",
+    "html/browsers/history/"
+   ]
+  },
+  "webgl-gpu": {
+   "task": "T4",
+   "title": "WebGL and WebGPU (needs GPU)",
+   "paths": [
+    "webgl/",
+    "webgpu/"
+   ]
+  },
+  "fingerprint-surface": {
+   "task": "W0",
+   "title": "navigator, screen, window surface, user-agent client hints",
+   "paths": [
+    "html/webappapis/system-state-and-capabilities/",
+    "user-timing/",
+    "client-hints/",
+    "css/mediaqueries/",
+    "orientation-event/",
+    "screen-orientation/",
+    "device-memory/",
+    "netinfo/",
+    "battery-status/"
+   ]
+  }
+ }
+}

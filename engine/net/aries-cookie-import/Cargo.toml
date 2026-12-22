@@ -1,0 +1,31 @@
+[package]
+license.workspace = true
+name = "aries-cookie-import"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.100"
+base64 = "0.22.1"
+aries-browser-profile = { path = "../../storage/aries-browser-profile" }
+aries-cookie-cache = { path = "../aries-cookie-cache" }
+aries-cookie-db = { path = "../aries-cookie-db" }
+aries-cookie-jar = { path = "../aries-cookie-jar" }
+aries-crypto = { path = "../aries-crypto" }
+aries-leveldb-parser = { path = "../../storage/aries-leveldb-parser" }
+aries-sqlite = { path = "../../storage/aries-sqlite" }
+aries-web-storage = { path = "../../storage/aries-web-storage" }
+# Keep imports self-contained; .cargo/config.toml trims unused SQLite C extensions.
+rusqlite = { version = "0.40.2", features = ["bundled"] }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.145"
+snap = "1.1.1"
+tempfile = "3.23.0"
+time = "0.3.44"
+
+[dev-dependencies]
+# Generate real LevelDB fixtures and compare the read-only importer with the engine.
+rusty-leveldb = "4.0.1"
+
+[lints]
+workspace = true

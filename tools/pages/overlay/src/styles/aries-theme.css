@@ -1,0 +1,12 @@
+/* Aries accents over the upstream UI's theme tokens. The default theme id is "aries"
+ * (see rebrand.py); the palette colors come from browser/aries/src/settings.rs
+ * (PaletteId::gradient). Modified from the upstream UI (MPL-2.0). */
+:root {
+  --aries-blue: #54a7f2;
+  --aries-violet: #766ee8;
+}
+html,
+body {
+  margin: 0;
+  height: 100%;
+}

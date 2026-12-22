@@ -1,0 +1,14 @@
+[package]
+license.workspace = true
+name = "aries-ipc"
+version = "0.1.0"
+edition = "2024"
+description = "Small framed binary IPC for Aries helper processes: a hand-written codec, a Unix socket channel with fd passing, and memfd shared buffers."
+
+# Only libc (already in the tree). No serde/bincode: the codec below is ~200 lines
+# and keeps every size check visible, which matters for untrusted peers.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[lints]
+workspace = true

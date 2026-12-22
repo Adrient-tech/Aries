@@ -1,0 +1,23 @@
+[package]
+license.workspace = true
+name = "aries-a11y"
+version = "0.1.0"
+edition = "2024"
+description = "Accessibility for Aries: AT-SPI2 bridge for Orca, and system accessibility preferences."
+
+[dependencies]
+parking_lot = "0.12"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.145"
+# The window toolkit already publishes the app through AccessKit; the page
+# tree is converted to the same node type (`access.rs`).
+accesskit = "0.24"
+
+# The AT-SPI2 bridge is an ordinary D-Bus service on the accessibility bus.
+# Plain zbus (already in the lock file through gpui) is enough: the `atspi`
+# crate only offers client-side proxies, not a way to publish objects.
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = "5"
+
+[lints]
+workspace = true

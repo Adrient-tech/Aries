@@ -1,0 +1,16 @@
+[package]
+license.workspace = true
+name = "aries-devtools-bridge"
+version = "0.1.0"
+edition = "2024"
+description = "Serves the Chrome DevTools frontend and attaches it to the tabs of an Aries window through a tab delegate"
+
+[dependencies]
+axum = { version = "0.8.6", features = ["ws"] }
+futures-util = "0.3.31"
+percent-encoding = "2.3"
+serde_json = "1.0.145"
+tokio = { version = "1.53.3", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+
+[lints]
+workspace = true

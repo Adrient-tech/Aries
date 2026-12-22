@@ -1,0 +1,22 @@
+<!doctype html>
+<meta charset="utf-8">
+<script src="/wpt/resources/testharness.js"></script>
+<script src="/wpt/resources/testharnessreport.js"></script>
+<script src="/wpt/resources/aries-wpt-adapter.js"></script>
+<script>
+test(function () {
+  const iterator = new URLSearchParams("a=1&b=2").entries();
+  assert_array_equals(iterator.next().value, ["a", "1"]);
+  assert_false("__ariesUrlSearchParamsIteratorTarget" in iterator);
+  assert_false("__ariesUrlSearchParamsIteratorIndex" in iterator);
+  assert_false("__ariesUrlSearchParamsIteratorKind" in iterator);
+  assert_false(Object.keys(iterator).includes("__ariesUrlSearchParamsIteratorIndex"));
+
+  iterator.__ariesUrlSearchParamsIteratorTarget = null;
+  iterator.__ariesUrlSearchParamsIteratorIndex = -100;
+  iterator.__ariesUrlSearchParamsIteratorKind = "keys";
+
+  assert_array_equals(iterator.next().value, ["b", "2"]);
+  assert_true(iterator.next().done);
+}, "URLSearchParams iterator internal state is hidden from JS properties");
+</script>

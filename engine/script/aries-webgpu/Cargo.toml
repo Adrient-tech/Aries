@@ -1,0 +1,20 @@
+[package]
+license.workspace = true
+name = "aries-webgpu"
+version = "0.1.0"
+edition = "2024"
+description = "WebGPU (navigator.gpu) for Aries, implemented on wgpu"
+
+[dependencies]
+aries-gpu-layer = { path = "../aries-gpu-layer" }
+aries-v8-util = { path = "../aries-v8-util" }
+naga = { version = "29", default-features = false, features = ["wgsl-in"] }
+pollster = "0.4"
+tracing = "0.1.41"
+v8 = "152.2.0"
+# Same major version and default features as engine/paint/aries-paint, so the
+# workspace builds one wgpu.
+wgpu = "29"
+
+[lints]
+workspace = true

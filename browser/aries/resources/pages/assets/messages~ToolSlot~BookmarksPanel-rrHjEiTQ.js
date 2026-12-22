@@ -1,0 +1,1 @@
+import{t as e}from"./messages~OnboardingApp~AriesPage-C0ZObcal.js";var t=((t={},n={})=>(n.locale??e(),`No bookmarks yet`)),n=((t={},n={})=>(n.locale??e(),`Bookmarks`));export{t as n,n as t};

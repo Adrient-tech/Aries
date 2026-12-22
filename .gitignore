@@ -1,0 +1,145 @@
+# ---------------------------------------------------------------
+# Aries .gitignore
+# ---------------------------------------------------------------
+
+# Rust build output (large, rebuilt by cargo)
+/target/
+**/target/
+*.rlib
+*.rmeta
+
+# Agent and helper working files (notes, audits, briefs, skills)
+/.agents/
+/.mlai/
+
+# Secrets and local settings. Never commit these.
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+*.keystore
+secrets/
+.pw
+*.pw
+release-signing/
+signing-key*
+
+# Machine-specific build environment written by scripts/build_ffmpeg.sh
+/.aries-env
+/.aries-env.tmp.*
+
+# Local profile, cache and runtime data
+/profile/
+/.profile/
+/cache/
+/tmp/
+/scratch/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+v8-code-cache/
+v8-snapshot/
+
+# Logs, crash dumps and profiling output
+*.log
+*.dmp
+perf.data*
+flamegraph*.svg
+callgrind.out.*
+*.trace
+
+# Backups and temporary files
+*.bak
+*.orig
+*.rej
+*.swp
+*.swo
+*~
+.#*
+\#*#
+*.tmp
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Editors and IDEs
+.vscode/
+.idea/
+*.iml
+.fleet/
+.history/
+
+# Node tooling used to build the built-in pages
+node_modules/
+.pnpm-store/
+.pnpm-debug.log*
+.npm/
+.yarn/
+.svelte-kit/
+.vite/
+.turbo/
+/tools/pages/work/
+/tools/pages/frame/
+/tools/pages/dist/
+
+# Python tooling
+__pycache__/
+*.pyc
+.venv/
+venv/
+.pytest_cache/
+
+# Test and benchmark output
+/tools/wpt/wpt-checkout/
+/tools/wpt/results/
+/tools/bench/results/
+screenshots-out/
+test-results/
+playwright-report/
+coverage/
+*.profraw
+*.profdata
+
+# Downloaded or generated bundles and packages
+/dist/
+/out/
+/release/
+*.deb
+*.rpm
+*.AppImage
+/*.tar.gz
+/*.tar.zst
+/*.zip
+/*.7z
+
+# Downloaded DevTools front end (fetched by tools/devtools/fetch_devtools.py)
+# Remove this line if you want to ship the files in the repository.
+# /browser/aries/resources/devtools/
+
+# Old local comparison, benchmark and timing scripts (not needed to build)
+/scripts/*-differential.py
+/scripts/*chromium-differential.py
+/scripts/playwright-*.mjs
+/scripts/run-*-compare.py
+/scripts/run-three-way-compare.py
+/scripts/reproduce-*.py
+/scripts/test-v8-isolate-timing*.py
+/scripts/capture-runtime-deep-responses.mjs
+/scripts/benchmark-ax-*.py
+/scripts/benchmark-inspector-sessions.mjs
+/scripts/js-bindgen-smoke.py
+/scripts/check-native-pdf.py
+/scripts/check-native-pdf.py.lock
+
+# Keep test fixtures even when they match a pattern above
+!/engine/storage/aries-leveldb-parser/tests/fixtures/
+!/engine/storage/aries-leveldb-parser/tests/fixtures/**
+
+# Release signing keys (made by scripts/release/gen-update-key.sh, kept outside the repo)
+/aries-release/
+update-private.pem
+*.update-private.pem
+/**/update-private.pem
+.config/aries-release/

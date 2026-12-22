@@ -1,0 +1,39 @@
+[package]
+name = "aries-layout"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+
+[features]
+aries = []
+
+[dependencies]
+style_traits = { package = "aries_style_traits", path = "../../../vendor/aries-style/style_traits" }
+brotlic = "0.8.2"
+cssparser = "0.38"
+euclid = "=0.22.14"
+icu_properties = "2.3.0"
+kurbo = "=0.13.1"
+aries-css-parse = { path = "../../style/aries-css-parse" }
+aries-image = { path = "../../paint/aries-image" }
+aries-svg = { path = "../../paint/aries-svg" }
+aries-system-fonts = { path = "../../core/aries-system-fonts" }
+aries-trace = { path = "../../core/aries-trace" }
+read-fonts = "0.41.0"
+slotmap = "1.1.1"
+aries_style = { workspace = true }
+aries_style_taffy = { workspace = true, default-features = false, features = ["std", "block", "flexbox", "grid", "floats"] }
+taffy = { version = "=0.15.0", default-features = false, features = ["std", "block_layout", "flexbox", "grid", "float_layout", "content_size", "calc", "detailed_layout_info"] }
+thiserror = "2.0.17"
+tracing = "0.1.41"
+unicode-segmentation = "1.13.2"
+wuff = { version = "0.2.9", default-features = false, features = ["z"] }
+
+[target.'cfg(not(target_env = "ohos"))'.dependencies]
+parley = "=0.11.0"
+
+[target.'cfg(target_env = "ohos")'.dependencies]
+parley = { version = "=0.11.0", default-features = false, features = ["std"] }
+
+[lints]
+workspace = true

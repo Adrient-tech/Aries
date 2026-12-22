@@ -1,0 +1,5 @@
+pub(super) const NAVIGATION_CURRENT_ENTRY_SLOT: &str = "__lmNavigationCurrentEntry";
+pub(super) const NAVIGATION_ACTIVATION_SLOT: &str = "__lmNavigationActivation";
+pub(super) const NAVIGATION_TRANSITION_SLOT: &str = "__lmNavigationTransition";
+pub(super) const WINDOW_RUNTIME_OWNER_SLOT: &str = "__ariesWindowRuntimeOwner";
+pub(super) use super::CHILD_BROWSING_CONTEXT_HANDLE_SLOT as WINDOW_CHILD_CONTEXT_HANDLE_SLOT;

@@ -1,0 +1,76 @@
+//! Picture-in-Picture interface members. Opening a native window still requires
+//! a presentation backend; these bindings do not manufacture a successful request.
+
+use crate::event_target;
+use crate::interfaces as web_api_interfaces;
+use aries_v8_util::{get_private_value, v8str};
+use aries_webapi_declare::WebApiFunctionTemplate;
+
+const WIDTH: &str = "__ariesPictureInPictureWindowWidth";
+const HEIGHT: &str = "__ariesPictureInPictureWindowHeight";
+const ON_RESIZE: &str = "__ariesPictureInPictureWindowOnresize";
+
+#[derive(WebApiFunctionTemplate)]
+#[webapi(interface = web_api_interfaces::PictureInPictureWindow, enumerable)]
+struct PictureInPictureWindowPrototype {
+    #[webapi(accessor_property, getter = dimension_getter, data = v8str(scope, WIDTH))]
+    width: (),
+    #[webapi(accessor_property, getter = dimension_getter, data = v8str(scope, HEIGHT))]
+    height: (),
+    #[webapi(accessor_property, getter = resize_handler_getter, setter = resize_handler_setter)]
+    onresize: (),
+}
+
+pub fn install<'s>(
+    scope: &mut v8::PinScope<'s, '_, ()>,
+    template: v8::Local<'s, v8::FunctionTemplate>,
+    name: &str,
+) {
+    if name == "PictureInPictureWindow" {
+        PictureInPictureWindowPrototype::initialize_prototype_template(
+            scope,
+            template.prototype_template(scope),
+        );
+    }
+}
+
+fn target<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    receiver: v8::Local<'s, v8::Object>,
+) -> v8::Local<'s, v8::Object> {
+    aries_webapi_declare::web_api_object_target(scope, receiver)
+        .expect("PictureInPictureWindow receiver was validated")
+}
+
+fn dimension_getter<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: v8::FunctionCallbackArguments<'s>,
+    mut rv: v8::ReturnValue<'_, v8::Value>,
+) {
+    let window = target(scope, args.this());
+    let slot = args.data().to_rust_string_lossy(scope);
+    // Closed windows have zero dimensions. No presentation backend currently
+    // produces an opened PictureInPictureWindow.
+    rv.set(
+        get_private_value(scope, window, &slot)
+            .unwrap_or_else(|| v8::Integer::new(scope, 0).into()),
+    );
+}
+
+fn resize_handler_getter<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: v8::FunctionCallbackArguments<'s>,
+    mut rv: v8::ReturnValue<'_, v8::Value>,
+) {
+    let window = target(scope, args.this());
+    rv.set(get_private_value(scope, window, ON_RESIZE).unwrap_or_else(|| v8::null(scope).into()));
+}
+
+fn resize_handler_setter<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: v8::FunctionCallbackArguments<'s>,
+    _rv: v8::ReturnValue<'_, v8::Value>,
+) {
+    let window = target(scope, args.this());
+    event_target::simple_object_event_set_handler(scope, window, "resize", ON_RESIZE, args.get(0));
+}

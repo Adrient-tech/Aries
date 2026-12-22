@@ -1,0 +1,249 @@
+//! Body-only application of Worker host/control records.
+//!
+//! These records share the Page Networking source, but they do not all enter
+//! the Page's V8 context. The selected-task dispatcher owns the ordinary
+//! checkpoint for every applied current task. Console publication and
+//! relay-terminal settlement remain body-only even though they do not enter
+//! V8 themselves; stale-target cleanup produces no current task completion.
+//! No branch owns callback-style child/runtime follow-up.
+
+use std::{cell::RefCell, rc::Rc};
+
+use anyhow::{Result, bail};
+
+use super::ScriptVm;
+use crate::{
+    native_bridge::PageScriptHost,
+    types::DedicatedWorkerId,
+    worker::{WorkerRuntimeEvent, WorkerToParentMessage},
+};
+
+/// What an authorized Worker host-bridge body actually did.
+///
+/// This is an execution result, not scheduler metadata. It can only be
+/// produced after the exact root Page has been authorized and the concrete
+/// Worker record has been consumed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum WorkerHostBridgeBodyEffect {
+    /// The record updated output/control state without entering the Page V8
+    /// context. The body performs no checkpoint itself; the applied current
+    /// Page task still owes its ordinary selected-task checkpoint.
+    StateAppliedWithoutPageContext,
+    /// The record entered the current Page context to update Worker-owned
+    /// network/control state. The body deliberately leaves the ordinary
+    /// task-end checkpoint to the selected-task dispatcher.
+    StateAppliedInPageContext,
+    /// The exact DedicatedWorker execution context or realm was already
+    /// retired. No current Page context was entered.
+    ExactTargetUnavailable,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum WorkerHostRecordOwner {
+    Dedicated,
+    Shared,
+}
+
+impl ScriptVm {
+    pub(crate) fn apply_current_worker_host_bridge_event_body(
+        &mut self,
+        event: WorkerRuntimeEvent,
+    ) -> Result<WorkerHostBridgeBodyEffect> {
+        if let Some(worker_id) = event.dedicated_worker_id()
+            && !self
+                ._context_host
+                .borrow_mut()
+                .worker_execution_context_is_current(worker_id)
+        {
+            return Ok(WorkerHostBridgeBodyEffect::ExactTargetUnavailable);
+        }
+
+        if let WorkerRuntimeEvent::Message { worker_id, message } = &event
+            && let WorkerToParentMessage::Console(message) = message.as_ref()
+        {
+            let applied = self
+                ._context_host
+                .borrow_mut()
+                .record_dedicated_worker_target_console_message(*worker_id, message.clone());
+            return Ok(if applied {
+                WorkerHostBridgeBodyEffect::StateAppliedWithoutPageContext
+            } else {
+                WorkerHostBridgeBodyEffect::ExactTargetUnavailable
+            });
+        }
+
+        if let WorkerRuntimeEvent::Message { worker_id, message } = &event
+            && let WorkerToParentMessage::RuntimeInspectorMessages(batches) = message.as_ref()
+        {
+            let applied = self
+                ._context_host
+                .borrow_mut()
+                .record_dedicated_worker_runtime_inspector_messages(*worker_id, batches.clone());
+            return Ok(if applied {
+                WorkerHostBridgeBodyEffect::StateAppliedWithoutPageContext
+            } else {
+                WorkerHostBridgeBodyEffect::ExactTargetUnavailable
+            });
+        }
+
+        match event {
+            WorkerRuntimeEvent::HostBridgeDrained { worker_id } => {
+                let applied = self
+                    ._context_host
+                    .borrow_mut()
+                    .mark_dedicated_worker_host_bridge_drained(worker_id);
+                Ok(if applied {
+                    WorkerHostBridgeBodyEffect::StateAppliedWithoutPageContext
+                } else {
+                    WorkerHostBridgeBodyEffect::ExactTargetUnavailable
+                })
+            }
+            WorkerRuntimeEvent::SharedWorkerMessage { message, .. } => {
+                self.apply_shared_worker_host_bridge_record_body(*message)
+            }
+            #[cfg(feature = "devtools")]
+            WorkerRuntimeEvent::Message {
+                message,
+                worker_id: _,
+            } if matches!(
+                message.as_ref(),
+                WorkerToParentMessage::RuntimeInspectorResponse(_)
+            ) =>
+            {
+                let WorkerToParentMessage::RuntimeInspectorResponse(publication) = *message else {
+                    unreachable!("the guarded Worker response variant must still match")
+                };
+                let published = self
+                    ._context_host
+                    .borrow()
+                    .publish_worker_runtime_inspector_response(publication);
+                Ok(if published {
+                    WorkerHostBridgeBodyEffect::StateAppliedWithoutPageContext
+                } else {
+                    WorkerHostBridgeBodyEffect::ExactTargetUnavailable
+                })
+            }
+            WorkerRuntimeEvent::Message { worker_id, message } => {
+                self.apply_dedicated_worker_host_bridge_record_body(worker_id, *message)
+            }
+        }
+    }
+
+    fn apply_shared_worker_host_bridge_record_body(
+        &mut self,
+        message: WorkerToParentMessage,
+    ) -> Result<WorkerHostBridgeBodyEffect> {
+        let context_host = self._context_host.clone();
+        self.with_default_context_scope(|_scope, _host_ptr| {
+            Self::apply_worker_host_bridge_record(
+                &context_host,
+                WorkerHostRecordOwner::Shared,
+                message,
+            )
+        })?;
+        Ok(WorkerHostBridgeBodyEffect::StateAppliedInPageContext)
+    }
+
+    fn apply_dedicated_worker_host_bridge_record_body(
+        &mut self,
+        worker_id: DedicatedWorkerId,
+        message: WorkerToParentMessage,
+    ) -> Result<WorkerHostBridgeBodyEffect> {
+        let context_host = self._context_host.clone();
+        let applied = self.with_default_context_scope(
+            |scope, _host_ptr| {
+                let target = {
+                    let mut host = context_host.borrow_mut();
+                    host.worker_dispatch_target(scope, worker_id)
+                };
+                let Some((_dispatch_scope, realm_token, context, _worker)) = target else {
+                    return Ok(false);
+                };
+                let scope = &mut v8::ContextScope::new(scope, context);
+                if crate::native_bridge::current_runtime_observable_context_token(scope)
+                    != Some(realm_token)
+                {
+                    context_host.borrow_mut().forget_worker(worker_id);
+                    tracing::debug!(
+                        worker_id = worker_id.as_u64(),
+                        ?realm_token,
+                        actual_realm_token = ?crate::native_bridge::current_runtime_observable_context_token(scope),
+                        "dropped DedicatedWorker host record for stale realm"
+                    );
+                    return Ok(false);
+                }
+
+                Self::apply_worker_host_bridge_record(
+                    &context_host,
+                    WorkerHostRecordOwner::Dedicated,
+                    message,
+                )?;
+                Ok(true)
+            },
+        )?;
+        Ok(if applied {
+            WorkerHostBridgeBodyEffect::StateAppliedInPageContext
+        } else {
+            WorkerHostBridgeBodyEffect::ExactTargetUnavailable
+        })
+    }
+
+    fn apply_worker_host_bridge_record(
+        context_host: &Rc<RefCell<PageScriptHost>>,
+        owner: WorkerHostRecordOwner,
+        message: WorkerToParentMessage,
+    ) -> Result<()> {
+        match message {
+            #[cfg(test)]
+            WorkerToParentMessage::PendingSubresourceFetch(_)
+            | WorkerToParentMessage::SubresourceContinue(_) => {}
+            WorkerToParentMessage::SubresourceNetwork(record) => {
+                context_host.borrow_mut().record_subresource_network(record);
+            }
+
+            WorkerToParentMessage::Post(_) | WorkerToParentMessage::Error(_)
+                if owner == WorkerHostRecordOwner::Dedicated =>
+            {
+                bail!("client-facing DedicatedWorker event entered the host-bridge source");
+            }
+            WorkerToParentMessage::Post(_)
+            | WorkerToParentMessage::Error(_)
+            | WorkerToParentMessage::Console(_)
+            | WorkerToParentMessage::RuntimeInspectorMessages(_)
+            | WorkerToParentMessage::ServiceWorkerLifecycleCompleted(_)
+            | WorkerToParentMessage::ServiceWorkerFetchCompleted(_)
+            | WorkerToParentMessage::ServiceWorkerFetchStreamStarted(_)
+            | WorkerToParentMessage::ServiceWorkerFetchStreamChunk(_)
+            | WorkerToParentMessage::ServiceWorkerMessageCompleted(_)
+            | WorkerToParentMessage::ServiceWorkerNotificationCompleted(_)
+            | WorkerToParentMessage::ServiceWorkerPushCompleted(_)
+            | WorkerToParentMessage::ServiceWorkerPushSubscribe(_)
+            | WorkerToParentMessage::ServiceWorkerPushGetSubscription(_)
+            | WorkerToParentMessage::ServiceWorkerPushUnsubscribe(_)
+            | WorkerToParentMessage::ServiceWorkerSyncCompleted(_)
+            | WorkerToParentMessage::ServiceWorkerPeriodicSyncCompleted(_)
+            | WorkerToParentMessage::ServiceWorkerRegistrationUpdate(_)
+            | WorkerToParentMessage::ServiceWorkerShowNotification(_)
+            | WorkerToParentMessage::ServiceWorkerGetNotifications(_)
+            | WorkerToParentMessage::ServiceWorkerSyncRegistration(_)
+            | WorkerToParentMessage::ServiceWorkerSyncGetTags(_)
+            | WorkerToParentMessage::ServiceWorkerPeriodicSyncRegistration(_)
+            | WorkerToParentMessage::ServiceWorkerPeriodicSyncGetTags(_)
+            | WorkerToParentMessage::ServiceWorkerPeriodicSyncUnregistration(_)
+            | WorkerToParentMessage::ServiceWorkerCloseNotification(_)
+            | WorkerToParentMessage::ServiceWorkerClientMessage(_)
+            | WorkerToParentMessage::ServiceWorkerWorkerMessage(_)
+            | WorkerToParentMessage::ServiceWorkerClientQuery(_)
+            | WorkerToParentMessage::ServiceWorkerClientNavigate(_)
+            | WorkerToParentMessage::ServiceWorkerClientFocus(_)
+            | WorkerToParentMessage::ServiceWorkerClientsOpenWindow(_)
+            | WorkerToParentMessage::ServiceWorkerSkipWaiting { .. }
+            | WorkerToParentMessage::ServiceWorkerClientsClaim { .. }
+            | WorkerToParentMessage::ServiceWorkerImportedScriptLoaded { .. }
+            | WorkerToParentMessage::SharedWorkerClosed => {}
+            #[cfg(feature = "devtools")]
+            WorkerToParentMessage::RuntimeInspectorResponse(_) => {}
+        }
+        Ok(())
+    }
+}

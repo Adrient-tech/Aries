@@ -1,0 +1,119 @@
+mod condition;
+mod properties;
+mod values;
+
+pub(crate) use condition::css_supports_condition_text;
+
+use crate::webidl;
+use cssparser::Parser;
+use style::{
+    context::QuirksMode,
+    parser::ParserContext,
+    stylesheets::{
+        CssRuleType, Origin, UrlExtraData,
+        supports_rule::{SupportsCondition, parse_condition_or_declaration},
+    },
+};
+use style_traits::{ParsingMode, ToCss};
+
+#[derive(webidl::WebIdlArgs)]
+#[webidl(prefix = "CSS.supports")]
+struct CssSupportsConditionArgs {
+    #[webidl(
+        required,
+        missing_message = "CSS.supports requires a conditionText or property/value pair"
+    )]
+    condition_text: String,
+}
+
+#[derive(webidl::WebIdlArgs)]
+#[webidl(prefix = "CSS.supports")]
+struct CssSupportsPropertyValueArgs {
+    #[webidl(required, missing_message = "CSS.supports requires a property")]
+    property: String,
+    #[webidl(required, missing_message = "CSS.supports requires a value")]
+    value: String,
+}
+
+pub(super) fn css_supports_callback<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: v8::FunctionCallbackArguments<'s>,
+    mut rv: v8::ReturnValue<'_, v8::Value>,
+) {
+    let supported = if args.length() < 2 {
+        let Some(parsed) = webidl::parse_args::<CssSupportsConditionArgs>(scope, &args) else {
+            return;
+        };
+        condition::css_supports_condition_text(&parsed.condition_text)
+    } else {
+        let Some(parsed) = webidl::parse_args::<CssSupportsPropertyValueArgs>(scope, &args) else {
+            return;
+        };
+        properties::css_supports_property_value(&parsed.property, &parsed.value)
+    };
+    rv.set(v8::Boolean::new(scope, supported).into());
+}
+
+fn aries_style_supports_property_value(property: &str, value: &str) -> bool {
+    crate::style_engine::ensure_aries_style_browser_compat_prefs();
+    let mut block = aries_css_parse::CssDeclarationBlock::default();
+    block
+        .set_property_with_projection(property, value, false)
+        .set_result
+        != aries_css_parse::CssSetResult::ParseError
+}
+
+fn aries_style_supports_condition_text(condition: &str) -> Option<bool> {
+    let input = condition;
+    let mut parser = Parser::new(input);
+    let condition = parser
+        .parse_entirely(|input| parse_condition_or_declaration(input))
+        .ok()?;
+    with_aries_style_supports_context(|context| eval_aries_style_supports_condition(&condition, context))
+}
+
+fn eval_aries_style_supports_condition(condition: &SupportsCondition, context: &ParserContext) -> bool {
+    match condition {
+        SupportsCondition::Not(condition) => !eval_aries_style_supports_condition(condition, context),
+        SupportsCondition::Parenthesized(condition) => {
+            eval_aries_style_supports_condition(condition, context)
+        }
+        SupportsCondition::And(conditions) => conditions
+            .iter()
+            .all(|condition| eval_aries_style_supports_condition(condition, context)),
+        SupportsCondition::Or(conditions) => conditions
+            .iter()
+            .any(|condition| eval_aries_style_supports_condition(condition, context)),
+        SupportsCondition::Declaration(declaration) => declaration.eval(context),
+        SupportsCondition::Selector(selector) => selector.eval(context),
+        SupportsCondition::AtRule(_) => {
+            let css = condition.to_css_string();
+            condition::css_supports_at_rule_condition(&css)
+                .unwrap_or_else(|| condition.eval(context))
+        }
+        SupportsCondition::NamedFeature(_)
+        | SupportsCondition::FontFormat(_)
+        | SupportsCondition::FontTech(_) => condition.eval(context),
+        SupportsCondition::FutureSyntax(css) => {
+            condition::css_supports_at_rule_condition(css).unwrap_or(false)
+        }
+    }
+}
+
+fn with_aries_style_supports_context<R>(f: impl FnOnce(&ParserContext) -> R) -> Option<R> {
+    crate::style_engine::ensure_aries_style_browser_compat_prefs();
+    let base_url = url::Url::parse("about:blank").ok()?;
+    let url_data = UrlExtraData::from(base_url);
+    let context = ParserContext::new(
+        Origin::Author,
+        &url_data,
+        Some(CssRuleType::Style),
+        ParsingMode::DEFAULT,
+        QuirksMode::NoQuirks,
+        Default::default(),
+        None,
+        None,
+        Default::default(),
+    );
+    Some(f(&context))
+}

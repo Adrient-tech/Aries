@@ -1,0 +1,12 @@
+[package]
+name = "aries-xpath"
+version = "0.1.0"
+edition = "2024"
+license = "MPL-2.0"
+
+[dependencies]
+log = "0.4"
+markup5ever = "0.40"
+
+[lints]
+workspace = true
