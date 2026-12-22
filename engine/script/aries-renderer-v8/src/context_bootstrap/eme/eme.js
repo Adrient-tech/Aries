@@ -132,6 +132,53 @@
   const nav = global.navigator && (global.Navigator ? global.Navigator.prototype : Object.getPrototypeOf(global.navigator));
   if (nav) Object.defineProperty(nav, 'requestMediaKeySystemAccess', { value: requestAccess, writable: true, configurable: true, enumerable: true });
 
+  // MediaCapabilities.decodingInfo() with a keySystemConfiguration answers
+  // through the same key systems as requestMediaKeySystemAccess and hands
+  // back the MediaKeySystemAccess (shaka-player and dash.js use it directly).
+  // Widevine and other licensed systems stay unsupported until a CDM module
+  // is registered.
+  const MediaCapabilities = global.MediaCapabilities;
+  const originalDecodingInfo = MediaCapabilities && MediaCapabilities.prototype.decodingInfo;
+  if (typeof originalDecodingInfo === 'function') {
+    const decodingInfo = function decodingInfo(configuration) {
+      const pending = originalDecodingInfo.apply(this, arguments);
+      const keySystem = configuration && configuration.keySystemConfiguration;
+      if (!keySystem) return pending;
+      const self = this;
+      return pending.then((info) => {
+        const media = {};
+        for (const key of Object.keys(configuration)) if (key !== 'keySystemConfiguration') media[key] = configuration[key];
+        return originalDecodingInfo.call(self, media).then((plain) => {
+          const track = (kind) => {
+            const entry = configuration[kind];
+            if (!entry) return [];
+            const wanted = keySystem[kind] || {};
+            return [{ contentType: entry.contentType, robustness: wanted.robustness || '', encryptionScheme: wanted.encryptionScheme === undefined ? null : wanted.encryptionScheme }];
+          };
+          const request = {
+            initDataTypes: keySystem.initDataType ? [String(keySystem.initDataType)] : [],
+            distinctiveIdentifier: keySystem.distinctiveIdentifier || 'optional',
+            persistentState: keySystem.persistentState || 'optional',
+            sessionTypes: keySystem.sessionTypes === undefined ? undefined : Array.from(keySystem.sessionTypes, String),
+            audioCapabilities: track('audio'),
+            videoCapabilities: track('video'),
+          };
+          const answer = (access) => ({
+            powerEfficient: !!(access && plain.supported && plain.powerEfficient),
+            smooth: !!(access && plain.supported && plain.smooth),
+            supported: !!(access && plain.supported),
+            configuration: info.configuration,
+            keySystemAccess: access || null,
+          });
+          if (!plain.supported) return answer(null);
+          return requestAccess(String(keySystem.keySystem), [request]).then(answer, () => answer(null));
+        });
+      });
+    };
+    Object.defineProperty(decodingInfo, 'length', { value: 1, configurable: true });
+    Object.defineProperty(MediaCapabilities.prototype, 'decodingInfo', { value: decodingInfo, writable: true, configurable: true, enumerable: true });
+  }
+
   getter(accessProto, 'keySystem', function () { return need(this).keySystem; });
   method(accessProto, 'getConfiguration', function getConfiguration() { return JSON.parse(JSON.stringify(need(this).configuration)); });
   method(accessProto, 'createMediaKeys', function createMediaKeys() {
@@ -304,11 +351,14 @@
     const initCount = read(); const initData = [];
     for (let i = 0; i < initCount; i++) { const type = new global.TextDecoder().decode(blob()); initData.push({ type, data: blob() }); }
     const decrypted = read();
-    return { missing, keyIds, initData, decrypted, data: packed.slice(at) };
+    // A view, not a copy: the decrypted segment is appended straight from it.
+    return { missing, keyIds, initData, decrypted, data: new Uint8Array(packed, at) };
   }
 
-  function attempt(state, keys, bytes) {
-    const result = parse(call('process', state.decryptor, need(keys).cdm, bytes));
+  // Decryption runs on the native decrypt thread (`processAsync`); the page
+  // thread only queues the segment (no copy: the job keeps the buffer's
+  // backing store) and appends the result when it is ready.
+  function announce(state, result) {
     for (const item of result.initData) {
       const id = item.type + ':' + b64(item.data);
       if (!announced.has(id)) {
@@ -316,45 +366,104 @@
         later(() => fire(state.element, 'encrypted', { initDataType: item.type, initData: item.data.buffer }, encryptedProto));
       }
     }
-    return result;
   }
 
-  function drain(state) {
-    while (state.queue.length) {
-      const keys = mediaKeysOf.get(state.element);
-      const head = state.queue[0];
+  function decrypt(state, keys, bytes, done) {
+    let job;
+    try { job = call('processAsync', state.decryptor, need(keys).cdm, bytes); } catch (error) { done(error, null); return; }
+    let wait = 0;
+    const check = () => {
+      let packed;
+      try { packed = call('takeResult', job); } catch (error) { done(error, null); return; }
+      if (packed === undefined) {
+        // Short waits first (one segment decrypts in a few ms), then 4 ms.
+        setTimeoutRef(check, wait < 8 ? 0 : 4);
+        wait++;
+        return;
+      }
       let result;
-      try { result = keys ? attempt(state, keys, head.bytes) : { missing: [], data: head.bytes.buffer }; } catch (error) { report(error); state.queue.shift(); continue; }
-      if (result.missing.length) return;
-      state.queue.shift();
-      try { head.original.call(head.buffer, result.data); } catch (error) { report(error); }
+      try { result = parse(packed); } catch (error) { done(error, null); return; }
+      announce(state, result);
+      done(null, result);
+    };
+    setTimeoutRef(check, 0);
+  }
+
+  let nativeUpdating = null;
+  const appendFailed = (buffer) => {
+    for (const type of ['error', 'updateend']) {
+      try { buffer.dispatchEvent(new global.Event(type)); } catch (error) { report(error); }
     }
-    waitingBuffers.delete(state);
+  };
+
+  function drain(state) {
+    if (state.busy) return;
+    const head = state.queue[0];
+    if (!head) { waitingBuffers.delete(state); return; }
+    if (nativeUpdating && nativeUpdating.call(head.buffer)) {
+      // The previous real append still runs; continue after it ends.
+      if (!state.listening) {
+        state.listening = true;
+        head.buffer.addEventListener('updateend', () => { state.listening = false; drain(state); }, { once: true });
+      }
+      return;
+    }
+    const keys = mediaKeysOf.get(state.element);
+    if (!keys) {
+      state.queue.shift();
+      try { head.original.call(head.buffer, head.bytes); } catch (error) { report(error); appendFailed(head.buffer); }
+      drain(state);
+      return;
+    }
+    state.busy = true;
+    decrypt(state, keys, head.bytes, (error, result) => {
+      state.busy = false;
+      if (error) {
+        report(error);
+        state.queue.shift();
+        appendFailed(head.buffer);
+        drain(state);
+        return;
+      }
+      if (result.missing.length) {
+        // Waits for the license; `keysChanged` drains again.
+        if (!head.waited) { head.waited = true; fire(state.element, 'waitingforkey'); }
+        waitingBuffers.add(state);
+        return;
+      }
+      state.queue.shift();
+      try { head.original.call(head.buffer, result.data); } catch (error) { report(error); appendFailed(head.buffer); }
+      drain(state);
+    });
   }
 
   const SourceBuffer = global.SourceBuffer && global.SourceBuffer.prototype;
   if (SourceBuffer && typeof SourceBuffer.appendBuffer === 'function') {
     const original = SourceBuffer.appendBuffer;
+    // While a segment is being decrypted the buffer reports `updating`, so
+    // players wait for its `updateend` as they do for any append.
+    const updating = Object.getOwnPropertyDescriptor(SourceBuffer, 'updating');
+    if (updating && typeof updating.get === 'function') {
+      nativeUpdating = updating.get;
+      Object.defineProperty(SourceBuffer, 'updating', {
+        get() { const state = bufferStates.get(this); return (!!state && state.queue.length > 0) || nativeUpdating.call(this); },
+        configurable: true, enumerable: updating.enumerable,
+      });
+    }
     Object.defineProperty(SourceBuffer, 'appendBuffer', {
       value: function appendBuffer(data) {
         if (!active) return original.call(this, data);
         const element = elementFor(this);
         const keys = element && mediaKeysOf.get(element);
         if (!keys) return original.call(this, data);
-        let state = bufferStates.get(this);
-        if (!state) { state = { queue: [], element, decryptor: call('decryptor') }; bufferStates.set(this, state); }
-        state.element = element;
-        const bytes = copyBuffer(data);
-        const wasEmpty = state.queue.length === 0;
-        state.queue.push({ buffer: this, bytes, original });
-        if (wasEmpty) {
-          const result = attempt(state, keys, bytes);
-          if (!result.missing.length) { state.queue.shift(); return original.call(this, result.data); }
-          waitingBuffers.add(state);
-          later(() => fire(element, 'waitingforkey'));
-        } else {
-          waitingBuffers.add(state);
+        if (!(data instanceof global.ArrayBuffer) && !global.ArrayBuffer.isView(data)) {
+          throw new TypeError("Failed to execute 'appendBuffer' on 'SourceBuffer': The provided value is not of type '(ArrayBuffer or ArrayBufferView)'.");
         }
+        let state = bufferStates.get(this);
+        if (!state) { state = { queue: [], element, decryptor: call('decryptor'), busy: false, listening: false }; bufferStates.set(this, state); }
+        state.element = element;
+        state.queue.push({ buffer: this, bytes: data, original, waited: false });
+        drain(state);
         return undefined;
       }, writable: true, configurable: true, enumerable: true,
     });

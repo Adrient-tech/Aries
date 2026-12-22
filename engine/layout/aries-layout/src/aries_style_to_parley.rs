@@ -73,9 +73,30 @@ pub(crate) struct TextShadowBrush {
     pub(crate) blur_radius: f32,
 }
 
+/// Which font measure `font-size-adjust` keeps at `value` times the font size.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum FontSizeAdjustMetric {
+    ExHeight,
+    CapHeight,
+    ChWidth,
+    IcWidth,
+    IcHeight,
+}
+
+/// The computed `font-size-adjust` of a style run (`from-font` was already
+/// turned into a number by the style system). Applied in
+/// `ParleyDocumentServices::resolve_font_families`, where the font is known.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct FontSizeAdjustBrush {
+    pub(crate) metric: FontSizeAdjustMetric,
+    pub(crate) value: f32,
+}
+
 /// Paint data that must travel with a shaped style run.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct TextBrush {
+    /// `font-size-adjust`, when set.
+    pub(crate) font_size_adjust: Option<FontSizeAdjustBrush>,
     pub(crate) color: PaintColor,
     /// Whether shaped glyphs from this run are observable paint content.
     ///
@@ -96,6 +117,7 @@ pub(crate) struct TextBrush {
 impl Default for TextBrush {
     fn default() -> Self {
         Self {
+            font_size_adjust: None,
             color: PaintColor::default(),
             paint: true,
             synthetic_bold: false,
@@ -105,6 +127,19 @@ impl Default for TextBrush {
             svg_brushes: [None; 2],
         }
     }
+}
+
+fn font_size_adjust_brush(computed: &ComputedValues) -> Option<FontSizeAdjustBrush> {
+    use style::values::computed::font::FontSizeAdjust as Adjust;
+    let (metric, value) = match computed.clone_font_size_adjust() {
+        Adjust::None => return None,
+        Adjust::ExHeight(value) => (FontSizeAdjustMetric::ExHeight, value.0),
+        Adjust::CapHeight(value) => (FontSizeAdjustMetric::CapHeight, value.0),
+        Adjust::ChWidth(value) => (FontSizeAdjustMetric::ChWidth, value.0),
+        Adjust::IcWidth(value) => (FontSizeAdjustMetric::IcWidth, value.0),
+        Adjust::IcHeight(value) => (FontSizeAdjustMetric::IcHeight, value.0),
+    };
+    (value.is_finite() && value > 0.0).then_some(FontSizeAdjustBrush { metric, value })
 }
 
 pub(crate) fn text_style(computed: &ComputedValues) -> TextStyle<'static, 'static, TextBrush> {
@@ -252,6 +287,7 @@ fn text_style_in_units(
             AriesStyleWordBreak::KeepAll => WordBreak::KeepAll,
         },
         brush: TextBrush {
+            font_size_adjust: font_size_adjust_brush(computed),
             color: fill_color,
             paint: true,
             synthetic_bold: font.font_synthesis_weight == FontSynthesis::Auto

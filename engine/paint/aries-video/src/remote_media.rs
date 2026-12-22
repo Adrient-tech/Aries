@@ -35,6 +35,8 @@ const MAX_REPLY: usize = 64 * 1024 * 1024;
 /// Failures in a row before the dispatcher stops starting helpers.
 const MAX_FAILURES: u32 = 3;
 const MAX_PICTURE_SIDE: u32 = 8192;
+/// Largest byte range the helper may ask for at once.
+const MAX_RANGE_READ: u64 = 4 * 1024 * 1024;
 
 static REMOTE: OnceLock<mpsc::Sender<Command>> = OnceLock::new();
 
@@ -72,10 +74,19 @@ enum MediaRequest {
     Append { id: u64, tracks: u8, bytes: IpcBytes, offset: f64 },
     End { id: u64 },
     Remove { id: u64, tracks: u8, start: f64, end: f64 },
+    /// `kind`: 0 append window, 1 reset parser (`SourceBuffer.abort()`).
+    Control { id: u64, kind: u8, tracks: u8, start: f64, end: f64 },
     /// `seek`: `None` for the next frame.
     /// `range`: the element's `dynamic-range-limit` (0 standard, 1 constrained, 2 no-limit).
     Decode { id: u64, seek: Option<f64>, limit: (u32, u32), range: u8 },
     Close { id: u64 },
+    /// A file read over HTTP byte ranges, `len` bytes long. The helper asks
+    /// for the bytes it needs with `MediaReply::ReadRange`; the renderer
+    /// fetches them (its cookies, CORS mode and partition) and answers with
+    /// `RangeData` or `RangeFailed`.
+    OpenRanged { id: u64, len: u64, audio: bool, limit: (u32, u32) },
+    RangeData { id: u64, start: u64, bytes: IpcBytes },
+    RangeFailed { id: u64, start: u64, message: String },
 }
 
 impl Wire for MediaRequest {
@@ -114,6 +125,20 @@ impl Wire for MediaRequest {
             Self::Remove { id, tracks, start, end } => {
                 out.u8(7).u64(*id).u8(*tracks).f64(*start).f64(*end);
             }
+            Self::Control { id, kind, tracks, start, end } => {
+                out.u8(8).u64(*id).u8(*kind).u8(*tracks).f64(*start).f64(*end);
+            }
+            Self::OpenRanged { id, len, audio, limit } => {
+                out.u8(9).u64(*id).u64(*len).bool(*audio);
+                limit.encode(out);
+            }
+            Self::RangeData { id, start, bytes } => {
+                out.u8(10).u64(*id).u64(*start);
+                bytes.encode(out);
+            }
+            Self::RangeFailed { id, start, message } => {
+                out.u8(11).u64(*id).u64(*start).str(message);
+            }
         }
     }
     fn decode(input: &mut Decoder<'_>) -> Result<Self, DecodeError> {
@@ -126,6 +151,16 @@ impl Wire for MediaRequest {
             5 => Self::Decode { id: input.u64()?, seek: input.get()?, limit: input.get()?, range: input.u8()? },
             6 => Self::Close { id: input.u64()? },
             7 => Self::Remove { id: input.u64()?, tracks: input.u8()?, start: input.f64()?, end: input.f64()? },
+            8 => Self::Control {
+                id: input.u64()?,
+                kind: input.u8()?,
+                tracks: input.u8()?,
+                start: input.f64()?,
+                end: input.f64()?,
+            },
+            9 => Self::OpenRanged { id: input.u64()?, len: input.u64()?, audio: input.bool()?, limit: input.get()? },
+            10 => Self::RangeData { id: input.u64()?, start: input.u64()?, bytes: input.get()? },
+            11 => Self::RangeFailed { id: input.u64()?, start: input.u64()?, message: input.string()? },
             other => return Err(DecodeError::BadTag(other)),
         })
     }
@@ -216,6 +251,9 @@ enum MediaReply {
     Failed(String),
     AudioClear { id: u64 },
     AudioPrune { id: u64, seconds: f64 },
+    AudioRemove { id: u64, start: f64, end: f64 },
+    /// The helper needs `[start, start + len)` of ranged file `id`.
+    ReadRange { id: u64, start: u64, len: u64 },
 }
 
 impl Wire for MediaReply {
@@ -251,6 +289,12 @@ impl Wire for MediaReply {
             Self::AudioPrune { id, seconds } => {
                 out.u8(8).u64(*id).f64(*seconds);
             }
+            Self::AudioRemove { id, start, end } => {
+                out.u8(9).u64(*id).f64(*start).f64(*end);
+            }
+            Self::ReadRange { id, start, len } => {
+                out.u8(10).u64(*id).u64(*start).u64(*len);
+            }
         }
     }
     fn decode(input: &mut Decoder<'_>) -> Result<Self, DecodeError> {
@@ -264,6 +308,8 @@ impl Wire for MediaReply {
             // 6 (decoded sound) is handled by `FromHelper`.
             7 => Self::AudioClear { id: input.u64()? },
             8 => Self::AudioPrune { id: input.u64()?, seconds: input.f64()? },
+            9 => Self::AudioRemove { id: input.u64()?, start: input.f64()?, end: input.f64()? },
+            10 => Self::ReadRange { id: input.u64()?, start: input.u64()?, len: input.u64()? },
             other => return Err(DecodeError::BadTag(other)),
         })
     }
@@ -353,10 +399,27 @@ struct Dispatcher {
     helper: Option<aries_process::HelperProcess>,
     failures: u32,
     decoders: HashMap<u64, Backend>,
+    /// Ranged files decoded in the helper: the renderer-side resource that
+    /// fetches their bytes (cookies and CORS stay in this process).
+    ranged: HashMap<u64, Arc<crate::RangedResource>>,
+}
+
+/// A dispatcher of its own, with its own helper process, for one ranged
+/// file: its reads wait for the network and must not hold up other streams.
+/// `None` when out-of-process decoding is off.
+pub(crate) fn spawn_dedicated() -> Option<mpsc::Sender<Command>> {
+    REMOTE.get()?;
+    let (sender, receiver) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("aries-media-ranged".into())
+        .spawn(move || run_dispatcher(receiver))
+        .ok()?;
+    Some(sender)
 }
 
 fn run_dispatcher(receiver: mpsc::Receiver<Command>) {
-    let mut dispatcher = Dispatcher { helper: None, failures: 0, decoders: HashMap::new() };
+    let mut dispatcher =
+        Dispatcher { helper: None, failures: 0, decoders: HashMap::new(), ranged: HashMap::new() };
     while let Ok(command) = receiver.recv() {
         dispatcher.handle(command);
     }
@@ -389,15 +452,33 @@ impl Dispatcher {
 
     /// Sends one request and applies audio events until the reply arrives.
     fn exchange(&mut self, request: &MediaRequest) -> Result<MediaReply> {
+        let ranged = self.ranged.clone();
         let helper = self.helper().ok_or_else(|| anyhow!("media helper is unavailable"))?;
         let mut outcome = helper.channel.send(request).map(|()| None::<MediaReply>);
         let mut events = Vec::new();
         if outcome.is_ok() {
             outcome = loop {
                 match helper.channel.recv::<FromHelper>() {
+                    // The helper is reading a ranged file: fetch the bytes here
+                    // (this thread is the file's own) and send them back.
+                    Ok(FromHelper::Reply(MediaReply::ReadRange { id, start, len })) => {
+                        let answer = match ranged.get(&id) {
+                            Some(resource) if len <= MAX_RANGE_READ => match resource.read_exact_range(start, len) {
+                                Ok(bytes) => MediaRequest::RangeData { id, start, bytes: IpcBytes(bytes) },
+                                Err(message) => MediaRequest::RangeFailed { id, start, message },
+                            },
+                            _ => MediaRequest::RangeFailed { id, start, message: "unknown ranged file".to_owned() },
+                        };
+                        if let Err(error) = helper.channel.send(&answer) {
+                            break Err(error);
+                        }
+                    }
                     Ok(FromHelper::Reply(MediaReply::AudioClear { id })) => events.push((id, AudioEvent::Clear)),
                     Ok(FromHelper::Reply(MediaReply::AudioPrune { id, seconds })) => {
                         events.push((id, AudioEvent::PruneBefore(seconds)))
+                    }
+                    Ok(FromHelper::Reply(MediaReply::AudioRemove { id, start, end })) => {
+                        events.push((id, AudioEvent::RemoveRange(start, end)))
                     }
                     Ok(FromHelper::Insert { id, rate, channels, blocks }) => events.push((
                         id,
@@ -463,6 +544,41 @@ impl Dispatcher {
                     result
                 }));
             }
+            // A ranged file: decoded in the helper, its bytes fetched here
+            // (`exchange` answers the helper's `ReadRange`s).
+            Command::OpenRanged(id, resource, audio, limit, complete) => {
+                if self.helper().is_some() {
+                    self.ranged.insert(id, resource.clone());
+                    self.decoders.insert(
+                        id,
+                        Backend::Remote { audio: audio.clone(), sink: AudioSink::default(), limit: limit.clone() },
+                    );
+                    let request = MediaRequest::OpenRanged {
+                        id,
+                        len: resource.len(),
+                        audio: audio.is_some(),
+                        limit: limit.get().unwrap_or((0, 0)),
+                    };
+                    let result = self.exchange(&request).and_then(|reply| match reply {
+                        MediaReply::Opened { metadata, first } => Ok(DecodeResult::Opened {
+                            metadata: metadata.0,
+                            first_frame: first.into_frame()?,
+                        }),
+                        _ => Err(anyhow!("media helper sent an unexpected reply")),
+                    });
+                    if result.is_ok() {
+                        complete(result);
+                        return;
+                    }
+                    self.decoders.remove(&id);
+                    self.ranged.remove(&id);
+                }
+                // No helper, or it could not open the file: decode here.
+                complete(WorkerDecoder::open_ranged(resource, audio, limit).map(|(decoder, result)| {
+                    self.decoders.insert(id, Backend::Local(Box::new(decoder)));
+                    result
+                }));
+            }
             Command::OpenFragmented(id, limit) => {
                 if self.helper().is_some() {
                     let request = MediaRequest::OpenFragmented { id, limit: limit.get().unwrap_or((0, 0)) };
@@ -509,6 +625,17 @@ impl Dispatcher {
                 };
                 complete(result);
             }
+            Command::Control(id, control) => match self.decoders.get_mut(&id) {
+                Some(Backend::Local(decoder)) => decoder.control(control),
+                Some(Backend::Remote { .. }) => {
+                    let (kind, tracks, start, end) = match control {
+                        crate::worker::BufferControl::Window { tracks, start, end } => (0, tracks, start, end),
+                        crate::worker::BufferControl::ResetParser { tracks } => (1, tracks, 0.0, 0.0),
+                    };
+                    let _ = self.exchange(&MediaRequest::Control { id, kind, tracks, start, end });
+                }
+                None => {}
+            },
             Command::Remove(id, tracks, start, end, complete) => {
                 let result = match self.decoders.get_mut(&id) {
                     Some(Backend::Local(decoder)) => decoder.remove(tracks, start, end),
@@ -570,6 +697,9 @@ impl Dispatcher {
                 if let Some(Backend::Remote { .. }) = self.decoders.remove(&id) {
                     let _ = self.exchange(&MediaRequest::Close { id });
                 }
+                if let Some(resource) = self.ranged.remove(&id) {
+                    resource.close();
+                }
             }
         }
     }
@@ -596,6 +726,9 @@ pub fn run_media_helper(channel: Channel) -> Result<()> {
                 }
                 AudioEvent::Clear => FromHelper::Reply(MediaReply::AudioClear { id }),
                 AudioEvent::PruneBefore(seconds) => FromHelper::Reply(MediaReply::AudioPrune { id, seconds }),
+                AudioEvent::RemoveRange(start, end) => {
+                    FromHelper::Reply(MediaReply::AudioRemove { id, start, end })
+                }
             };
             if let Ok(mut channel) = channel.lock() {
                 let _ = channel.send(&message);
@@ -607,13 +740,87 @@ pub fn run_media_helper(channel: Channel) -> Result<()> {
         channel.send(&FromHelper::Reply(reply)).map_err(|error| anyhow!("{error}"))
     };
     let failed = |error: anyhow::Error| MediaReply::Failed(format!("{error:#}"));
+    // Ranged files open in this helper. A decode that waits for bytes blocks
+    // this loop, so a reader thread receives everything: range answers go
+    // straight to their file, every other request to this loop.
+    let ranged: Arc<Mutex<HashMap<u64, Arc<crate::RangedResource>>>> = Arc::default();
+    let (requests, queue) = mpsc::channel::<Result<MediaRequest, IpcError>>();
+    {
+        let ranged = ranged.clone();
+        std::thread::Builder::new()
+            .name("aries-media-reader".into())
+            .spawn(move || {
+                loop {
+                    match reader.recv::<MediaRequest>() {
+                        Ok(MediaRequest::RangeData { id, start, bytes }) => {
+                            let resource = ranged.lock().ok().and_then(|map| map.get(&id).cloned());
+                            if let Some(resource) = resource {
+                                resource.deliver(start, Bytes::from(bytes.0));
+                            }
+                        }
+                        Ok(MediaRequest::RangeFailed { id, start, message }) => {
+                            let resource = ranged.lock().ok().and_then(|map| map.get(&id).cloned());
+                            if let Some(resource) = resource {
+                                resource.fail(start, message);
+                            }
+                        }
+                        Ok(request) => {
+                            if requests.send(Ok(request)).is_err() {
+                                return;
+                            }
+                        }
+                        Err(error) => {
+                            // Wake decoders waiting for bytes, then stop.
+                            if let Ok(map) = ranged.lock() {
+                                for resource in map.values() {
+                                    resource.close();
+                                }
+                            }
+                            let _ = requests.send(Err(error));
+                            return;
+                        }
+                    }
+                }
+            })?;
+    }
     loop {
-        let request = match reader.recv::<MediaRequest>() {
-            Ok(request) => request,
-            Err(IpcError::Closed) => return Ok(()),
-            Err(error) => return Err(anyhow!("{error}")),
+        let request = match queue.recv() {
+            Ok(Ok(request)) => request,
+            Ok(Err(IpcError::Closed)) | Err(_) => return Ok(()),
+            Ok(Err(error)) => return Err(anyhow!("{error}")),
         };
         let reply = match request {
+            MediaRequest::OpenRanged { id, len, audio, limit } => {
+                let output = OutputLimit::default();
+                output.set(limit.0, limit.1);
+                let playback = audio.then(|| AudioPlayback::forwarding(forward_for(id)));
+                let asks = channel.clone();
+                let fetcher = move |start: u64, len: u64| {
+                    let ask = FromHelper::Reply(MediaReply::ReadRange { id, start, len });
+                    if let Ok(mut channel) = asks.lock() {
+                        let _ = channel.send(&ask);
+                    }
+                };
+                let resource = crate::RangedResource::new(len, Bytes::new(), Box::new(fetcher));
+                if let Ok(mut map) = ranged.lock() {
+                    map.insert(id, resource.clone());
+                }
+                match WorkerDecoder::open_ranged(resource, playback, output.clone()) {
+                    Ok((decoder, DecodeResult::Opened { metadata, first_frame })) => {
+                        decoders.insert(id, (decoder, output));
+                        MediaReply::Opened { metadata: MetadataWire(metadata), first: FrameWire::from_frame(&first_frame) }
+                    }
+                    Ok(_) => failed(anyhow!("media file did not open")),
+                    Err(error) => {
+                        if let Ok(mut map) = ranged.lock() {
+                            map.remove(&id);
+                        }
+                        failed(error)
+                    }
+                }
+            }
+            // Answered by the reader thread; never queued.
+            MediaRequest::RangeData { .. } | MediaRequest::RangeFailed { .. } => continue,
             MediaRequest::Open { id, bytes, audio, limit } => {
                 let output = OutputLimit::default();
                 output.set(limit.0, limit.1);
@@ -652,6 +859,16 @@ pub fn run_media_helper(channel: Channel) -> Result<()> {
                     },
                     _ => failed(anyhow!("fragmented media decoder was closed")),
                 }
+            }
+            MediaRequest::Control { id, kind, tracks, start, end } => {
+                if let Some((decoder, _)) = decoders.get_mut(&id) {
+                    decoder.control(if kind == 0 {
+                        crate::worker::BufferControl::Window { tracks, start, end }
+                    } else {
+                        crate::worker::BufferControl::ResetParser { tracks }
+                    });
+                }
+                MediaReply::Done
             }
             MediaRequest::Remove { id, tracks, start, end } => {
                 match (decoders.get_mut(&id), tracks_from_code(tracks)) {
@@ -695,6 +912,9 @@ pub fn run_media_helper(channel: Channel) -> Result<()> {
             },
             MediaRequest::Close { id } => {
                 decoders.remove(&id);
+                if let Some(resource) = ranged.lock().ok().and_then(|mut map| map.remove(&id)) {
+                    resource.close();
+                }
                 MediaReply::Done
             }
         };

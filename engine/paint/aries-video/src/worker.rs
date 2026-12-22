@@ -28,15 +28,26 @@ pub enum DecodeResult {
     Waiting,
 }
 
+/// Settings of a Media Source buffer that apply to later appends.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum BufferControl {
+    /// `appendWindowStart` / `appendWindowEnd` for these tracks.
+    Window { tracks: u8, start: f64, end: f64 },
+    /// `SourceBuffer.abort()`: drop half-received segments of these tracks.
+    ResetParser { tracks: u8 },
+}
+
 pub(crate) type Completion = Box<dyn FnOnce(Result<DecodeResult>) + Send>;
 pub(crate) type AppendCompletion = Box<dyn FnOnce(Result<FragmentAppend>) + Send>;
 
 pub(crate) enum Command {
     Open(u64, Bytes, Option<AudioPlayback>, OutputLimit, Completion),
+    OpenRanged(u64, std::sync::Arc<crate::RangedResource>, Option<AudioPlayback>, OutputLimit, Completion),
     OpenFragmented(u64, OutputLimit),
     EnableAudio(u64, AudioPlayback),
     Append(u64, MediaSourceTracks, Bytes, f64, AppendCompletion),
     End(u64),
+    Control(u64, BufferControl),
     Remove(u64, MediaSourceTracks, f64, f64, AppendCompletion),
     Decode(u64, DecodeRequest, Completion),
     Close(u64),
@@ -61,6 +72,42 @@ impl VideoWorker {
         worker.send(Command::Open(
             worker.id,
             bytes,
+            audio,
+            worker.limit.clone(),
+            Box::new(complete),
+        ))?;
+        Ok(worker)
+    }
+
+    /// Opens a file read over HTTP byte ranges. It gets a decoder thread of
+    /// its own: its reads wait for the network, which must not hold up the
+    /// other streams of a shared thread.
+    pub fn open_ranged(
+        resource: std::sync::Arc<crate::RangedResource>,
+        audio: Option<AudioPlayback>,
+        complete: impl FnOnce(Result<DecodeResult>) + Send + 'static,
+    ) -> Result<Self> {
+        // Out-of-process decoding: a dispatcher and helper of its own, whose
+        // range reads are fetched by this process. Otherwise a local thread.
+        let sender = match crate::remote_media::spawn_dedicated() {
+            Some(sender) => sender,
+            None => {
+                let (sender, receiver) = mpsc::channel();
+                std::thread::Builder::new()
+                    .name("aries-video-ranged".into())
+                    .spawn(move || run_worker(receiver))
+                    .map_err(|_| anyhow!("could not start a video thread"))?;
+                sender
+            }
+        };
+        let worker = Self {
+            id: NEXT_DECODER_ID.fetch_add(1, Ordering::Relaxed),
+            sender,
+            limit: OutputLimit::default(),
+        };
+        worker.send(Command::OpenRanged(
+            worker.id,
+            resource,
             audio,
             worker.limit.clone(),
             Box::new(complete),
@@ -117,6 +164,23 @@ impl VideoWorker {
         complete: impl FnOnce(Result<FragmentAppend>) + Send + 'static,
     ) -> Result<()> {
         self.send(Command::Remove(self.id, tracks, start, end, Box::new(complete)))
+    }
+
+    /// Sets the append window of a source buffer (`tracks`: 1 video, 2
+    /// audio, 3 both).
+    pub fn set_append_window(&self, tracks: MediaSourceTracks, start: f64, end: f64) -> Result<()> {
+        self.send(Command::Control(
+            self.id,
+            BufferControl::Window { tracks: tracks_code(tracks), start, end },
+        ))
+    }
+
+    /// `SourceBuffer.abort()`: the next append starts a new segment.
+    pub fn reset_parser(&self, tracks: MediaSourceTracks) -> Result<()> {
+        self.send(Command::Control(
+            self.id,
+            BufferControl::ResetParser { tracks: tracks_code(tracks) },
+        ))
     }
 
     pub fn end(&self) -> Result<()> {
@@ -236,6 +300,30 @@ impl WorkerDecoder {
         ))
     }
 
+    pub(crate) fn open_ranged(
+        resource: std::sync::Arc<crate::RangedResource>,
+        audio: Option<AudioPlayback>,
+        limit: OutputLimit,
+    ) -> Result<(Self, DecodeResult)> {
+        let mut decoder = MediaFile::open_ranged(resource, audio, limit)?;
+        let first_frame = decoder
+            .next_frame()?
+            .ok_or_else(|| anyhow!("media file has no frames"))?;
+        let metadata = decoder.metadata();
+        Ok((
+            Self {
+                decoder: Input::File(decoder),
+                audio: None,
+                following: None,
+                reported_open: true,
+            },
+            DecodeResult::Opened {
+                metadata,
+                first_frame,
+            },
+        ))
+    }
+
     pub(crate) fn fragmented(limit: OutputLimit) -> Self {
         let mut video = FragmentedVideo::default();
         video.set_output_limit(limit);
@@ -305,6 +393,29 @@ impl WorkerDecoder {
         }
     }
 
+    pub(crate) fn control(&mut self, control: BufferControl) {
+        let (code, window) = match control {
+            BufferControl::Window { tracks, start, end } => (tracks, Some((start, end))),
+            BufferControl::ResetParser { tracks } => (tracks, None),
+        };
+        if code & 1 != 0
+            && let Some(video) = self.fragments()
+        {
+            match window {
+                Some((start, end)) => video.set_append_window(start, end),
+                None => video.reset_parser(),
+            }
+        }
+        if code & 2 != 0
+            && let Some(audio) = self.audio.as_mut()
+        {
+            match window {
+                Some((start, end)) => audio.set_append_window(start, end),
+                None => audio.reset_parser(),
+            }
+        }
+    }
+
     pub(crate) fn remove(
         &mut self,
         tracks: MediaSourceTracks,
@@ -363,6 +474,12 @@ pub(crate) fn run_worker(receiver: Receiver<Command>) {
                     result
                 }));
             }
+            Command::OpenRanged(id, resource, audio, limit, complete) => {
+                complete(WorkerDecoder::open_ranged(resource, audio, limit).map(|(decoder, result)| {
+                    decoders.insert(id, decoder);
+                    result
+                }));
+            }
             Command::OpenFragmented(id, limit) => {
                 decoders.insert(id, WorkerDecoder::fragmented(limit));
             }
@@ -382,6 +499,11 @@ pub(crate) fn run_worker(receiver: Receiver<Command>) {
                     eprintln!("[media] append failed: {error:#}");
                 }
                 complete(result);
+            }
+            Command::Control(id, control) => {
+                if let Some(decoder) = decoders.get_mut(&id) {
+                    decoder.control(control);
+                }
             }
             Command::Remove(id, tracks, start, end, complete) => {
                 complete(
@@ -410,7 +532,19 @@ pub(crate) fn run_worker(receiver: Receiver<Command>) {
             }
             Command::Close(id) => {
                 decoders.remove(&id);
+                // A ranged file's own thread ends with its decoder.
+                if decoders.is_empty() && std::thread::current().name() == Some("aries-video-ranged") {
+                    break;
+                }
             }
         }
+    }
+}
+
+pub(crate) fn tracks_code(tracks: MediaSourceTracks) -> u8 {
+    match tracks {
+        MediaSourceTracks::Video => 1,
+        MediaSourceTracks::Audio => 2,
+        MediaSourceTracks::VideoAndAudio => 3,
     }
 }

@@ -144,6 +144,9 @@ pub(crate) struct AriesStyleEngine {
     owner_stylesheet_source_documents: RefCell<HashMap<DomHandle, DomHandle>>,
     linked_stylesheet_owner_documents: RefCell<HashMap<DomHandle, DomHandle>>,
     inline_style_metadata_documents: RefCell<HashMap<DomHandle, DomHandle>>,
+    /// Targets of Web Animations (and script-driven scroll timelines) that
+    /// animate a compositor property, from the last compositor sample.
+    compositor_web_animation_targets: std::sync::Mutex<std::collections::HashSet<DomHandle>>,
 }
 
 impl Default for AriesStyleEngine {
@@ -168,6 +171,7 @@ impl AriesStyleEngine {
             owner_stylesheet_source_documents: RefCell::new(HashMap::new()),
             linked_stylesheet_owner_documents: RefCell::new(HashMap::new()),
             inline_style_metadata_documents: RefCell::new(HashMap::new()),
+            compositor_web_animation_targets: Default::default(),
         }
     }
 

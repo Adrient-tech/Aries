@@ -187,6 +187,11 @@ fn prepare_import_requests(
                     &url,
                     *data_expansions,
                 )))
+            } else if let Some(early) =
+                crate::stylesheet_early_imports::take(fetcher, document_url, &url)
+            {
+                // Started while the parent sheet was still downloading.
+                early
             } else {
                 fetcher
                     .clone()

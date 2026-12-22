@@ -1191,6 +1191,13 @@ pub struct ElementAnimationSet {
     pub dirty: bool,
 }
 
+impl Animation {
+    /// The properties this animation's keyframes change.
+    pub fn properties_changed(&self) -> &PropertyDeclarationIdSet {
+        &self.properties_changed
+    }
+}
+
 impl ElementAnimationSet {
     /// Cancel all animations in this `ElementAnimationSet`. This is typically called
     /// when the element has been removed from the DOM.

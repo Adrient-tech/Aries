@@ -381,6 +381,11 @@ pub enum RendererRequest {
     /// listener and XHR breakpoints, listing event listeners): a JSON object
     /// with the member `op`. Answered with `RendererEvent::EvalResult { id, .. }`.
     DomDebugger { id: u64, json: String },
+    /// The answer to `RendererEvent::Fullscreen { enter: true, .. }`: the
+    /// window is fullscreen (`ok`) or refused.
+    FullscreenDone { request: u64, ok: bool },
+    /// The window left fullscreen by itself (Esc, F11, window manager).
+    FullscreenExited,
 }
 
 impl Wire for RendererRequest {
@@ -512,6 +517,12 @@ impl Wire for RendererRequest {
             Self::DomDebugger { id, json } => {
                 out.u8(33).u64(*id).str(json);
             }
+            Self::FullscreenDone { request, ok } => {
+                out.u8(34).u64(*request).bool(*ok);
+            }
+            Self::FullscreenExited => {
+                out.u8(35);
+            }
         }
     }
 
@@ -578,6 +589,8 @@ impl Wire for RendererRequest {
             31 => Self::Emulation { json: input.string()? },
             32 => Self::Print { id: input.u64()?, json: input.string()? },
             33 => Self::DomDebugger { id: input.u64()?, json: input.string()? },
+            34 => Self::FullscreenDone { request: input.u64()?, ok: input.bool()? },
+            35 => Self::FullscreenExited,
             other => return Err(DecodeError::BadTag(other)),
         })
     }
@@ -714,6 +727,10 @@ pub enum RendererEvent {
     Printed { id: u64, message: String, pdf: Option<Bytes>, pages: u32, thumbs: Vec<Bytes> },
     /// The page called `window.print()`: the browser shows its print dialog.
     PrintRequested,
+    /// The Fullscreen API: `enter` asks the window to hide its chrome and fill
+    /// the screen (answered with `RendererRequest::FullscreenDone`), `false`
+    /// returns it to normal.
+    Fullscreen { request: u64, enter: bool },
     /// Made locally when the renderer process ends. Never sent over the wire.
     Exited,
 }
@@ -863,6 +880,9 @@ impl Wire for RendererEvent {
             Self::PrintRequested => {
                 out.u8(25);
             }
+            Self::Fullscreen { request, enter } => {
+                out.u8(26).u64(*request).bool(*enter);
+            }
             Self::Exited => {
                 out.u8(255);
             }
@@ -941,6 +961,7 @@ impl Wire for RendererEvent {
                 thumbs: input.get()?,
             },
             25 => Self::PrintRequested,
+            26 => Self::Fullscreen { request: input.u64()?, enter: input.bool()? },
             other => return Err(DecodeError::BadTag(other)),
         })
     }
@@ -1368,6 +1389,7 @@ fn apply_event(
             && thumbs.iter().map(|thumb| thumb.0.len()).sum::<usize>() <= 16 * 1024 * 1024)
         ,
         RendererEvent::PrintRequested => Ok(None),
+        RendererEvent::Fullscreen { .. } => Ok(None),
         // Only this process makes `Exited`; a peer sending it is wrong.
         RendererEvent::Exited => Err(()),
     }

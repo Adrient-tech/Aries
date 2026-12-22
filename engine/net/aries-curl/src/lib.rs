@@ -13,7 +13,8 @@ pub use dns_adapter::CurlDnsResolution;
 pub use host_resolve::{HostResolveOverrides, validate_http_host_resolve_entries};
 pub use http::priority::{
     BULK_MAX_WAIT, BULK_PRIORITY, CriticalPageLoadGuard, CurlBodyBackpressure,
-    begin_critical_page_load, critical_page_loads_in_flight, page_key_for_url,
+    PageGateListener, add_page_gate_listener, remove_page_gate_listener, begin_critical_page_load, critical_page_load_snapshot,
+    critical_page_loads_in_flight, page_key_for_url,
 };
 pub use http::{CurlHttpSender, CurlMultiCompletion, CurlMultiJob, CurlOriginKey, CurlSubmitError};
 pub use network_policy::NetworkAddressPolicy;

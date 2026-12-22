@@ -70,6 +70,10 @@ pub(super) const MICROSECONDS: ffi::AVRational = ffi::AVRational {
 /// The old 4096x2304 cap made every 8K stream fail with "unsupported video
 /// dimensions", so players never got a picture above 4K.
 const MAX_FRAME_PIXELS: i64 = 8192 * 4608;
+/// Decoded GPU pictures the page may queue ahead of the clock. The VA-API
+/// surface pool is grown by this many (plus the shown picture and one in
+/// flight) so a full queue never starves the decoder.
+pub const GPU_QUEUE_FRAMES: usize = 8;
 /// Largest RGBA picture converted for the CPU path. Bigger streams are
 /// scaled down in the same swscale pass (a 33 MP RGBA picture is 132 MB).
 const MAX_OUTPUT_PIXELS: i64 = 4096 * 2304;
@@ -196,6 +200,29 @@ pub(super) struct VideoDecoder {
     export_surfaces: bool,
     limit: OutputLimit,
     range_limit: RangeLimitHandle,
+    /// Decodes on the GPU (VA-API).
+    hardware: bool,
+    /// A hardware AV1 decoder: `Some(low_latency)` until its first picture,
+    /// so a failure can switch to dav1d.
+    software_fallback: Option<bool>,
+    /// A picture came out.
+    produced: bool,
+    /// Packets sent to a hardware AV1 decoder before its first picture,
+    /// replayed to dav1d if the GPU refuses the stream.
+    replay: Vec<AVPacket>,
+}
+
+/// Bits of `demux::hardware_video_codecs()`.
+pub const HW_H264: u8 = 1;
+pub const HW_HEVC: u8 = 2;
+pub const HW_VP8: u8 = 4;
+pub const HW_VP9: u8 = 8;
+pub const HW_AV1: u8 = 16;
+
+fn tracing_like_note(error: &RsmpegError) {
+    if std::env::var_os("ARIES_DEBUG_MEDIA").is_some() {
+        eprintln!("[media] hardware decode error: {error}");
+    }
 }
 
 pub(super) enum Decoded {
@@ -249,20 +276,61 @@ impl VideoDecoder {
                 parameters.width, parameters.height
             );
         }
-        // AV1 hardware decoding needs FFmpeg's native decoder plus a GPU with
-        // AV1 support; most GPUs lack it, so AV1 stays on dav1d.
+        // AV1 decodes on the GPU (FFmpeg's native AV1 decoder with the VA-API
+        // hwaccel) only when the probe saw this GPU decode AV1; a decode
+        // error before the first picture still falls back to dav1d (`send`).
+        let av1_hardware =
+            id != ffi::AV_CODEC_ID_AV1 || super::demux::hardware_video_codecs() & HW_AV1 != 0;
         if hardware_decoding_enabled()
-            && id != ffi::AV_CODEC_ID_AV1
             && id != ffi::AV_CODEC_ID_THEORA
-            && let Some(device) = vaapi_device()
-            && let Some(decoder) = AVCodec::find_decoder(id)
-            && let Ok(codec) = open_codec(&decoder, parameters, low_latency, Some(device))
+            && av1_hardware
+            && let Some(mut decoder) = Self::new_hardware(parameters, low_latency)
         {
-            return Self::with_codec(codec);
+            if id == ffi::AV_CODEC_ID_AV1 {
+                decoder.software_fallback = Some(low_latency);
+            }
+            return Ok(decoder);
         }
-        let decoder =
-            software_decoder(id).ok_or_else(|| anyhow!("FFmpeg video decoder is unavailable"))?;
+        Self::new_software(parameters, low_latency)
+    }
+
+    fn new_software(parameters: &AVCodecParameters, low_latency: bool) -> Result<Self> {
+        let decoder = software_decoder(parameters.codec_id)
+            .ok_or_else(|| anyhow!("FFmpeg video decoder is unavailable"))?;
         Self::with_codec(open_codec(&decoder, parameters, low_latency, None)?)
+    }
+
+    /// A VA-API decoder, or `None` when there is no device or the codec does
+    /// not open on it. AV1 uses FFmpeg's native decoder (dav1d has no hwaccel).
+    pub(super) fn new_hardware(parameters: &AVCodecParameters, low_latency: bool) -> Option<Self> {
+        let id = parameters.codec_id;
+        let device = vaapi_device()?;
+        let decoder = if id == ffi::AV_CODEC_ID_AV1 {
+            AVCodec::find_decoder_by_name(c"av1")?
+        } else {
+            AVCodec::find_decoder(id)?
+        };
+        let codec = open_codec(&decoder, parameters, low_latency, Some(device)).ok()?;
+        let mut decoder = Self::with_codec(codec).ok()?;
+        decoder.hardware = true;
+        Some(decoder)
+    }
+
+    /// Replaces a hardware AV1 decoder that failed before its first picture
+    /// with dav1d, keeping the output settings.
+    fn fall_back_to_software(&mut self) -> Result<()> {
+        let low_latency = self.software_fallback.take().unwrap_or(false);
+        let parameters = self.codec.extract_codecpar();
+        let mut software = Self::new_software(&parameters, low_latency)?;
+        software.produced = false;
+        software.export_surfaces = self.export_surfaces;
+        software.limit = self.limit.clone();
+        software.range_limit = self.range_limit.clone();
+        *self = software;
+        if std::env::var_os("ARIES_DEBUG_MEDIA").is_some() {
+            eprintln!("[media] VA-API AV1 failed; decoding with dav1d");
+        }
+        Ok(())
     }
 
     fn with_codec(codec: AVCodecContext) -> Result<Self> {
@@ -273,7 +341,16 @@ impl VideoDecoder {
             export_surfaces: false,
             limit: OutputLimit::default(),
             range_limit: RangeLimitHandle::default(),
+            hardware: false,
+            software_fallback: None,
+            produced: false,
+            replay: Vec::new(),
         })
+    }
+
+    /// Whether this decoder runs on the GPU (VA-API).
+    pub(super) fn is_hardware(&self) -> bool {
+        self.hardware
     }
 
     /// Playback decoders hand VA-API pictures to the window as dmabuf planes
@@ -299,9 +376,28 @@ impl VideoDecoder {
 
     pub(super) fn receive(&mut self) -> Result<Decoded> {
         match self.codec.receive_frame() {
-            Ok(frame) => Ok(Decoded::Frame(frame)),
+            Ok(frame) => {
+                self.produced = true;
+                self.software_fallback = None;
+                self.replay.clear();
+                Ok(Decoded::Frame(frame))
+            }
             Err(RsmpegError::DecoderDrainError) => Ok(Decoded::NeedsPacket),
             Err(RsmpegError::DecoderFlushedError) => Ok(Decoded::EndOfStream),
+            Err(error) if self.software_fallback.is_some() && !self.produced => {
+                // The GPU refused this AV1 stream: the caller sends the
+                // keyframe again to dav1d.
+                tracing_like_note(&error);
+                let replay = std::mem::take(&mut self.replay);
+                self.fall_back_to_software()?;
+                // The packets the GPU took (from the keyframe on) go to dav1d.
+                for packet in &replay {
+                    if self.codec.send_packet(Some(packet)).is_err() {
+                        break;
+                    }
+                }
+                self.receive()
+            }
             Err(error) => Err(error.into()),
         }
     }
@@ -309,12 +405,28 @@ impl VideoDecoder {
     pub(super) fn send(&mut self, packet: Option<&AVPacket>) -> Result<()> {
         // The caller sends only after receive reports EAGAIN. FFmpeg guarantees
         // that both ends cannot return EAGAIN at the same time.
-        self.codec.send_packet(packet)?;
-        Ok(())
+        if self.software_fallback.is_some()
+            && !self.produced
+            && let Some(packet) = packet
+            && self.replay.len() < 64
+        {
+            self.replay.push(packet.clone());
+        }
+        match self.codec.send_packet(packet) {
+            Ok(()) => Ok(()),
+            Err(error) if self.software_fallback.is_some() && !self.produced => {
+                tracing_like_note(&error);
+                self.fall_back_to_software()?;
+                self.codec.send_packet(packet)?;
+                Ok(())
+            }
+            Err(error) => Err(error.into()),
+        }
     }
 
     pub(super) fn reset(&mut self) {
         self.codec.flush_buffers();
+        self.replay.clear();
     }
 
     pub(super) fn frame(
@@ -384,6 +496,12 @@ fn open_codec(
         // FFmpeg's default format choice picks the VA-API surface when the
         // driver supports this profile, and software frames otherwise.
         codec.set_hw_device_ctx(device);
+        // The decoder's surface pool only covers its own reference frames.
+        // Pictures held by the page's frame queue (up to `GPU_QUEUE_FRAMES`)
+        // and the one on screen need surfaces of their own, or decoding
+        // stalls until the window releases one.
+        // SAFETY: a plain integer field of the context, set before `open`.
+        unsafe { (*codec.as_mut_ptr()).extra_hw_frames = GPU_QUEUE_FRAMES as i32 + 2 };
     } else {
         codec.set_thread_count(decoder_threads(parameters.width, parameters.height));
         // Frame threads decode several pictures at once. Only an interactive

@@ -904,8 +904,14 @@ impl Request {
         self
     }
 
+    /// Page key for the bulk-transfer gate: the explicit one, otherwise the
+    /// initiating document's URL (every subresource, fetch() and XHR carries
+    /// it), so MSE segment fetches are gated per page as well.
     pub fn load_page_key(&self) -> Option<u64> {
-        self.load_page_key
+        self.load_page_key.or_else(|| {
+            self.initiator_url()
+                .map(|url| aries_curl::page_key_for_url(url.as_str()))
+        })
     }
 
     pub fn script_scheduler_priority(&self) -> Option<ScriptFetchSchedulerPriority> {
@@ -1887,6 +1893,9 @@ mod bulk_transfer_tests {
 /// Receives the final response body as it streams in. Called on the task
 /// that drains the body. `end(true)` means every byte was seen.
 pub trait BodyChunkObserver: Send + Sync {
+    /// Called once before the first chunk with the final response URL
+    /// (after redirects), so relative references resolve correctly.
+    fn start(&self, _final_url: &Url) {}
     fn chunk(&self, bytes: &[u8]);
     fn end(&self, complete: bool);
 }

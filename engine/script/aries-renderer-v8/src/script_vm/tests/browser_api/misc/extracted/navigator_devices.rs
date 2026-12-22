@@ -605,7 +605,7 @@ fn navigator_media_capabilities_resolves_normalized_headless_results() {
               decoding: [
                 typeof decoding.supported,
                 decoding.smooth,
-                decoding.powerEfficient,
+                typeof decoding.powerEfficient,
                 decoding.keySystemAccess,
                 decoding.configuration === decodingConfiguration,
                 decoding.configuration.type,
@@ -629,6 +629,6 @@ fn navigator_media_capabilities_resolves_normalized_headless_results() {
     assert_eq!(
         vm.eval("String(globalThis.__mediaCapabilitiesResults)")
             .expect("MediaCapabilities results should settle"),
-        r#"{"decoding":["boolean",false,false,null,false,"file",24],"encoding":["boolean",false,false,false,"record","audio/webm; codecs=\"opus\""]}"#
+        r#"{"decoding":["boolean",true,"boolean",null,false,"file",24],"encoding":["boolean",false,false,false,"record","audio/webm; codecs=\"opus\""]}"#
     );
 }

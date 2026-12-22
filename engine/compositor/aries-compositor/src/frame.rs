@@ -55,6 +55,10 @@ impl Geometry {
         // whole device pixels. An animated transform (or anything under one)
         // keeps its exact value so the animation stays smooth.
         let mut snappable: Vec<bool> = Vec::with_capacity(count);
+        // Content space to viewport before device-pixel snapping. Sticky
+        // offsets through intermediate layers are measured on these, so the
+        // snapping of two spaces never adds a 1px wobble.
+        let mut raw_content: Vec<Transform> = Vec::with_capacity(count);
         let device_scale = if tree.device_scale.is_finite() && tree.device_scale > 0.0 { tree.device_scale } else { 1.0 };
         for (i, layer) in tree.layers.iter().enumerate() {
             geometry.index.insert(layer.id, i);
@@ -69,10 +73,29 @@ impl Geometry {
             let offset = match &layer.position {
                 Position::Sticky(sticky) => {
                     let shift = nearest_scroller
-                        .map(|s| {
+                        .and_then(|s| {
                             let s_layer = &tree.layers[s];
                             let at = (dynamic.scroll)(s_layer.id).unwrap_or(Point::ZERO);
-                            sticky_shift(layer, sticky, s_layer, at)
+                            // The box's bounds are in its parent layer's content
+                            // space; the constraints are in the scroller's. Any
+                            // layers in between (will-change, effect, other
+                            // sticky boxes) are translations of it, so the
+                            // shift is the same in both spaces once the bounds
+                            // are moved by that translation.
+                            let delta = match parent {
+                                Some(p) if p != s => {
+                                    let between = raw_content[s].invert()?.after(&raw_content[p]);
+                                    if !between.is_axis_aligned()
+                                        || (between.a - 1.0).abs() > 1e-3
+                                        || (between.d - 1.0).abs() > 1e-3
+                                    {
+                                        return None;
+                                    }
+                                    Point::new(between.e, between.f)
+                                }
+                                _ => Point::ZERO,
+                            };
+                            Some(sticky_shift(layer.bounds.translate(delta), sticky, s_layer, at))
                         })
                         .unwrap_or(Point::ZERO);
                     Point::new(layer.bounds.x + shift.x, layer.bounds.y + shift.y)
@@ -90,6 +113,11 @@ impl Geometry {
             };
             let can_snap = parent_snappable && anim.transform.is_none();
             snappable.push(can_snap);
+            let raw_parent = match (parent, fixed) {
+                (Some(p), false) => raw_content[p],
+                _ => Transform::IDENTITY,
+            };
+            let raw_world = raw_parent.after(&Transform::translation(offset.x, offset.y)).after(&local);
             let mut world = parent_space.after(&Transform::translation(offset.x, offset.y)).after(&local);
             if can_snap {
                 world = snap_translation(world, device_scale);
@@ -102,6 +130,13 @@ impl Geometry {
                 }
                 None => world,
             };
+            raw_content.push(match scroll_at {
+                Some(at) => {
+                    let stretch = (dynamic.overscroll)(layer.id);
+                    raw_world.after(&Transform::translation(-(at.x + stretch.x), -(at.y + stretch.y)))
+                }
+                None => raw_world,
+            });
             if can_snap {
                 // Same rounding for every frame, so text and borders never
                 // shimmer between two fractional positions while scrolling.
@@ -212,9 +247,9 @@ fn snap_translation(t: Transform, device_scale: f32) -> Transform {
     Transform { e: round(t.e), f: round(t.f), ..t }
 }
 
-fn sticky_shift(layer: &Layer, sticky: &crate::layer::Sticky, scroller: &Layer, at: Point) -> Point {
+/// `r`: the sticky box's layer bounds in the scroller's content space.
+fn sticky_shift(r: Rect, sticky: &crate::layer::Sticky, scroller: &Layer, at: Point) -> Point {
     let Some(props) = &scroller.scroll else { return Point::ZERO };
-    let r = layer.bounds;
     let (port_w, port_h) = (scroller.bounds.width, scroller.bounds.height);
     let mut dx = 0.0;
     let mut dy = 0.0;

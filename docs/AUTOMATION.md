@@ -1,41 +1,34 @@
-# Automating Aries: CDP, WebDriver BiDi, WebDriver Classic and WebMCP
+# Automating Aries
 
-Purpose: how any automation client (a script, a test runner, an AI program) can drive Aries over plain HTTP and WebSocket, with no extra library.
+How a script, a test runner or an AI program drives Aries over plain HTTP and WebSocket with no extra library: the DevTools protocol (CDP), WebDriver BiDi, WebDriver Classic and WebMCP.
 
 ## Contents
 
-1. [Status](#1-status)
+1. [Ways to automate Aries](#1-ways-to-automate-aries)
 2. [Start the server](#2-start-the-server)
 3. [Security: what protects the port](#3-security-what-protects-the-port)
 4. [Endpoints](#4-endpoints)
-5. [A tiny WebSocket client (Python, standard library)](#5-a-tiny-websocket-client-python-standard-library)
+5. [A small WebSocket client (Python, standard library)](#5-a-small-websocket-client-python-standard-library)
 6. [CDP](#6-cdp)
 7. [WebDriver BiDi](#7-webdriver-bidi)
 8. [WebDriver Classic](#8-webdriver-classic)
 9. [CDP over pipes (Unix)](#9-cdp-over-pipes-unix)
 10. [WebMCP](#10-webmcp)
-11. [The browser window's own DevTools server](#11-the-browser-windows-own-devtools-server)
-12. [Limits and things not verified](#12-limits-and-things-not-verified)
+11. [The browser window's DevTools server](#11-the-browser-windows-devtools-server)
+12. [Notes for test authors](#12-notes-for-test-authors)
 
-## 1. Status
+## 1. Ways to automate Aries
 
-How this was checked: by reading the code under `agent/aries-protocol-server`, `agent/aries-protocol*`, `agent/aries-webmcp`, `engine/aries-engine` and `engine/script/aries-renderer-v8/src/context_bootstrap/web_mcp`. Nothing was built or run. "Working" means the code is complete, reachable from the program's entry point and has tests in the repository. The same words are used in [CLI.md](CLI.md).
+| Goal | Use |
+|---|---|
+| Fetch a page, script it, take a screenshot or PDF once | `aries-engine fetch` ([CLI.md](CLI.md#4-aries-engine-fetch)) |
+| Drive a headless browser from a test library or script | `aries-engine serve`: CDP, WebDriver BiDi and WebDriver Classic on one port |
+| Parent process that starts Aries and wants no TCP port | `aries-engine serve --remote-debugging-pipe` (section 9) |
+| Give an AI program tools to read and operate pages | `aries-engine mcp` or `aries --mcp-server` ([MCP_SERVER.md](MCP_SERVER.md)) |
+| Let a web page offer tools to an AI program | WebMCP (section 10) |
+| Inspect a tab of the browser window | The window's DevTools server (section 11) |
 
-| Feature | Where it runs | Status |
-|---|---|---|
-| CDP over HTTP discovery and WebSocket | `aries-engine serve` | Working (selected coverage, not the full protocol) |
-| CDP over pipes (descriptors 3 and 4) | `aries-engine serve --remote-debugging-pipe`, Unix only | Working |
-| WebDriver BiDi over WebSocket | `aries-engine serve` | Working |
-| WebDriver Classic over HTTP | `aries-engine serve` | Working |
-| WebMCP page API (`document.modelContext`) | any page, in the browser window and in `aries-engine` | Working |
-| WebMCP in CDP (`WebMCP.*` domain) | `aries-engine serve` | Working |
-| Automation server inside the `aries` browser window | `aries` | **Not present.** `aries` does not start the protocol server. |
-| Small DevTools server for window tabs | `aries`, started when DevTools is opened | Working, limited (section 11) |
-| MCP server for AI programs | `aries-engine mcp` (headless), `aries --mcp-server` (window, off by default) | **Working.** See [MCP_SERVER.md](MCP_SERVER.md). It uses the CDP port of this server in headless mode. |
-
-`README.md` lists "CDP, WebDriver BiDi, WebDriver Classic and WebMCP servers" as working. That is true for `aries-engine serve`. The browser window itself has no such port. The window can offer an MCP port instead, if you start it with `--mcp-server` ([MCP_SERVER.md](MCP_SERVER.md)).
-
-`docs/AUDIT.md` (web API fidelity) lists faults that affect automation results, for example: `getUserMedia` always rejects, canvas text uses a bitmap font, WebGL calls are no-ops in places, `navigator.connection` is constant. Read it before trusting a page's behaviour under test.
+The `aries` window itself does not open a CDP or WebDriver port. It can open an MCP port with `--mcp-server`.
 
 ## 2. Start the server
 
@@ -46,7 +39,7 @@ aries-engine serve --layout --resource # also load images, fonts, audio and vide
 aries-engine serve --port 9333 --profile-dir "$HOME/aries-profile"
 ```
 
-All options are in [CLI.md](CLI.md#6-aries-engine-serve). The important ones:
+All options are in [CLI.md](CLI.md#5-aries-engine-serve). The important ones:
 
 | Need | Option |
 |---|---|
@@ -68,13 +61,15 @@ Stop it with Ctrl+C or by sending a CDP `Browser.close`. With `--cookie-jar FILE
 
 ## 3. Security: what protects the port
 
-What the code does (`protocol_server/request_guard.rs`):
+The server is meant for local use.
 
-- Binds to `127.0.0.1` unless `--host` says otherwise.
-- Every HTTP request and WebSocket upgrade is checked first. The `Host` header must be an IP address or `localhost` (this blocks DNS rebinding). Otherwise the answer is `403 Forbidden: Host must be an IP literal or localhost`.
-- `Origin` must be absent (curl, scripts, non-browser clients) or equal to the server's own `http://IP:PORT`. A web page on another origin gets `403` unless its origin is in `--remote-allow-origins` (`*` allows all).
+- It binds to `127.0.0.1` unless `--host` says otherwise.
+- Every HTTP request and WebSocket upgrade is checked first. The `Host` header must be an IP address or `localhost`, which blocks DNS rebinding. Otherwise the answer is `403 Forbidden: Host must be an IP literal or localhost`.
+- `Origin` must be absent (curl, scripts and other non-browser clients) or equal to the server's own `http://IP:PORT`. A web page on another origin gets `403` unless its origin is listed in `--remote-allow-origins` (`*` allows all).
+- Whoever can open a TCP connection to the port controls the browser: navigate, read cookies, run scripts. Keep the default loopback address. If you bind to another address, put your own network control in front of it.
+- For untrusted pages, start the server with `--block-private-networks` and `--block-host-file-access`.
 
-What the code does **not** do: there is no token, password or other authentication in the code read. Anyone who can open a TCP connection to the port controls the browser: navigate anywhere, read cookies, run scripts. Keep the default loopback address. If you bind to another address, put your own network control in front of it. Run untrusted pages with `--block-private-networks` and `--block-host-file-access`.
+For a control channel with a bearer token and approval questions, use the MCP server ([MCP_SERVER.md](MCP_SERVER.md)).
 
 ## 4. Endpoints
 
@@ -99,9 +94,9 @@ All on the same port (default `9222`). Source: `build_router` in `protocol_serve
 
 All paths with a final `{param}` also accept a trailing slash. `/json` accepts a trailing slash. HTTP responses for Classic paths carry `Cache-Control: no-cache` and a JSON content type.
 
-## 5. A tiny WebSocket client (Python, standard library)
+## 5. A small WebSocket client (Python, standard library)
 
-Python's standard library has no WebSocket client. This file is the whole client (about 100 lines). Save it as `aries_ws.py`; the Python examples below import it. It was syntax-checked and tried against a local test server for framing, 64-bit lengths, events and ping/close; it was not tried against Aries.
+Python's standard library has no WebSocket client. This file is the whole client (about 100 lines). Save it as `aries_ws.py`; the Python examples below import it.
 
 ```python
 """Minimal WebSocket client (client side of RFC 6455), Python standard library only."""
@@ -222,7 +217,7 @@ The client sends no `Origin` header, which the server accepts. It uses `127.0.0.
 
 CDP (the DevTools-style protocol) is JSON messages over a WebSocket: `{"id": 1, "method": "Page.navigate", "params": {...}}`; replies carry the same `id` and a `result` or `error`; events have a `method` and no `id`.
 
-Domains the server routes (from the action tables in `agent/aries-protocol-cdp-defs/src/actions.rs`): Accessibility, Audits, Autofill, Browser, Schema, Console, CSS, DOM, DOMDebugger, Overlay, DOMSnapshot, DOMStorage, Emulation, Fetch, HeapProfiler, Input, Inspector, IO, Log, Network, Page, Performance, Runtime, Security, ServiceWorker, Storage, SystemInfo, Target, Tracing, WebAuthn, WebMCP, Profiler. A domain being routed does not mean every method of it is complete; unknown methods answer `-32601 UnknownMethod`. The server states its own list at `GET /json/protocol`.
+Domains the server routes (from the action tables in `agent/aries-protocol-cdp-defs/src/actions.rs`): Accessibility, Audits, Autofill, Browser, Schema, Console, CSS, DOM, DOMDebugger, Overlay, DOMSnapshot, DOMStorage, Emulation, Fetch, HeapProfiler, Input, Inspector, IO, Log, Network, Page, Performance, Runtime, Security, ServiceWorker, Storage, SystemInfo, Target, Tracing, WebAuthn, WebMCP, Profiler. Unknown methods answer `-32601 UnknownMethod`. The server states its own list at `GET /json/protocol`.
 
 ### With curl
 
@@ -259,7 +254,7 @@ shot = page.call("Page.captureScreenshot", {"format": "png"})
 open("shot.png", "wb").write(base64.b64decode(shot["data"]))
 ```
 
-Full-document screenshot (layout required): `Page.captureScreenshot` with `{"format": "png", "captureBeyondViewport": true}` and no `clip`. The existing guide in `docs/skills/aries-cdp-server/references/protocols.md` states the size limits: the whole document must be under 131,072 CSS pixels in width and height.
+Full-document screenshot (layout required): `Page.captureScreenshot` with `{"format": "png", "captureBeyondViewport": true}` and no `clip`. The whole document must be under 131,072 CSS pixels in width and height.
 
 ### Node: the same, with the built-in WebSocket
 
@@ -296,13 +291,13 @@ ws.close();
 | Print to PDF (needs `--layout`) | `Page.printToPDF` |
 | Close the browser | `Browser.close` |
 
-Parameter shapes follow the protocol description served at `/json/protocol`. Whether each method is fully implemented was not audited here.
+Parameter shapes follow the protocol description served at `/json/protocol`.
 
 ## 7. WebDriver BiDi
 
 BiDi is a second WebSocket protocol. Messages are `{"id": N, "method": "module.command", "params": {...}}`. Replies are `{"type": "success", "id": N, "result": {...}}` or `{"type": "error", "id": N, "error": "...", "message": "..."}`. Events are `{"type": "event", "method": "...", "params": {...}}`.
 
-Commands that the code maps (from `agent/aries-protocol-webdriver-bidi/src/commands.rs`): `session.*` (new, status, end, subscribe, unsubscribe), `browser.createUserContext`, `getUserContexts`, `getClientWindows`, `setClientWindowState`, `removeUserContext`, `setDownloadBehavior`, `permissions.setPermission`, `browsingContext.create`, `close`, `activate`, `getTree`, `locateNodes`, `navigate`, `reload`, `traverseHistory`, `handleUserPrompt`, `captureScreenshot`, `print`, `setViewport`, `emulation.setUserAgentOverride`, `setLocaleOverride`, `setTimezoneOverride`, `setGeolocationOverride`, `setNetworkConditions`, `network.addIntercept`, `removeIntercept`, `addDataCollector`, `removeDataCollector`, `disownData`, `getData`, `setCacheBehavior`, `setExtraHeaders`, `continueRequest`, `continueResponse`, `continueWithAuth`, `failRequest`, `provideResponse`, `storage.getCookies`, `setCookie`, `deleteCookies`, `script.evaluate`, `callFunction`, `getRealms`, `disown`, `addPreloadScript`, `removePreloadScript`. Events `log.entryAdded` and `input.fileDialogOpened` are named in the code. (Per-command completeness was not audited.)
+Commands (from `agent/aries-protocol-webdriver-bidi/src/commands.rs`): `session.*` (new, status, end, subscribe, unsubscribe), `browser.createUserContext`, `getUserContexts`, `getClientWindows`, `setClientWindowState`, `removeUserContext`, `setDownloadBehavior`, `permissions.setPermission`, `browsingContext.create`, `close`, `activate`, `getTree`, `locateNodes`, `navigate`, `reload`, `traverseHistory`, `handleUserPrompt`, `captureScreenshot`, `print`, `setViewport`, `emulation.setUserAgentOverride`, `setLocaleOverride`, `setTimezoneOverride`, `setGeolocationOverride`, `setNetworkConditions`, `network.addIntercept`, `removeIntercept`, `addDataCollector`, `removeDataCollector`, `disownData`, `getData`, `setCacheBehavior`, `setExtraHeaders`, `continueRequest`, `continueResponse`, `continueWithAuth`, `failRequest`, `provideResponse`, `storage.getCookies`, `setCookie`, `deleteCookies`, `script.evaluate`, `callFunction`, `getRealms`, `disown`, `addPreloadScript`, `removePreloadScript`. Events include `log.entryAdded` and `input.fileDialogOpened`.
 
 ```python
 from aries_ws import Session
@@ -370,7 +365,7 @@ curl -s $BASE/session/$SID/screenshot | python3 -c 'import sys,json,base64; open
 curl -s -X DELETE $BASE/session/$SID
 ```
 
-The element identifier key `element-6066-11e4-a52e-4f735466cecf` is the one fixed by the W3C WebDriver specification; the request and response shapes above follow that specification. The code was checked for the routes, not for each response body.
+The element identifier key `element-6066-11e4-a52e-4f735466cecf` is the one fixed by the W3C WebDriver specification. The request and response shapes above follow that specification.
 
 Routes that exist (`build_router`):
 
@@ -430,13 +425,11 @@ send({"id": 2, "method": "Browser.close"})
 proc.wait()
 ```
 
-The pipe plumbing of this example was tried with a stand-in child program that reads descriptor 3 and writes descriptor 4; it was not run against Aries. `Browser.getVersion` is a routed Browser method; whether the server answers it over the pipe was not confirmed.
-
 ## 10. WebMCP
 
-WebMCP lets a web page offer tools to an AI program. The page registers tools; an automation client lists and calls them. Status: **Working** (renderer code in `engine/script/aries-renderer-v8/.../web_mcp/`, CDP domain in `agent/aries-protocol/src/domains/web_mcp.rs`, algorithms in `agent/aries-webmcp`).
+WebMCP lets a web page offer tools to an AI program. The page registers tools; an automation client lists and calls them. The renderer code is in `engine/script/aries-renderer-v8/.../web_mcp/`, the CDP domain in `agent/aries-protocol/src/domains/web_mcp.rs` and the algorithms in `agent/aries-webmcp`.
 
-Important: the built-in AI agent of the browser window does **not** use WebMCP tools (no reference in `agent/aries-ai`). WebMCP is reachable through CDP only, which exists in `aries-engine serve`.
+WebMCP tools are reached through CDP, which `aries-engine serve` provides.
 
 ### Page side
 
@@ -472,7 +465,7 @@ A form can also be a tool, with no script:
 
 ### Automation side (CDP)
 
-Domain `WebMCP` (marked experimental in the protocol description):
+Domain `WebMCP` :
 
 | Method | Params | Result |
 |---|---|---|
@@ -502,7 +495,7 @@ print(invocation, responded["params"])
 
 The page URL above is a placeholder: any page that registers a tool.
 
-## 11. The browser window's own DevTools server
+## 11. The browser window's DevTools server
 
 When you open DevTools in `aries` (F12, Ctrl+Shift+I, or "Inspect"), the window starts a small loopback server (`agent/aries-devtools-bridge`) on a random free port of `127.0.0.1`. It serves the DevTools front end and a CDP WebSocket for each window tab:
 
@@ -512,19 +505,16 @@ When you open DevTools in `aries` (F12, Ctrl+Shift+I, or "Inspect"), the window 
 | `WS /devtools/page/tab-<n>` | CDP for one tab. |
 | `GET /devtools/...` | The DevTools front-end files. |
 
-The port is not printed. It appears in the front-end address (`http://127.0.0.1:<port>/devtools/inspector.html?ws=...`). The same Host and Origin checks apply (loopback only, no `Origin` or its own). `docs/devtools.md` lists what is supported (Runtime, DOM, CSS, Network from the page's own view, Page navigate and reload, storage read) and what is missing. Missing includes `Input`, `Emulation`, `Page.captureScreenshot`, request interception and the Target domain. Because `Input` and screenshots are missing, this server is not a replacement for `aries-engine serve` as an automation endpoint.
+The port is not printed. It appears in the front-end address (`http://127.0.0.1:<port>/devtools/inspector.html?ws=...`). The same Host and Origin checks apply: loopback only, and no `Origin` or its own. The window's DevTools server serves the DevTools front end (Runtime, DOM, CSS, Network, Page navigate and reload, storage). For automation with input events, screenshots and request interception, use `aries-engine serve`.
 
-## 12. Limits and things not verified
+## 12. Notes for test authors
 
-- No server was started for this document. Every example is written from the route table, the message handlers and the tests' message shapes, not from a captured session. Run `curl http://127.0.0.1:9222/json/version` first to confirm the server answers.
-- CDP coverage is selective. The route tables list domains; they do not prove that every method of a domain works.
 - Screenshots, PDF, element geometry, coordinate input and screencasts need real layout (`--layout`). Without it the default is deterministic "mock" geometry.
-- No authentication on the automation port (section 3).
-- `serve --timeout` has no confirmed effect (see [CLI.md](CLI.md#12-things-not-verified)).
-- The optional `ace-protocol` Cargo feature of the protocol server was not examined.
-- WebDriver BiDi event and command lists above are what the code names; module-level completeness against the specification was not audited.
-- Page-level faults listed in `docs/AUDIT.md` (canvas text, WebGL, media devices, speech, constant `navigator.connection` and others) apply to automated pages as well.
+- CDP domains routed by the server are listed at `GET /json/protocol`. A method that the server does not provide answers `-32601 UnknownMethod`.
+- `--enable-automation` lets CDP clients read the process command line and makes `navigator.webdriver` report automation.
+- Use `--profile-dir` to keep cookies and storage between runs, and a fresh folder for isolated runs.
+- Use `--cookie-jar FILE` to export cookies when the server stops gracefully.
 
 [Back to README](../README.md)
 
-<sub>Donate: https://razorpay.me/@adrient | Contact: info@adrient.com</sub>
+Support: info@adrient.com

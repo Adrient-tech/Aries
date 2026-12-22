@@ -2179,7 +2179,10 @@ static CURLMcode multistate_do(struct Curl_easy *data,
     }
   }
 
-  if(data->set.connect_only && !data->set.connect_only_ws) {
+  /* Aries change: a preconnect transfer also stops before the request, but
+     its connection stays reusable and multi_done() returns it to the pool. */
+  if((data->set.connect_only && !data->set.connect_only_ws) ||
+     data->set.aries_preconnect) {
     multistate(data, MSTATE_DONE);
     mresult = CURLM_CALL_MULTI_PERFORM;
   }

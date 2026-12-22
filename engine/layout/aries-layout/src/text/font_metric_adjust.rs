@@ -6,11 +6,10 @@
 //! per-run special case, and a fallback font swapped for this face (same
 //! family with overrides chosen to match the fallback) moves nothing.
 //!
-//! * `size-adjust`: `head.unitsPerEm` becomes `unitsPerEm / size-adjust`.
-//!   Outlines, advances, kerning and every metric are in font units, so the
-//!   whole face scales by that one factor. Only TrueType outlines (`glyf`)
-//!   are scaled this way; a CFF font keeps its own font matrix, so for it the
-//!   size adjustment is left out and only the overrides apply.
+//! * `size-adjust` is not a table change: it is a font size multiplier that
+//!   `ParleyDocumentServices::apply_font_scale` applies when a style is
+//!   resolved against the face, so it works for every font format (TrueType,
+//!   CFF, CFF2, bitmap and color fonts). This module only keeps the value.
 //! * Overrides are percentages of the used font size, which is `unitsPerEm`
 //!   original font units. They replace `hhea` ascender, descender and line
 //!   gap and the matching `OS/2` typographic and Windows values, so the line
@@ -47,6 +46,11 @@ impl FontMetricAdjust {
     fn is_neutral(&self) -> bool {
         *self == Self::default()
     }
+
+    /// `size-adjust` as a ratio; `None` for 100% or no descriptor.
+    pub(super) fn size_adjust(&self) -> Option<f32> {
+        self.size_adjust
+    }
 }
 
 fn percentage(text: &str) -> Option<f32> {
@@ -54,7 +58,7 @@ fn percentage(text: &str) -> Option<f32> {
     (value.is_finite() && (0.0..=100_000.0).contains(&value)).then_some(value / 100.0)
 }
 
-/// The font with the adjustments written in, or `None` when nothing applies
+/// The font with the metric overrides written in, or `None` when nothing applies
 /// or the data cannot be rewritten (the original font is used unchanged).
 pub(super) fn apply_metric_adjust(bytes: &Blob<u8>, adjust: &FontMetricAdjust) -> Option<Blob<u8>> {
     if adjust.is_neutral() {
@@ -70,26 +74,12 @@ pub(super) fn apply_metric_adjust(bytes: &Blob<u8>, adjust: &FontMetricAdjust) -
     if upem < 16.0 {
         return None;
     }
-    let is_truetype = font.table_data(Tag::new(b"glyf")).is_some();
-    let new_upem = match adjust.size_adjust {
-        Some(ratio) if is_truetype => Some((upem / ratio).round().clamp(16.0, 16384.0) as u16),
-        _ => None,
-    };
-    if new_upem.is_none()
-        && adjust.ascent.is_none()
-        && adjust.descent.is_none()
-        && adjust.line_gap.is_none()
-    {
+    if adjust.ascent.is_none() && adjust.descent.is_none() && adjust.line_gap.is_none() {
         return None;
     }
     let units = |ratio: f32| (ratio * upem).round().clamp(0.0, 32767.0) as i16;
     let patch = |tag: Tag, data: &[u8]| -> Option<Vec<u8>> {
         let mut out = data.to_vec();
-        if tag == Tag::new(b"head") {
-            let value = new_upem?;
-            out[18..20].copy_from_slice(&value.to_be_bytes());
-            return Some(out);
-        }
         if tag == Tag::new(b"hhea") && out.len() >= 10 {
             if let Some(ratio) = adjust.ascent {
                 out[4..6].copy_from_slice(&units(ratio).to_be_bytes());
@@ -195,12 +185,11 @@ mod tests {
         let blob = Blob::new(Arc::new(FONT.to_vec()));
         let adjust = FontMetricAdjust::parse("50%", "80%", "20%", "0%");
         let adjusted = apply_metric_adjust(&blob, &adjust).expect("adjusted");
+        assert_eq!(adjust.size_adjust(), Some(0.5));
         let original = FontRef::new(FONT).unwrap();
         let font = FontRef::new(adjusted.as_ref()).unwrap();
         let upem = original.head().unwrap().units_per_em();
-        if original.table_data(Tag::new(b"glyf")).is_some() {
-            assert_eq!(font.head().unwrap().units_per_em(), upem * 2);
-        }
+        assert_eq!(font.head().unwrap().units_per_em(), upem);
         let hhea = font.hhea().unwrap();
         assert_eq!(i32::from(hhea.ascender().to_i16()), (f32::from(upem) * 0.8).round() as i32);
         assert_eq!(i32::from(hhea.descender().to_i16()), -((f32::from(upem) * 0.2).round() as i32));

@@ -173,6 +173,8 @@ pub(crate) fn encode_request(request: &Request, out: &mut Encoder) {
         Some(ScriptFetchSchedulerPriority::High) => 3,
         Some(ScriptFetchSchedulerPriority::VeryHigh) => 4,
     });
+    // Per-page bulk-transfer gate in the network helper's scheduler.
+    request.load_page_key.encode(out);
     put_fetch_priority(out, request.priority_hints.fetch_priority);
     out.bool(request.priority_hints.link_preload)
         .bool(request.priority_hints.subframe_context)
@@ -280,6 +282,7 @@ pub(crate) fn decode_request(input: &mut Decoder<'_>) -> Result<(Request, bool),
         4 => Some(ScriptFetchSchedulerPriority::VeryHigh),
         other => return Err(DecodeError::BadTag(other)),
     };
+    request.load_page_key = input.get()?;
     request.priority_hints = RequestPriorityHints {
         fetch_priority: get_fetch_priority(input)?,
         link_preload: input.bool()?,

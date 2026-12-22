@@ -208,7 +208,22 @@ fn apply_media_subresource_terminal(
             && host.manages_video(media_handle)
             && let Some(response) = _response
         {
-            if crate::network_host::is_decodable_media_response(response) {
+            if crate::network_host::is_decodable_media_response(response)
+                && let Some(total) = crate::network_host::ranged_total(response)
+            {
+                // The server sent the first range: play while the rest arrives.
+                if host.start_ranged_video(
+                    scope,
+                    media_handle,
+                    sequence,
+                    internal_id,
+                    total,
+                    bytes::Bytes::from(response.take_body_bytes()),
+                ) {
+                    return;
+                }
+                false
+            } else if crate::network_host::is_decodable_media_response(response) {
                 if host.start_buffered_video(
                     scope,
                     media_handle,

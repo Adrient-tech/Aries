@@ -1875,8 +1875,11 @@ out:
   /* Defer flushing during the connect phase so that the SETTINGS and
    * other initial frames are sent together with the first request.
    * Unless we are 'connect_only' where the request will never come. */
-  if(!cf->connected && !cf->conn->bits.connect_only)
+  if(!cf->connected && !cf->conn->bits.connect_only &&
+     !(data && data->set.aries_preconnect))
     return CURLE_OK;
+  /* Aries change: a preconnect (CURLOPT_ARIES_PRECONNECT) sends the preface
+     now so the server's SETTINGS arrive before the first real request. */
   return nw_out_flush(cf, data);
 }
 

@@ -88,6 +88,9 @@ enum ToService {
     Cancel { id: u64 },
     RedirectAnswer { id: u64, error: Option<String> },
     Cookie(StoredCookieMutation),
+    /// A page document started (`loading`) or ended its critical load; the
+    /// helper mirrors it for the per-page bulk-transfer gate.
+    PageGate { page_key: u64, loading: bool },
 }
 
 impl Wire for ToService {
@@ -111,6 +114,9 @@ impl Wire for ToService {
                 out.u8(4);
                 mutation.encode(out);
             }
+            Self::PageGate { page_key, loading } => {
+                out.u8(5).u64(*page_key).bool(*loading);
+            }
         }
     }
     fn decode(input: &mut Decoder<'_>) -> Result<Self, DecodeError> {
@@ -124,6 +130,7 @@ impl Wire for ToService {
             2 => Self::Cancel { id: input.u64()? },
             3 => Self::RedirectAnswer { id: input.u64()?, error: input.get()? },
             4 => Self::Cookie(input.get()?),
+            5 => Self::PageGate { page_key: input.u64()?, loading: input.bool()? },
             other => return Err(DecodeError::BadTag(other)),
         })
     }
@@ -260,6 +267,22 @@ pub(crate) struct RemoteConnection {
     requests: Mutex<Requests>,
     next_id: AtomicU64,
     dead: AtomicBool,
+    /// Page-gate listener feeding this connection; removed when it closes.
+    gate_listener: Mutex<Option<u64>>,
+}
+
+impl RemoteConnection {
+    fn remove_gate_listener(&self) {
+        if let Some(id) = self.gate_listener.lock().ok().and_then(|mut id| id.take()) {
+            aries_curl::remove_page_gate_listener(id);
+        }
+    }
+}
+
+impl Drop for RemoteConnection {
+    fn drop(&mut self) {
+        self.remove_gate_listener();
+    }
 }
 
 impl RemoteConnection {
@@ -287,6 +310,7 @@ impl RemoteConnection {
             requests: Mutex::new(Requests { pending: HashMap::new(), policies: HashMap::new() }),
             next_id: AtomicU64::new(1),
             dead: AtomicBool::new(false),
+            gate_listener: Mutex::new(None),
         });
         // The helper starts with this process's cookies; afterwards both sides
         // forward their changes.
@@ -323,6 +347,38 @@ impl RemoteConnection {
         if !connection.send(&ToService::Hello { config: config_bytes.finish(), cookies }) {
             return None;
         }
+        // Mirror the per-page critical-load gate into the helper, whose curl
+        // scheduler admits bulk transfers. Written by its own thread so a
+        // document's lifecycle step never waits on the socket.
+        let (gate_tx, gate_rx) = std_mpsc::channel::<(u64, bool)>();
+        for (page_key, count) in aries_curl::critical_page_load_snapshot() {
+            for _ in 0..count {
+                let _ = gate_tx.send((page_key, true));
+            }
+        }
+        let gate_tx = Mutex::new(gate_tx);
+        let listener_id = aries_curl::add_page_gate_listener(Arc::new(move |page_key, loading| {
+            if let Ok(sender) = gate_tx.lock() {
+                let _ = sender.send((page_key, loading));
+            }
+        }));
+        if let Ok(mut slot) = connection.gate_listener.lock() {
+            *slot = Some(listener_id);
+        }
+        let for_gates = Arc::downgrade(&connection);
+        std::thread::Builder::new()
+            .name("aries-fetch-page-gate".into())
+            .spawn(move || {
+                for (page_key, loading) in gate_rx {
+                    let Some(connection) = for_gates.upgrade() else { break };
+                    if !connection.send(&ToService::PageGate { page_key, loading }) {
+                        // Helper gone: stop listening for this connection.
+                        connection.remove_gate_listener();
+                        break;
+                    }
+                }
+            })
+            .ok()?;
         let for_reader = connection.clone();
         let store = cookie_store.clone();
         std::thread::Builder::new()
@@ -408,6 +464,7 @@ impl RemoteConnection {
         }
         // The helper is gone: every waiting request fails.
         self.dead.store(true, Ordering::SeqCst);
+        self.remove_gate_listener();
         let pending: Vec<_> = self
             .requests
             .lock()
@@ -650,8 +707,12 @@ pub fn serve_helper(stream: UnixStream) -> io::Result<()> {
     // Redirect checks wait for the page's answer on these channels.
     let answers: Arc<Mutex<HashMap<u64, std_mpsc::Sender<Option<String>>>>> = Arc::default();
     let (to_loop, mut from_reader) = mpsc::unbounded_channel::<ToService>();
+    // Mirrored page gates; dropped (released) when the page side disconnects.
+    let page_gates: Arc<parking_lot::Mutex<HashMap<u64, Vec<aries_curl::CriticalPageLoadGuard>>>> =
+        Arc::default();
     {
         let answers = answers.clone();
+        let page_gates = page_gates.clone();
         let store = cookie_store.clone();
         std::thread::Builder::new().name("aries-fetch-service-reader".into()).spawn(move || {
             loop {
@@ -662,6 +723,20 @@ pub fn serve_helper(stream: UnixStream) -> io::Result<()> {
                         }
                     }
                     Ok(ToService::Cookie(mutation)) => apply_mirrored(&store, mutation),
+                    Ok(ToService::PageGate { page_key, loading }) => {
+                        let mut guards = page_gates.lock();
+                        if loading {
+                            guards
+                                .entry(page_key)
+                                .or_default()
+                                .push(aries_curl::begin_critical_page_load(page_key));
+                        } else if let Some(list) = guards.get_mut(&page_key) {
+                            list.pop();
+                            if list.is_empty() {
+                                guards.remove(&page_key);
+                            }
+                        }
+                    }
                     Ok(message) => {
                         if to_loop.send(message).is_err() {
                             break;
@@ -719,7 +794,10 @@ pub fn serve_helper(stream: UnixStream) -> io::Result<()> {
                     }
                 }
                 // Hello twice, or answers/cookies routed by the reader thread.
-                ToService::Hello { .. } | ToService::RedirectAnswer { .. } | ToService::Cookie(_) => {}
+                ToService::Hello { .. }
+                | ToService::RedirectAnswer { .. }
+                | ToService::Cookie(_)
+                | ToService::PageGate { .. } => {}
             }
         }
         // Page closed: stop every transfer.

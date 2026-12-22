@@ -273,7 +273,10 @@ impl ShapedText {
         font: &FontInstance,
         glyph_buffer: &harfrust::GlyphBuffer,
         normalized_coords: &[harfrust::NormalizedCoord],
+        size_scale: f32,
     ) {
+        // The font's own size: the item's size times the face's `size-adjust`.
+        let font_size = options.font_size * size_scale;
         debug_assert_eq!(
             range.char_range.len(),
             text[range.byte_range.clone()].chars().count(),
@@ -308,18 +311,18 @@ impl ShapedText {
                 skrifa::FontRef::from_index(font.font.data.as_ref(), font.font.index).unwrap();
             skrifa::metrics::Metrics::new(
                 &font_ref,
-                skrifa::prelude::Size::new(options.font_size),
+                skrifa::prelude::Size::new(font_size),
                 normalized_coords,
             )
         };
         let units_per_em = metrics.units_per_em as f32;
-        let font_metrics = FontMetrics::from_skrifa_metrics(&metrics, options.font_size);
+        let font_metrics = FontMetrics::from_skrifa_metrics(&metrics, font_size);
 
         // `HarfRust` returns glyphs in visual order, so we need to process them as such while
         // maintaining logical ordering of clusters.
 
         let glyph_positions = glyph_buffer.glyph_positions();
-        let scale_factor = options.font_size / units_per_em;
+        let scale_factor = font_size / units_per_em;
         let shaped_clusters_start = self.shaped_clusters.len();
 
         // Push all characters.
@@ -386,7 +389,7 @@ impl ShapedText {
 
         self.runs.push(ShapedRun {
             range,
-            font_size: options.font_size,
+            font_size: font_size,
             font_index,
             characters_range: characters_start as u32..self.characters.len() as u32,
             shaped_clusters_range,

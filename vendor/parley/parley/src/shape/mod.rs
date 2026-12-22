@@ -178,7 +178,13 @@ pub(crate) fn shape_text<'a, B: Brush>(
         })
     };
 
-    let font_selector = FontSelector::new(&mut fq, rcx, styles, analysis_data_sources);
+    let font_selector = FontSelector::new(
+        &mut fq,
+        rcx,
+        styles,
+        analysis_data_sources,
+        &fcx.font_size_scales,
+    );
 
     scx.shape_text(
         text,
@@ -248,6 +254,9 @@ struct FontSelector<'a, 'b, B: Brush> {
     last_resort_font: LastResortFont,
 
     analysis_data_sources: &'a AnalysisDataSources,
+
+    /// `size-adjust` multipliers by font blob id.
+    font_size_scales: &'a alloc::collections::BTreeMap<u64, f32>,
 }
 
 impl<'a, 'b, B: Brush> FontSelector<'a, 'b, B> {
@@ -260,6 +269,7 @@ impl<'a, 'b, B: Brush> FontSelector<'a, 'b, B> {
         rcx: &'a ResolveContext,
         styles: &'a [ResolvedStyle<B>],
         analysis_data_sources: &'a AnalysisDataSources,
+        font_size_scales: &'a alloc::collections::BTreeMap<u64, f32>,
     ) -> Self {
         let attrs = fontique::Attributes::default();
 
@@ -274,11 +284,19 @@ impl<'a, 'b, B: Brush> FontSelector<'a, 'b, B> {
             last_resort_font: LastResortFont::Unresolved,
 
             analysis_data_sources,
+            font_size_scales,
         }
     }
 }
 
 impl<'a, 'b, B: Brush> parley_engine::FontSelector for FontSelector<'a, 'b, B> {
+    fn font_size_scale(&self, font: &FontInstance) -> f32 {
+        self.font_size_scales
+            .get(&font.font.data.id())
+            .copied()
+            .unwrap_or(1.0)
+    }
+
     fn begin_segment(
         &mut self,
         segment: &parley_engine::itemize::Segment,

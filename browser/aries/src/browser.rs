@@ -209,6 +209,15 @@ pub struct BrowserWindow {
     media: media_center::MediaCenter,
     mini: mini_player::MiniPlayer,
     media_dock_open: bool,
+    // ---- Fullscreen API ----
+    /// The tab whose page is fullscreen (`element.requestFullscreen()`): the
+    /// tab strip, toolbar and bookmark bar are hidden while it is set.
+    page_fullscreen: Option<TabId>,
+    /// The window was made fullscreen for the page (and is restored after).
+    fullscreen_by_page: bool,
+    /// When the window was asked to go fullscreen: window managers apply it
+    /// a little later, so "left fullscreen" is not read before a second.
+    fullscreen_entered_at: Option<std::time::Instant>,
     _find_events: Subscription,
     _find_updates: Subscription,
     _palette_events: Subscription,
@@ -316,6 +325,17 @@ impl BrowserWindow {
                 let alive = cx.update(|window, cx| {
                     view.update(cx, |browser, cx| {
                         browser.run_queued_commands(window, cx);
+                        // The window manager (or a second F11) left fullscreen.
+                        if browser.page_fullscreen.is_some()
+                            && browser.fullscreen_by_page
+                            && browser
+                                .fullscreen_entered_at
+                                .is_some_and(|at| at.elapsed() > std::time::Duration::from_secs(1))
+                            && !window.is_fullscreen()
+                        {
+                            browser.fullscreen_by_page = false;
+                            browser.leave_page_fullscreen(true, window, cx);
+                        }
                         browser.finish_pending(window, cx);
                         browser.sync_permission_overrides();
                     })
@@ -436,6 +456,9 @@ impl BrowserWindow {
             ai_open: saved.ai_panel_open,
             ai_width: saved.ai_panel_width as f32,
             ai_width_dirty: false,
+            page_fullscreen: None,
+            fullscreen_by_page: false,
+            fullscreen_entered_at: None,
             tabs: Vec::new(),
             active: 0,
             next_id: 1,
@@ -711,6 +734,16 @@ impl BrowserWindow {
             BrowserEvent::ActivateRemoteTab(key) => {
                 if let Some(id) = self.remote_tab(key) {
                     self.select_tab(id, window, cx);
+                }
+            }
+            BrowserEvent::Fullscreen { remote_key, request, enter } => {
+                let asked = remote_key
+                    .and_then(|key| self.remote_tab(key))
+                    .or_else(|| self.current().map(|tab| tab.id));
+                if enter {
+                    self.enter_page_fullscreen(asked, request, window, cx);
+                } else if self.page_fullscreen.is_some() {
+                    self.leave_page_fullscreen(false, window, cx);
                 }
             }
             BrowserEvent::PrintRequested { remote_key, document } => {
@@ -1109,10 +1142,78 @@ impl BrowserWindow {
         cx.notify();
     }
 
+    /// A page asked for fullscreen: hide the window's chrome, fill the
+    /// screen, and tell the page it worked.
+    fn enter_page_fullscreen(
+        &mut self,
+        tab: Option<TabId>,
+        request: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = tab.filter(|tab| *tab == self.active) else {
+            // Only the tab on screen may take the screen.
+            self.send_fullscreen_answer(tab, crate::host::FullscreenAnswer::Done { request, ok: false });
+            return;
+        };
+        self.page_fullscreen = Some(tab);
+        if !window.is_fullscreen() {
+            window.toggle_fullscreen();
+            self.fullscreen_by_page = true;
+            self.fullscreen_entered_at = Some(std::time::Instant::now());
+        }
+        self.send_fullscreen_answer(Some(tab), crate::host::FullscreenAnswer::Done { request, ok: true });
+        cx.notify();
+    }
+
+    /// Ends page fullscreen: restores the chrome and the window. `tell_page`
+    /// is false when the page itself asked to leave.
+    pub(crate) fn leave_page_fullscreen(
+        &mut self,
+        tell_page: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.page_fullscreen.take() else {
+            return;
+        };
+        if std::mem::take(&mut self.fullscreen_by_page) && window.is_fullscreen() {
+            window.toggle_fullscreen();
+        }
+        if tell_page {
+            self.send_fullscreen_answer(Some(tab), crate::host::FullscreenAnswer::Exited);
+        }
+        cx.notify();
+    }
+
+    pub(crate) const fn page_is_fullscreen(&self) -> bool {
+        self.page_fullscreen.is_some()
+    }
+
+    fn send_fullscreen_answer(&self, tab: Option<TabId>, answer: crate::host::FullscreenAnswer) {
+        let commands = tab
+            .and_then(|tab| self.tabs.iter().find(|candidate| candidate.id == tab))
+            .and_then(|tab| tab.connection.as_ref())
+            .map(|connection| connection.commands.clone());
+        match commands {
+            Some(commands) => {
+                let _ = commands.send(TabCommand::Fullscreen(answer));
+            }
+            // No page to tell: refuse the request so its promise settles.
+            None => {
+                if let crate::host::FullscreenAnswer::Done { request, .. } = answer {
+                    aries_core::fullscreen_channel::complete(request, Err("no tab".to_owned()));
+                }
+            }
+        }
+    }
+
     fn select_tab(&mut self, id: TabId, window: &mut Window, cx: &mut Context<Self>) {
         if self.active == id {
             return;
         }
+        // Switching tabs ends page fullscreen.
+        self.leave_page_fullscreen(true, window, cx);
         // Moving between the two sides of a split keeps the page focused.
         let within_split = self
             .split
@@ -1929,9 +2030,11 @@ impl Render for BrowserWindow {
                     }
                 }),
             )
-            .child(self.tab_strip(colors, cx))
-            .child(self.toolbar(colors, window, cx))
-            .children(self.bookmark_bar(colors, cx))
+            .when(self.page_fullscreen.is_none(), |root| {
+                root.child(self.tab_strip(colors, cx))
+                    .child(self.toolbar(colors, window, cx))
+                    .children(self.bookmark_bar(colors, cx))
+            })
             .child(body)
             .children(self.permission_bubble(colors, cx))
             .children(self.device_chooser_view(colors, cx))

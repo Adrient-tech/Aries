@@ -414,6 +414,19 @@ impl CompositorCommitBuilder {
                 // clip, in scroll-content coordinates.
                 let mut fragments = Vec::new();
                 for hole in &planned.holes {
+                    // A run re-pushed inside a descendant layer is that
+                    // layer's content, not the scroller's.
+                    let in_descendant = plan.iter().enumerate().any(|(other, inner)| {
+                        is_plan_descendant(&plan, other, index) && {
+                            let range = &snapshot.layers[inner.record].fragments;
+                            snapshot.layers[inner.record].kind != PaintLayerKind::Scroller
+                                && range.start <= hole.start
+                                && hole.end <= range.end
+                        }
+                    });
+                    if in_descendant {
+                        continue;
+                    }
                     if hole.len() >= 2 {
                         // Nested scrollers' runs are their own layers.
                         fragments.extend(gather(snapshot, hole.start + 1..hole.end - 1, &plan, Some(index)));
@@ -486,7 +499,11 @@ impl CompositorCommitBuilder {
                     main_thread: MainThreadReasons::NONE,
                     request,
                     snap: snap_points(snapshot, record.key),
-                    anchor: None,
+                    anchor: facts
+                        .inner_scroll_anchors
+                        .iter()
+                        .find(|(scroller, _, _)| *scroller == record.key)
+                        .map(|(_, key, top)| aries_compositor::layer::ScrollAnchorHint { key: *key, top: *top }),
                 });
                 layer.scrollbars = Some(Scrollbars {
                     vertical: scroll.max.y > scroll.min.y,
@@ -564,7 +581,23 @@ impl CompositorCommitBuilder {
                 _ => Transform::translation(origin.0, origin.1).after(&pre),
             };
             let fixed = record.kind == PaintLayerKind::Fixed && planned.parent.is_none();
-            let mut bounds_origin = Point::new(d.e - parent_ink.x + ink.x, d.f - parent_ink.y + ink.y);
+            // Under a scroller layer the child lives in the scroller's
+            // scroll-content space: capture-surface position shifted the same
+            // way as the scroller's own content.
+            let scroller_parent = planned.parent.and_then(|parent| {
+                let parent_record = &snapshot.layers[plan[parent].record];
+                (parent_record.kind == PaintLayerKind::Scroller).then_some(parent_record.scroll.as_ref()).flatten()
+            });
+            let mut bounds_origin = match scroller_parent {
+                Some(outer) => {
+                    let placed = pre.map_point(Point::new(ink.x, ink.y));
+                    Point::new(
+                        placed.x + outer.offset.x - outer.port.x,
+                        placed.y + outer.offset.y - outer.port.y,
+                    )
+                }
+                None => Point::new(d.e - parent_ink.x + ink.x, d.f - parent_ink.y + ink.y),
+            };
             if fixed {
                 // Fixed boxes are placed in viewport coordinates.
                 bounds_origin = Point::new(bounds_origin.x - scroll.0, bounds_origin.y - scroll.1);
@@ -583,33 +616,68 @@ impl CompositorCommitBuilder {
             layer.hit_testable = false;
             layer.position = if fixed {
                 Position::Fixed
-            } else if let (PaintLayerKind::Sticky, Some(sticky), None) =
-                (record.kind, record.sticky, planned.parent)
-            {
+            } else if let (PaintLayerKind::Sticky, Some(sticky)) = (record.kind, record.sticky) {
                 // The snapshot shows the box displaced for the capture's
                 // scroll offset; the compositor places it from its normal
-                // position. Constraints are on the border box and the layer
-                // is the ink box, so they move by the ink box's overhang.
-                let border = rect(record.border_box).translate(Point::new(origin.0, origin.1));
-                let applied = Point::new(border.x - sticky.normal_origin.x, border.y - sticky.normal_origin.y);
-                let ink_doc = Rect::new(bounds_origin.x, bounds_origin.y, content_size.width, content_size.height);
-                let (before_x, before_y) = (ink_doc.x - border.x, ink_doc.y - border.y);
-                let (after_x, after_y) = (ink_doc.right() - border.right(), ink_doc.bottom() - border.bottom());
-                layer.bounds.x -= applied.x;
-                layer.bounds.y -= applied.y;
-                let container = rect(sticky.container).translate(Point::new(origin.0, origin.1));
-                Position::Sticky(Sticky {
-                    top: sticky.top.map(|top| top + before_y),
-                    right: sticky.right.map(|right| right - after_x),
-                    bottom: sticky.bottom.map(|bottom| bottom - after_y),
-                    left: sticky.left.map(|left| left + before_x),
-                    container: Rect::new(
-                        container.x + before_x,
-                        container.y + before_y,
-                        container.width - before_x + after_x,
-                        container.height - before_y + after_y,
-                    ),
-                })
+                // position and applies the displacement from the scroller's
+                // own offset every frame. Constraints live in the space of the
+                // scroller the box sticks to: document coordinates for the
+                // root, scroll-content coordinates for an inner scroller. The
+                // layer's bounds stay in its parent's space (any chain of
+                // translated layers in between); the compositor converts them.
+                // Constraints are on the border box and the layer is the ink
+                // box, so they move by the ink box's overhang (box-local, the
+                // border box being 0,0 to size there).
+                let space = match sticky.scroller {
+                    Some(inner) => snapshot
+                        .layers
+                        .iter()
+                        .find(|layer| layer.key == inner.key)
+                        .and_then(|layer| layer.scroll.as_ref())
+                        .map(|outer| (outer.offset.x - outer.port.x, outer.offset.y - outer.port.y)),
+                    None => Some(origin),
+                };
+                match space {
+                    Some((shift_x, shift_y)) => {
+                        let (normal, container, top, right, bottom, left) = match sticky.scroller {
+                            Some(inner) => (
+                                inner.normal_origin,
+                                rect(inner.container),
+                                inner.top,
+                                inner.right,
+                                inner.bottom,
+                                inner.left,
+                            ),
+                            None => (
+                                sticky.normal_origin,
+                                rect(sticky.container).translate(Point::new(origin.0, origin.1)),
+                                sticky.top,
+                                sticky.right,
+                                sticky.bottom,
+                                sticky.left,
+                            ),
+                        };
+                        let border = rect(record.border_box).translate(Point::new(shift_x, shift_y));
+                        let applied = Point::new(border.x - normal.x, border.y - normal.y);
+                        let (before_x, before_y) = (ink.x, ink.y);
+                        let (after_x, after_y) = (ink.right() - record.size.width, ink.bottom() - record.size.height);
+                        layer.bounds.x -= applied.x;
+                        layer.bounds.y -= applied.y;
+                        Position::Sticky(Sticky {
+                            top: top.map(|top| top + before_y),
+                            right: right.map(|right| right - after_x),
+                            bottom: bottom.map(|bottom| bottom - after_y),
+                            left: left.map(|left| left + before_x),
+                            container: Rect::new(
+                                container.x + before_x,
+                                container.y + before_y,
+                                container.width - before_x + after_x,
+                                container.height - before_y + after_y,
+                            ),
+                        })
+                    }
+                    None => Position::Normal,
+                }
             } else {
                 Position::Normal
             };
@@ -798,9 +866,15 @@ fn plan_layers(snapshot: &PaintSnapshot, animated: &HashSet<u64>) -> Vec<Planned
         if record.kind != PaintLayerKind::Scroller {
             continue;
         }
-        let blocked_by_layer = plan.iter().any(|other| {
+        let blocked_by_layer = plan.iter().enumerate().any(|(other_index, other)| {
             let layer = &snapshot.layers[other.record];
+            // A layer inside the scroller (a sticky box, a will-change box,
+            // any chain of them) becomes a descendant layer of it, placed in
+            // its scroll-content space, so its re-pushed clip runs do not
+            // block the scroller.
+            let descendant = is_plan_descendant(&plan, other_index, index);
             layer.kind != PaintLayerKind::Scroller
+                && !descendant
                 && !layer.fragments.contains(&record.origin)
                 && record.chunks.iter().any(|chunk| layer.fragments.start <= chunk.start && chunk.end <= layer.fragments.end)
         });
@@ -840,6 +914,52 @@ fn plan_layers(snapshot: &PaintSnapshot, animated: &HashSet<u64>) -> Vec<Planned
                     && inside_chunks(outer, record)
             });
             if under_page_scroller {
+                keep[index] = false;
+                changed = true;
+            }
+        }
+        for index in 0..plan.len() {
+            if keep[index] && plan[index].parent.is_some_and(|parent| !keep[parent]) {
+                keep[index] = false;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    // An inner sticky box needs its scroll container as its layer parent;
+    // otherwise it stays in whatever layer paints it (page-thread sticky).
+    loop {
+        let mut changed = false;
+        for index in 0..plan.len() {
+            let record = &snapshot.layers[plan[index].record];
+            if !keep[index] || record.kind != PaintLayerKind::Sticky {
+                continue;
+            }
+            let target = record.sticky.and_then(|sticky| sticky.scroller).map(|scroller| scroller.key);
+            // Walk up: every layer in between must be kept and not a
+            // scroller; the first scroller met must be the one the box sticks
+            // to (none for the root scroller).
+            let mut parent_ok = true;
+            let mut found = target.is_none();
+            let mut at = plan[index].parent;
+            let mut steps = 0;
+            while let Some(parent) = at {
+                steps += 1;
+                if !keep[parent] || steps > plan.len() {
+                    parent_ok = false;
+                    break;
+                }
+                let parent_record = &snapshot.layers[plan[parent].record];
+                if parent_record.kind == PaintLayerKind::Scroller {
+                    found = target == Some(parent_record.key);
+                    break;
+                }
+                at = plan[parent].parent;
+            }
+            let parent_ok = parent_ok && found;
+            if !parent_ok {
                 keep[index] = false;
                 changed = true;
             }
@@ -948,21 +1068,112 @@ fn gather(
 ) -> Vec<PaintFragment> {
     let mut holes: Vec<std::ops::Range<usize>> = plan
         .iter()
-        .filter(|planned| planned.parent == owner)
-        .flat_map(|planned| planned.holes.iter().cloned())
+        .enumerate()
+        .filter(|(index, planned)| planned.parent == owner || drawn_outside_scroller_runs(snapshot, plan, *index))
+        .flat_map(|(_, planned)| planned.holes.iter().cloned())
         .filter(|hole| hole.start >= range.start && hole.end <= range.end && *hole != range)
         .collect();
     holes.sort_by_key(|hole| hole.start);
+    // The overflow clip of an enclosing composited scroller, re-pushed inside
+    // this layer's range: the scroller layer clips on the compositor, so the
+    // pushed clip (fixed at the capture's scroll offset) is left out.
+    let skip: HashSet<usize> = owner.map_or_else(HashSet::new, |owner| scroller_clip_runs(snapshot, plan, owner));
     let mut out = Vec::with_capacity(range.len());
     let mut at = range.start;
+    let copy = |out: &mut Vec<PaintFragment>, span: std::ops::Range<usize>| {
+        for position in span {
+            if !skip.contains(&position) {
+                out.push(snapshot.fragments[position].clone());
+            }
+        }
+    };
     for hole in holes {
         if hole.start < at {
             continue;
         }
-        out.extend_from_slice(&snapshot.fragments[at..hole.start]);
+        copy(&mut out, at..hole.start);
         at = hole.end;
     }
-    out.extend_from_slice(&snapshot.fragments[at..range.end]);
+    copy(&mut out, at..range.end);
+    out
+}
+
+/// Whether plan entry `child` has `ancestor` on its plan parent chain.
+fn is_plan_descendant(plan: &[PlannedLayer], child: usize, ancestor: usize) -> bool {
+    let mut at = plan[child].parent;
+    let mut steps = 0;
+    while let Some(parent) = at {
+        if parent == ancestor {
+            return true;
+        }
+        steps += 1;
+        if steps > plan.len() {
+            return false;
+        }
+        at = plan[parent].parent;
+    }
+    false
+}
+
+/// The nearest plan ancestor of `index` that is a scroll container.
+fn plan_scroller_ancestor(snapshot: &PaintSnapshot, plan: &[PlannedLayer], index: usize) -> Option<usize> {
+    let mut at = plan[index].parent;
+    let mut steps = 0;
+    while let Some(parent) = at {
+        if snapshot.layers[plan[parent].record].kind == PaintLayerKind::Scroller {
+            return Some(parent);
+        }
+        steps += 1;
+        if steps > plan.len() {
+            return None;
+        }
+        at = plan[parent].parent;
+    }
+    None
+}
+
+/// A non-scroller layer whose direct plan parent is a scroller but whose
+/// stacking context is not inside any of that scroller's clip runs (the clip
+/// was re-pushed inside the context). Whoever paints that part of the
+/// fragments must leave the layer out: it is drawn by the compositor under
+/// the scroller.
+fn drawn_outside_scroller_runs(snapshot: &PaintSnapshot, plan: &[PlannedLayer], index: usize) -> bool {
+    let record = &snapshot.layers[plan[index].record];
+    if record.kind == PaintLayerKind::Scroller {
+        return false;
+    }
+    let Some(parent) = plan[index].parent else { return false };
+    let parent_record = &snapshot.layers[plan[parent].record];
+    parent_record.kind == PaintLayerKind::Scroller
+        && !parent_record
+            .chunks
+            .iter()
+            .any(|chunk| chunk.start <= record.fragments.start && record.fragments.end <= chunk.end)
+}
+
+/// Fragment positions of the `PushClip`/`PopLayer` pairs of every composited
+/// scroller above `index` that lie inside its range.
+fn scroller_clip_runs(snapshot: &PaintSnapshot, plan: &[PlannedLayer], index: usize) -> HashSet<usize> {
+    let record = &snapshot.layers[plan[index].record];
+    let mut out = HashSet::new();
+    if record.kind == PaintLayerKind::Scroller {
+        return out;
+    }
+    let mut at = plan_scroller_ancestor(snapshot, plan, index);
+    let mut steps = 0;
+    while let Some(scroller) = at {
+        for chunk in &snapshot.layers[plan[scroller].record].chunks {
+            if chunk.len() >= 2 && record.fragments.start <= chunk.start && chunk.end <= record.fragments.end {
+                out.insert(chunk.start);
+                out.insert(chunk.end - 1);
+            }
+        }
+        steps += 1;
+        if steps > plan.len() {
+            break;
+        }
+        at = plan_scroller_ancestor(snapshot, plan, scroller);
+    }
     out
 }
 

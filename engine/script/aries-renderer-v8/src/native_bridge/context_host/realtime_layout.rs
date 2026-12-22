@@ -598,6 +598,27 @@ impl PageScriptHost {
         tick
     }
 
+    /// See `AriesStyleEngine::element_has_compositor_animation`.
+    pub(crate) fn style_engine_element_has_compositor_animation(&self, target: DomHandle) -> bool {
+        self.style_engine.element_has_compositor_animation(target)
+    }
+
+    /// Records the Web Animation targets that animate a compositor property;
+    /// targets that entered or left the set re-read their layout styles.
+    pub(crate) fn set_compositor_web_animation_targets(
+        &self,
+        targets: std::collections::HashSet<DomHandle>,
+    ) {
+        let changed = self.style_engine.set_compositor_web_animation_targets(targets);
+        if changed.is_empty() {
+            return;
+        }
+        let document = self.document_handle();
+        for target in changed {
+            self.note_realtime_element_layout_input_change(document, target);
+        }
+    }
+
     pub(crate) fn has_running_css_animations(&self) -> bool {
         self.style_engine.has_running_css_animations()
     }

@@ -211,6 +211,8 @@ impl LayoutStyleResolver<DomHandle> for NativeLayoutStyleResolver<'_, '_, '_> {
                 && previous
                     .aries_style_computed_values()
                     .is_some_and(|previous| same_layout_style(previous, &primary))
+                && previous.compositor_animation()
+                    == self.runtime.style_engine_element_has_compositor_animation(node)
                 && !suppresses_noscript_box(self.runtime.dom_host(), node, self.scripting_enabled)
         })
     }
@@ -273,7 +275,10 @@ impl LayoutStyleResolver<DomHandle> for NativeLayoutStyleResolver<'_, '_, '_> {
         let phase_started = self.profile.as_ref().map(|_| Instant::now());
         let mut resolved = ResolvedLayoutStyle::from_aries_style(computed)
             .with_position_try_styles(position_try_styles)
-            .with_backdrop_color(backdrop);
+            .with_backdrop_color(backdrop)
+            .with_compositor_animation(
+                self.runtime.style_engine_element_has_compositor_animation(node),
+            );
         if let Some(profile) = self.profile.as_mut() {
             profile.primary_projection_ns = profile.primary_projection_ns.saturating_add(
                 phase_started

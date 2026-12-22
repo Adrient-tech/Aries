@@ -63,6 +63,42 @@ use crate::{
 
 const DEFAULT_RUNTIME_TRANSFERS: usize = 256;
 const RUNTIME_POLL_INTERVAL: Duration = Duration::from_millis(50);
+/// Bound on one preconnect warm-up.
+const PRECONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// One preconnect per origin in this window; repeated hints are ignored.
+const PRECONNECT_REPEAT_WINDOW: Duration = Duration::from_secs(30);
+
+/// Aries curl patch (`CURLOPT_ARIES_PRECONNECT`): connect, finish TLS and
+/// ALPN (and send the HTTP/2 preface), then put the connection in the pool so
+/// the first real request to the origin reuses it.
+fn set_aries_preconnect<H: Handler>(easy: &mut Easy2<H>) -> Result<()> {
+    let code = unsafe {
+        curl_sys::curl_easy_setopt(
+            easy.raw(),
+            curl_sys::CURLOPT_ARIES_PRECONNECT,
+            1 as std::os::raw::c_long,
+        )
+    };
+    if code != curl_sys::CURLE_OK {
+        return Err(curl::Error::new(code)).context("failed to set CURLOPT_ARIES_PRECONNECT");
+    }
+    Ok(())
+}
+
+/// Rate limit: at most one warm-up per origin per window, 64 origins tracked.
+fn preconnect_admitted(url: &Url) -> bool {
+    static RECENT: std::sync::OnceLock<Mutex<std::collections::HashMap<String, Instant>>> =
+        std::sync::OnceLock::new();
+    let origin = url.origin().ascii_serialization();
+    let now = Instant::now();
+    let mut recent = RECENT.get_or_init(Default::default).lock();
+    recent.retain(|_, at| now.duration_since(*at) < PRECONNECT_REPEAT_WINDOW);
+    if recent.contains_key(&origin) || recent.len() >= 64 {
+        return false;
+    }
+    recent.insert(origin, now);
+    true
+}
 // curl-sys does not currently expose CURLINFO_HTTP_VERSION. This value is
 // CURLINFO_LONG + 46 in curl's public curl.h ABI.
 const CURLINFO_HTTP_VERSION: curl_sys::CURLINFO = curl_sys::CURLINFO_LONG + 46;
@@ -197,6 +233,8 @@ enum RuntimeCommand {
     StreamingRawRequest(StreamingRawRuntimeJob),
     /// `dns-prefetch` / `preconnect` hint for a URL.
     PrefetchDns(Url),
+    /// `preconnect` hint: resolve, connect and finish TLS ahead of use.
+    Preconnect(Url),
     #[cfg(test)]
     PanicForTesting(Sender<()>),
     Shutdown,
@@ -591,6 +629,19 @@ impl FetchRuntimeHandle {
 
     /// Queues a DNS prefetch for the host of `url`. Best effort and never
     /// blocks; non-HTTP URLs, IP literals and proxied routes are ignored.
+    /// Queues a `preconnect` warm-up (DNS, TCP, TLS) for the origin of `url`.
+    pub(crate) fn preconnect(&self, url: &Url) {
+        if !matches!(url.scheme(), "http" | "https")
+            || self.inner.shutdown_requested.load(Ordering::SeqCst)
+        {
+            return;
+        }
+        let _ = self
+            .inner
+            .request_tx
+            .send(RuntimeCommand::Preconnect(url.clone()));
+    }
+
     pub(crate) fn prefetch_dns(&self, url: &Url) {
         if !matches!(url.scheme(), "http" | "https")
             || self.inner.shutdown_requested.load(Ordering::SeqCst)
@@ -750,6 +801,12 @@ impl RuntimeOwner {
             }
             RuntimeCommand::PrefetchDns(_) if state.closed => {}
             RuntimeCommand::PrefetchDns(url) => self.prefetch_dns(&url),
+            RuntimeCommand::Preconnect(_) if state.closed => {}
+            RuntimeCommand::Preconnect(url) => {
+                if self.preconnect(&url) {
+                    state.active_transfers += 1;
+                }
+            }
             #[cfg(test)]
             RuntimeCommand::PanicForTesting(admitted) => {
                 let _ = admitted.send(());
@@ -757,6 +814,70 @@ impl RuntimeOwner {
             }
             RuntimeCommand::Shutdown => self.close(state),
         }
+    }
+
+    /// Warm an HTTPS origin for `<link rel=preconnect>`: DNS, TCP, TLS and
+    /// ALPN on the shared multi handle. With the vendored curl patch
+    /// `CURLOPT_ARIES_PRECONNECT` the ready connection is pooled and the
+    /// first real request to the origin reuses it (no new handshake).
+    /// Returns true when a transfer was submitted.
+    fn preconnect(&self, url: &Url) -> bool {
+        self.prefetch_dns(url);
+        if url.scheme() != "https" || !preconnect_admitted(url) {
+            return false;
+        }
+        let Ok(proxy_route) = resolve_http_proxy_route(&self.config, url) else {
+            return false;
+        };
+        if proxy_route.is_proxy()
+            || crate::blocking::enforce_request_target_address_policy(&self.config, url).is_err()
+            || crate::should_request_be_blocked_due_to_bad_port(url)
+        {
+            return false;
+        }
+        let mut origin = url.clone();
+        origin.set_path("/");
+        origin.set_query(None);
+        origin.set_fragment(None);
+        let mut easy = Easy2::new(FetchTransferHandler::new_buffered(ResponseCollector::new(None)));
+        let configured = crate::blocking::configure_curl_http_protocol_allowlist(&mut easy)
+            .and_then(|()| {
+                self.config
+                    .tls_config()
+                    .configure(&mut easy, false)
+                    .map_err(anyhow::Error::from)
+            })
+            .and_then(|()| easy.url(origin.as_str()).map_err(anyhow::Error::from))
+            .and_then(|()| set_aries_preconnect(&mut easy))
+            .and_then(|()| {
+                easy.http_version(curl::easy::HttpVersion::V2TLS)
+                    .map_err(anyhow::Error::from)
+            })
+            .and_then(|()| {
+                easy.connect_timeout(PRECONNECT_TIMEOUT)
+                    .map_err(anyhow::Error::from)
+            })
+            .and_then(|()| easy.timeout(PRECONNECT_TIMEOUT).map_err(anyhow::Error::from));
+        if configured.is_err() {
+            return false;
+        }
+        let Ok(dns_resolution) = curl_dns_resolution(&self.config, &origin, &proxy_route) else {
+            return false;
+        };
+        self.curl_http
+            .submit(CurlMultiJob {
+                easy,
+                context: ActiveTransferContext::Preconnect,
+                origin: origin_key_for_url(&origin),
+                deadline: Instant::now().checked_add(PRECONNECT_TIMEOUT),
+                dns_resolution,
+                // Lowest page-asset rank: never ahead of a real request.
+                priority: aries_curl::BULK_PRIORITY + 1,
+                backpressure: None,
+                page_key: None,
+                label: format!("preconnect {origin}"),
+            })
+            .is_ok()
     }
 
     fn prefetch_dns(&self, url: &Url) {
@@ -1470,6 +1591,9 @@ impl RuntimeOwner {
                 completion.result,
                 *context,
             ),
+            // The connection is now idle in the multi handle's pool (Aries
+            // curl patch); dropping the easy handle does not close it.
+            ActiveTransferContext::Preconnect => drop(completion.easy),
         }
     }
 
@@ -2746,13 +2870,15 @@ enum ActiveTransferContext {
     Buffered(Box<ActiveBufferedTransferContext>),
     Streaming(Box<ActiveStreamingTransferContext>),
     StreamingRaw(Box<ActiveRawStreamingTransferContext>),
+    /// Connect-only warm-up for `<link rel=preconnect>`.
+    Preconnect,
 }
 
 impl ActiveTransferContext {
     fn into_buffered(self) -> Option<ActiveBufferedTransferContext> {
         match self {
             Self::Buffered(context) => Some(*context),
-            Self::Streaming(_) | Self::StreamingRaw(_) => None,
+            Self::Streaming(_) | Self::StreamingRaw(_) | Self::Preconnect => None,
         }
     }
 
@@ -2760,14 +2886,14 @@ impl ActiveTransferContext {
         match self {
             Self::Streaming(context) => Some(*context),
             Self::Buffered(_) => None,
-            Self::StreamingRaw(_) => None,
+            Self::StreamingRaw(_) | Self::Preconnect => None,
         }
     }
 
     fn into_streaming_raw(self) -> Option<ActiveRawStreamingTransferContext> {
         match self {
             Self::StreamingRaw(context) => Some(*context),
-            Self::Buffered(_) | Self::Streaming(_) => None,
+            Self::Buffered(_) | Self::Streaming(_) | Self::Preconnect => None,
         }
     }
 }

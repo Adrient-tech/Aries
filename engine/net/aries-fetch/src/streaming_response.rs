@@ -191,6 +191,7 @@ pub struct StreamingRawResponse {
     backpressure: Option<Arc<aries_curl::CurlBodyBackpressure>>,
     /// Sees each body chunk as it is consumed (streaming parse/compile).
     body_observer: Option<crate::BodyChunkObserverHandle>,
+    body_observer_started: bool,
     body_observer_ended: bool,
 }
 
@@ -288,6 +289,7 @@ impl StreamingRawResponse {
             early_hints: Vec::new(),
             backpressure: None,
             body_observer: None,
+            body_observer_started: false,
             body_observer_ended: false,
         }
     }
@@ -305,6 +307,10 @@ impl StreamingRawResponse {
         let Some(observer) = &self.body_observer else {
             return;
         };
+        if !self.body_observer_started {
+            self.body_observer_started = true;
+            observer.0.start(&self.final_url);
+        }
         match chunk {
             Some(bytes) => observer.0.chunk(bytes),
             None if !self.body_observer_ended => {

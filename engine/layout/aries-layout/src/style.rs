@@ -518,6 +518,13 @@ pub struct ResolvedLayoutStyle {
     will_change_stacking_context: bool,
     /// `will-change: transform` or `will-change: opacity`.
     will_change_compositing: bool,
+    /// A running CSS animation, CSS transition or Web Animation changes one
+    /// of the properties that make a box a stacking context and a compositor
+    /// layer while they animate (transform, translate, rotate, scale,
+    /// opacity, filter, backdrop-filter, clip-path, mask). Set by the
+    /// renderer (`with_compositor_animation`); keeps the layer alive while
+    /// the animated value passes through its identity value.
+    compositor_animation: bool,
     list_marker_type: LayoutListMarkerType,
     list_marker_position: LayoutListMarkerPosition,
     /// Background of the element's `::backdrop` while it is in the top
@@ -915,6 +922,7 @@ impl ResolvedLayoutStyle {
             will_change_position,
             will_change_stacking_context,
             will_change_compositing,
+            compositor_animation: false,
             list_marker_type,
             list_marker_position,
             backdrop_color: None,
@@ -994,6 +1002,7 @@ impl ResolvedLayoutStyle {
             will_change_position: false,
             will_change_stacking_context: false,
             will_change_compositing: false,
+            compositor_animation: false,
             list_marker_type: LayoutListMarkerType::Disc,
             list_marker_position: LayoutListMarkerPosition::Outside,
             backdrop_color: None,
@@ -1496,9 +1505,20 @@ impl ResolvedLayoutStyle {
         self.opacity
     }
 
-    /// `will-change` names `transform` or `opacity`: the compositor keeps the box on its own layer.
+    /// `will-change` names `transform` or `opacity`, or a compositor-relevant
+    /// property is animating: the compositor keeps the box on its own layer.
     pub(crate) const fn will_change_compositing(&self) -> bool {
-        self.will_change_compositing
+        self.will_change_compositing || self.compositor_animation
+    }
+
+    /// See `compositor_animation`. The renderer sets it from its animation state.
+    pub fn with_compositor_animation(mut self, animating: bool) -> Self {
+        self.compositor_animation = animating;
+        self
+    }
+
+    pub const fn compositor_animation(&self) -> bool {
+        self.compositor_animation
     }
 
     pub(crate) const fn blend_mode(&self) -> PaintBlendMode {
@@ -1520,6 +1540,7 @@ impl ResolvedLayoutStyle {
             || self.has_mask
             || self.isolation
             || self.will_change_stacking_context
+            || self.compositor_animation
             || (containment_eligible && (self.layout_containment || self.paint_containment))
         {
             return true;
@@ -1648,6 +1669,7 @@ impl ResolvedLayoutStyle {
         placeholder.will_change_position = false;
         placeholder.will_change_stacking_context = false;
         placeholder.will_change_compositing = false;
+        placeholder.compositor_animation = false;
         placeholder.visible = false;
         placeholder.pointer_events = false;
         placeholder.explicit_z_index = None;
@@ -1791,6 +1813,7 @@ impl ResolvedLayoutStyle {
             font_size: self.font_size,
             line_height: parley::LineHeight::Absolute(self.line_height),
             brush: crate::aries_style_to_parley::TextBrush {
+                font_size_adjust: None,
                 color: self.text_color,
                 paint: true,
                 synthetic_bold: false,
@@ -2097,6 +2120,7 @@ impl ResolvedLayoutStyle {
             will_change_position: false,
             will_change_stacking_context: false,
             will_change_compositing: false,
+            compositor_animation: false,
             list_marker_type: parent.list_marker_type.clone(),
             list_marker_position: parent.list_marker_position,
             backdrop_color: None,
@@ -2165,6 +2189,7 @@ impl ResolvedLayoutStyle {
             will_change_position: false,
             will_change_stacking_context: false,
             will_change_compositing: false,
+            compositor_animation: false,
             list_marker_type: parent.list_marker_type.clone(),
             list_marker_position: parent.list_marker_position,
             backdrop_color: None,

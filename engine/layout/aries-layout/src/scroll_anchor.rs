@@ -77,6 +77,74 @@ where
             .filter(|top| top.is_finite())
     }
 
+    /// Whether `source` sits inside `ancestor`'s box (not the box itself).
+    fn scroll_anchor_within(&self, source: N, ancestor: N) -> bool {
+        let Some((tree, layout_box)) = self.principal_box_for_source(source) else { return false };
+        let mut geometry: &crate::LayoutBoxGeometry = layout_box;
+        for _ in 0..4096 {
+            let Some(id) = geometry.structural_parent else { return false };
+            if tree
+                .boxes
+                .get(id.index())
+                .is_some_and(|parent| parent.geometry_source == Some(ancestor) || parent.principal_source == Some(ancestor))
+            {
+                return true;
+            }
+            let Some(parent) = tree.box_geometry(id) else { return false };
+            geometry = parent;
+        }
+        false
+    }
+
+    /// Anchor candidates inside one scroll container: boxes found by hit
+    /// testing near the top of the container, tops and bottoms relative to the
+    /// container's top edge. Also returns the container's top edge in viewport
+    /// space and its height.
+    pub fn scroll_anchor_candidates_in(
+        &self,
+        scroller: N,
+        allowed: impl Fn(N) -> bool,
+    ) -> Option<(Vec<ScrollAnchorCandidate<N>>, f32, f32)> {
+        let rect = self.client_rects_for_source(scroller).into_iter().next()?;
+        let xs = rect.points.iter().map(|p| p.x);
+        let ys = rect.points.iter().map(|p| p.y);
+        let left = xs.clone().fold(f32::INFINITY, f32::min);
+        let right = xs.fold(f32::NEG_INFINITY, f32::max);
+        let top = ys.clone().fold(f32::INFINITY, f32::min);
+        let bottom = ys.fold(f32::NEG_INFINITY, f32::max);
+        let (width, height) = (right - left, bottom - top);
+        if !(width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0) {
+            return None;
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for fx in [0.5_f32, 0.25, 0.75] {
+            for dy in [2.0_f32, 24.0, 64.0, 128.0, 256.0] {
+                if dy >= height {
+                    continue;
+                }
+                let point = crate::LayoutPoint::new(left + width * fx, top + dy);
+                let Some(hit) = self.hit_test(point, true) else { continue };
+                if hit.source == scroller
+                    || !seen.insert(hit.source)
+                    || !allowed(hit.source)
+                    || self.scroll_anchor_blocked(hit.source)
+                    || !self.scroll_anchor_within(hit.source, scroller)
+                {
+                    continue;
+                }
+                let Some(quad) = self.client_rects_for_source(hit.source).into_iter().next() else { continue };
+                let box_top = quad.points.iter().map(|p| p.y).fold(f32::INFINITY, f32::min);
+                let box_bottom = quad.points.iter().map(|p| p.y).fold(f32::NEG_INFINITY, f32::max);
+                if box_top.is_finite() && box_bottom.is_finite() && box_bottom > box_top {
+                    out.push(ScrollAnchorCandidate { source: hit.source, top: box_top - top, bottom: box_bottom - top });
+                }
+            }
+        }
+        out.sort_by(|a, b| a.top.total_cmp(&b.top));
+        Some((out, top, height))
+    }
+
     /// A box that is fixed or sticky, or sits inside one, stays on screen
     /// while the page scrolls and so cannot hold the reader's place.
     fn scroll_anchor_blocked(&self, source: N) -> bool {

@@ -14,6 +14,7 @@ mod demux;
 pub mod encoder;
 mod fragmented;
 mod gpu_surface;
+pub mod ranged;
 pub mod mpris;
 pub mod recorder;
 #[cfg(target_os = "linux")]
@@ -25,15 +26,20 @@ mod remote_media {
     pub(crate) fn remote_sender() -> Option<std::sync::mpsc::Sender<crate::worker::Command>> {
         None
     }
+    pub(crate) fn spawn_dedicated() -> Option<std::sync::mpsc::Sender<crate::worker::Command>> {
+        None
+    }
 }
 mod video_decoder;
 mod worker;
 
 pub use audio::{AudioCaptureSink, AudioPlayback};
-pub use demux::{MediaFile, VideoMetadata};
+pub use demux::{MediaFile, VideoMetadata, hardware_video_codecs};
+pub use video_decoder::{HW_AV1, HW_H264, HW_HEVC, HW_VP8, HW_VP9};
 pub use fragmented::FragmentAppend;
+pub use ranged::{RangedResource, parse_content_range};
 pub use aries_gpu_layer::VideoSurface;
-pub use video_decoder::{OutputLimit, VideoFrame};
+pub use video_decoder::{GPU_QUEUE_FRAMES, OutputLimit, VideoFrame};
 pub use remote_media::install_remote_media_if_enabled;
 #[cfg(target_os = "linux")]
 pub use remote_media::run_media_helper;

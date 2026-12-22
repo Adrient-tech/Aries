@@ -56,7 +56,24 @@ impl MediaFile {
         playback: Option<AudioPlayback>,
         limit: OutputLimit,
     ) -> Result<Self> {
-        let video = VideoTrack::open(None, vec![bytes.clone()]).ok().map(|input| {
+        Self::open_source(InputSource::Parts(vec![bytes]), playback, limit)
+    }
+
+    /// Opens a file read over HTTP byte ranges; reads wait for the network.
+    pub fn open_ranged(
+        resource: Arc<crate::ranged::RangedResource>,
+        playback: Option<AudioPlayback>,
+        limit: OutputLimit,
+    ) -> Result<Self> {
+        Self::open_source(InputSource::Ranged(resource), playback, limit)
+    }
+
+    pub(crate) fn open_source(
+        source: InputSource,
+        playback: Option<AudioPlayback>,
+        limit: OutputLimit,
+    ) -> Result<Self> {
+        let video = VideoTrack::open_source(None, source.clone()).ok().map(|input| {
             let stream = &input.input.format.streams()[input.input.stream];
             let start = if stream.start_time == ffi::AV_NOPTS_VALUE {
                 0
@@ -80,7 +97,7 @@ impl MediaFile {
             }),
             None => None,
         };
-        let audio = playback.and_then(|playback| FileAudio::open(bytes.clone(), playback).ok());
+        let audio = playback.and_then(|playback| FileAudio::open_source(source.clone(), playback).ok());
         ensure!(
             video.is_some() || audio.is_some(),
             "no supported audio or video track"
@@ -90,7 +107,7 @@ impl MediaFile {
             None => VideoMetadata {
                 width: 0,
                 height: 0,
-                duration: container_duration(bytes)?,
+                duration: container_duration(source)?,
             },
         };
         Ok(Self {
@@ -175,8 +192,65 @@ impl MediaFile {
     }
 }
 
-fn container_duration(bytes: Bytes) -> Result<Option<f64>> {
-    let format = open_input(None, vec![bytes])?;
+/// Video codecs this machine's GPU really decodes through VA-API, as
+/// `video_decoder::HW_*` bits. Probed once by decoding a tiny sample of each
+/// codec with a hardware-only decoder and checking that the picture came out
+/// as a VA-API surface. 0 without a device or with `ARIES_HW_DECODE=0`.
+pub fn hardware_video_codecs() -> u8 {
+    static PROBED: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *PROBED.get_or_init(|| {
+        if std::env::var("ARIES_HW_DECODE").is_ok_and(|value| value == "0") {
+            return 0;
+        }
+        use super::video_decoder::{HW_AV1, HW_H264, HW_HEVC, HW_VP8, HW_VP9};
+        let samples: [(u8, &'static [u8]); 5] = [
+            (HW_H264, include_bytes!("../tests/fixtures/primary-colors.mp4")),
+            (HW_HEVC, include_bytes!("../tests/fixtures/hevc.mp4")),
+            (HW_VP8, include_bytes!("../tests/fixtures/vp8-vorbis.webm")),
+            (HW_VP9, include_bytes!("../tests/fixtures/vp9-opus.webm")),
+            (HW_AV1, include_bytes!("../tests/fixtures/av1.mp4")),
+        ];
+        let mut bits = 0;
+        for (bit, sample) in samples {
+            if decodes_on_gpu(sample).unwrap_or(false) {
+                bits |= bit;
+            }
+        }
+        if std::env::var_os("ARIES_DEBUG_MEDIA").is_some() {
+            eprintln!("[media] VA-API decodes codec bits {bits:#07b}");
+        }
+        bits
+    })
+}
+
+fn decodes_on_gpu(sample: &'static [u8]) -> Result<bool> {
+    let mut track = VideoTrack::open(None, vec![Bytes::from_static(sample)])?;
+    let parameters = track.input.format.streams()[track.input.stream].codecpar();
+    let Some(mut decoder) = VideoDecoder::new_hardware(&parameters, true) else {
+        return Ok(false);
+    };
+    drop(parameters);
+    for _ in 0..64 {
+        match decoder.receive() {
+            Ok(Decoded::Frame(frame)) => return Ok(frame.format == ffi::AV_PIX_FMT_VAAPI),
+            Ok(Decoded::NeedsPacket) => match track.read_packet()? {
+                Some(packet) => {
+                    if decoder.send(Some(&packet)).is_err() {
+                        return Ok(false);
+                    }
+                }
+                None => {
+                    let _ = decoder.send(None);
+                }
+            },
+            Ok(Decoded::EndOfStream) | Err(_) => return Ok(false),
+        }
+    }
+    Ok(false)
+}
+
+fn container_duration(source: InputSource) -> Result<Option<f64>> {
+    let format = open_input_source(None, source)?;
     Ok((format.duration > 0).then(|| as_seconds(format.duration)))
 }
 
@@ -232,7 +306,11 @@ pub(super) struct VideoTrack {
 
 impl VideoTrack {
     pub(super) fn open(kind: Option<Container>, parts: Vec<Bytes>) -> Result<Self> {
-        let format = open_input(kind, parts)?;
+        Self::open_source(kind, InputSource::Parts(parts))
+    }
+
+    pub(super) fn open_source(kind: Option<Container>, source: InputSource) -> Result<Self> {
+        let format = open_input_source(kind, source)?;
         let (video_stream, stream) = format
             .streams()
             .iter()
@@ -290,8 +368,26 @@ pub(super) fn open_input(
     kind: Option<Container>,
     parts: Vec<Bytes>,
 ) -> Result<AVFormatContextInput> {
+    open_input_source(kind, InputSource::Parts(parts))
+}
+
+/// Where a demuxer reads from: bytes in memory, or a file fetched over HTTP
+/// byte ranges.
+#[derive(Clone)]
+pub(crate) enum InputSource {
+    Parts(Vec<Bytes>),
+    Ranged(Arc<crate::ranged::RangedResource>),
+}
+
+pub(super) fn open_input_source(
+    kind: Option<Container>,
+    source: InputSource,
+) -> Result<AVFormatContextInput> {
     quiet_ffmpeg_logs();
-    let io = open_memory(parts);
+    let io = match source {
+        InputSource::Parts(parts) => open_memory(parts),
+        InputSource::Ranged(resource) => open_ranged(resource),
+    };
     // Never let an externally supplied data reference open another input.
     let mut options = Some(AVDictionary::new(c"enable_drefs", c"0", 0));
     let format = match kind {
@@ -387,6 +483,20 @@ impl MemoryInput {
             -i64::from(ffi::EINVAL)
         }
     }
+}
+
+fn open_ranged(resource: Arc<crate::ranged::RangedResource>) -> AVIOContextCustom {
+    let input = Arc::new(Mutex::new(crate::ranged::RangedInput { resource, position: 0 }));
+    let reader = input.clone();
+    // A larger buffer: every refill may wait for the network.
+    AVIOContextCustom::alloc_context(
+        AVMem::new(256 * 1024),
+        false,
+        Vec::new(),
+        Some(Box::new(move |_, out| reader.lock().read(out))),
+        None,
+        Some(Box::new(move |_, offset, whence| input.lock().seek(offset, whence))),
+    )
 }
 
 fn open_memory(parts: Vec<Bytes>) -> AVIOContextCustom {

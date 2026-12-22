@@ -60,6 +60,21 @@ impl NonSharedBufferSource<'_> {
     pub fn to_vec(&self, scope: &mut v8::PinScope<'_, '_>) -> Vec<u8> {
         self.0.to_vec(scope)
     }
+
+    /// The backing store and the `(offset, len)` of this source's bytes in
+    /// it, for readers that keep the store alive instead of copying. `None`
+    /// when the buffer was detached or shrunk since conversion.
+    pub fn backing_range(
+        &self,
+        scope: &mut v8::PinScope<'_, '_>,
+    ) -> Option<(v8::SharedRef<v8::BackingStore>, usize, usize)> {
+        let backing = self.0.backing_store(scope)?;
+        let (offset, len) = (self.0.byte_offset(), self.0.byte_length());
+        offset
+            .checked_add(len)
+            .is_some_and(|end| end <= backing.byte_length())
+            .then_some((backing, offset, len))
+    }
 }
 
 impl<'s> WebIdlConverter<'s> for AllowSharedBufferSource<'s> {

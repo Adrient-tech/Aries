@@ -1991,6 +1991,8 @@ fn install_window_runtime_state<'s>(
     super::media_recorder::install(scope, global, secure_context_available)?;
     super::media_session::install(scope, global)?;
     super::pip_page::install(scope, global, secure_context_available)?;
+    super::fullscreen::install(scope, global)?;
+    super::network_information::install(scope, global)?;
     super::webtransport::install(scope, global, secure_context_available)?;
     super::eme::install(scope, global, secure_context_available)?;
     super::speculation_rules::install(scope, global)?;

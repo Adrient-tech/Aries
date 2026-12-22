@@ -117,6 +117,98 @@ impl ScriptVm {
             .collect()
     }
 
+    /// Anchor hints for the inner scroll containers (promoted scrollers), as
+    /// `(scroller layer key, anchor key, anchor top in the scroller's content
+    /// px)`. The anchor of a scroller stays while it exists and the scroller's
+    /// offset is unchanged, so an idle page costs no hit tests; after a scroll
+    /// a new one is chosen. The compositor moves the scroller's own offset when
+    /// the same anchor key moves between commits (see `ScrollProps::anchor`).
+    pub(crate) fn inner_scroll_anchor_hints(
+        &self,
+        state: &mut std::collections::HashMap<u64, (DomHandle, f64)>,
+    ) -> Vec<(u64, u64, f32)> {
+        const MAX_SCROLLERS: usize = 16;
+        let document = self.document_runtime.document_handle();
+        // Scroll containers and their current offsets.
+        let scrollers: Vec<(DomHandle, f64)> = {
+            let host = self._context_host.borrow();
+            let dom = host.dom_host();
+            host.with_latest_layout_tree_for_document(document, |tree| tree.scroll_offset_sources())
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|source| Some(*source) != dom.document_element_handle())
+                .take(MAX_SCROLLERS)
+                .map(|source| {
+                    let top = dom
+                        .node(source)
+                        .and_then(|node| node.as_element())
+                        .map_or(0.0, |element| element.scroll_top());
+                    (source, top)
+                })
+                .collect()
+        };
+        let live: Vec<u64> = scrollers.iter().map(|(source, _)| aries_layout::paint_layer_key(source)).collect();
+        state.retain(|key, _| live.contains(key));
+        // Layout reads first, style reads after (the layout borrow is released).
+        struct Pending {
+            scroller_key: u64,
+            scroll_top: f64,
+            kept: Option<(DomHandle, f32, f32)>,
+            candidates: Option<(Vec<aries_layout::ScrollAnchorCandidate<DomHandle>>, f32, f32)>,
+        }
+        let pending: Vec<Pending> = {
+            let host = self._context_host.borrow();
+            host.with_latest_layout_tree_for_document(document, |tree| {
+                scrollers
+                    .iter()
+                    .map(|(source, scroll_top)| {
+                        let scroller_key = aries_layout::paint_layer_key(source);
+                        let scroller_top = tree
+                            .viewport_top_for_source(*source)
+                            .unwrap_or(0.0);
+                        let kept = state
+                            .get(&scroller_key)
+                            .filter(|(_, at)| (at - scroll_top).abs() < 0.01)
+                            .and_then(|(anchor, _)| {
+                                let top = tree.viewport_top_for_source(*anchor)?;
+                                Some((*anchor, top - scroller_top, scroller_top))
+                            });
+                        let candidates = kept
+                            .is_none()
+                            .then(|| tree.scroll_anchor_candidates_in(*source, |_| true))
+                            .flatten();
+                        Pending { scroller_key, scroll_top: *scroll_top, kept, candidates }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+        };
+        let mut hints = Vec::new();
+        for item in pending {
+            let chosen: Option<(DomHandle, f32)> = match (item.kept, item.candidates) {
+                (Some((anchor, relative_top, _)), _) => Some((anchor, relative_top)),
+                (None, Some((candidates, _, height))) => {
+                    let blocked = self.overflow_anchor_none_sources(candidates.iter().map(|c| c.source));
+                    let allowed: Vec<_> = candidates.into_iter().filter(|c| !blocked.contains(&c.source)).collect();
+                    aries_layout::ScrollAnchor::select(&allowed, height)
+                        .map(|anchor| (anchor.source, anchor.viewport_top))
+                }
+                _ => None,
+            };
+            let Some((anchor, relative_top)) = chosen else {
+                state.remove(&item.scroller_key);
+                continue;
+            };
+            state.insert(item.scroller_key, (anchor, item.scroll_top));
+            hints.push((
+                item.scroller_key,
+                aries_layout::paint_layer_key(&anchor),
+                relative_top + item.scroll_top as f32,
+            ));
+        }
+        hints
+    }
+
     /// `(key, top edge in document px)` of the anchor box in the newest
     /// layout, for the compositor's own anchoring.
     pub(crate) fn scroll_anchor_hint(&self, anchor: &PageScrollAnchor) -> Option<(u64, f32)> {
@@ -303,6 +395,11 @@ impl ScriptVm {
             .ok()
             .flatten()
             .unwrap_or_default();
+        // Every sampled target animates transform or opacity: its box stays a
+        // layer for the whole animation (also at identity values).
+        self._context_host
+            .borrow()
+            .set_compositor_web_animation_targets(sampled.iter().map(|animation| animation.target).collect());
         let mut out = Vec::new();
         for animation in sampled {
             let layer_key = aries_layout::paint_layer_key(&animation.target);

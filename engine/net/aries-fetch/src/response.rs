@@ -515,6 +515,11 @@ impl Response {
             .expect("Response body should remain materialized")
     }
 
+    /// Body length when the body is held in memory (`None` while streaming).
+    pub fn materialized_body_len(&self) -> Option<usize> {
+        self.body.as_materialized_bytes().map(<[u8]>::len)
+    }
+
     /// Clones the complete materialized byte payload for compatibility callers
     /// whose public contract requires an owned full-body buffer.
     pub fn clone_body_bytes(&self) -> Vec<u8> {

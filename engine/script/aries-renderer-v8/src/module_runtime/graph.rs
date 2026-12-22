@@ -466,7 +466,15 @@ impl NativeModuleGraphFetchRequest {
         let source_url = self.source_url.clone();
         let kind = self.kind;
         let integrity = self.fetch_metadata.request_metadata.integrity.clone();
-        let request = self.request(&request_origin)?;
+        let mut request = self.request(&request_origin)?;
+        // JavaScript modules (three.js, Babylon.js, GSAP builds) are parsed
+        // by V8 while they download.
+        if kind == ModuleKind::JavaScript
+            && let Some(observer) =
+                crate::script_stream_observer::live_script_observer(&source_url, true)
+        {
+            request = request.with_body_chunk_observer(observer);
+        }
         let request_mode = request.request_mode;
         let credentials_mode = request.credentials_mode;
         let csp_context = self.csp_context.clone();

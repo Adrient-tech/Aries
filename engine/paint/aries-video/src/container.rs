@@ -67,6 +67,14 @@ impl Segmenter {
         self.pending.len() + self.webm_init.len() + self.moof.as_ref().map_or(0, Bytes::len)
     }
 
+    /// `SourceBuffer.abort()`: drops a half-received segment. The container
+    /// kind stays; the next append starts at a segment boundary.
+    pub(super) fn reset_parser(&mut self) {
+        self.pending.clear();
+        self.moof = None;
+        self.webm_init.clear();
+    }
+
     pub(super) fn push(&mut self, bytes: &[u8]) {
         self.pending.extend_from_slice(bytes);
         if self.kind.is_none() {

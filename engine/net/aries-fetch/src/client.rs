@@ -92,6 +92,13 @@ impl FetchClientHandle {
         self.runtime.prefetch_dns(url);
     }
 
+    /// `<link rel=preconnect>`: resolves the host and, for HTTPS origins on a
+    /// direct route, completes TCP and TLS ahead of the first request. The
+    /// negotiated TLS session is resumed by that request. Never blocks.
+    pub fn preconnect(&self, url: &Url) {
+        self.runtime.preconnect(url);
+    }
+
     /// Prepare resource-dependent request headers before interception or
     /// network admission, after the caller has selected the resource kind.
     pub fn prepare_request(&self, request: &mut Request) {

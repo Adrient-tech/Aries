@@ -64,6 +64,9 @@ pub struct RendererCompositorFrame {
     /// Scroll anchor of the root: `(box key, top edge in document px)`. The
     /// compositor follows the box when layout moves it (see `ScrollProps::anchor`).
     pub scroll_anchor: Option<(u64, f32)>,
+    /// Scroll anchors of the inner scroll containers:
+    /// `(scroller layer key, anchor key, anchor top in the scroller's content px)`.
+    pub inner_scroll_anchors: Vec<(u64, u64, f32)>,
     /// Transform and opacity animations the compositor runs.
     pub animations: Arc<[RendererCompositorAnimation]>,
 }
@@ -318,6 +321,8 @@ pub(super) struct ViewportFrameState {
     compositor_offset: Option<(f64, f64)>,
     /// Box kept still when content above it changes size.
     scroll_anchor: Option<crate::script_vm::PageScrollAnchor>,
+    /// Anchor box and offset per inner scroller, by scroller layer key.
+    inner_scroll_anchors: std::collections::HashMap<u64, (crate::document_runtime::DomHandle, f64)>,
     /// When the compositor last reported a root scroll; anchoring waits while
     /// it is scrolling so the page never moves the offset under it.
     last_compositor_scroll: Option<std::time::Instant>,
@@ -721,6 +726,7 @@ impl PageVm {
             async_origin: None,
             compositor_offset: None,
             scroll_anchor: None,
+            inner_scroll_anchors: Default::default(),
             last_compositor_scroll: None,
             next_scroll_request: 0,
             render_block_since: None,
@@ -999,6 +1005,7 @@ impl PageVm {
         // Scroll anchoring: keep the content the reader looks at still when
         // layout above it changed size. Skipped while the compositor scrolls.
         let mut anchor_hint = None;
+        let mut inner_hints = Vec::new();
         if snapshot.is_some() {
             let (mut anchor, scrolling) = self.viewport_frames.as_ref().map_or((None, false), |state| {
                 (
@@ -1010,8 +1017,15 @@ impl PageVm {
             });
             let _ = self.vm_mut().apply_scroll_anchoring(&mut anchor, scrolling);
             anchor_hint = anchor.as_ref().and_then(|anchor| self.vm().scroll_anchor_hint(anchor));
+            let mut inner = self
+                .viewport_frames
+                .as_mut()
+                .map(|state| std::mem::take(&mut state.inner_scroll_anchors))
+                .unwrap_or_default();
+            inner_hints = self.vm().inner_scroll_anchor_hints(&mut inner);
             if let Some(state) = self.viewport_frames.as_mut() {
                 state.scroll_anchor = anchor;
+                state.inner_scroll_anchors = inner;
             }
         }
         let editor = self.read_viewport_editor();
@@ -1097,6 +1111,7 @@ impl PageVm {
                 scroll_locked: facts.scroll_locked,
                 scroll_request,
                 scroll_anchor: anchor_hint,
+                inner_scroll_anchors: inner_hints,
                 animations,
             }
         });

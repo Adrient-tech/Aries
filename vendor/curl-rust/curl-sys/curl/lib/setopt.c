@@ -1271,6 +1271,12 @@ static CURLcode setopt_long(struct Curl_easy *data, CURLoption option,
   };
   size_t i;
 
+  /* Aries change: CURLOPT_ARIES_PRECONNECT is outside the option enum */
+  if(option == CURLOPT_ARIES_PRECONNECT) {
+    data->set.aries_preconnect = !!arg;
+    return CURLE_OK;
+  }
+
   for(i = 0; i < CURL_ARRAYSIZE(setopt_call); i++) {
     CURLcode result = setopt_call[i](data, option, arg);
     if(result != CURLE_UNKNOWN_OPTION)

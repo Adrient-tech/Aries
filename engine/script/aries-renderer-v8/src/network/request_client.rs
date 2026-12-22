@@ -235,6 +235,12 @@ impl ResourceRequestClient {
         self.resource_runtime.client().prefetch_dns(url);
     }
 
+    /// `<link rel=preconnect>` and `Link: rel=preconnect`: DNS, TCP and TLS
+    /// ahead of the first request (TLS is resumed by that request).
+    pub fn preconnect(&self, url: &url::Url) {
+        self.resource_runtime.client().preconnect(url);
+    }
+
     pub(super) fn file_navigation_access(&self, request: &Request) -> LocalFileNavigationAccess {
         if !self.local_file_policy().blocks_host_file_access()
             && request.request_mode == RequestMode::Navigate

@@ -3,6 +3,7 @@ mod methods;
 mod state;
 mod text_tracks;
 mod time_ranges;
+mod ttml;
 mod video;
 
 pub(crate) use attributes::{

@@ -43,6 +43,13 @@ pub(crate) struct ParleyDocumentServices {
         TextStyle<'static, 'static, TextBrush>,
         Option<InlineFontMetrics>,
     )>,
+    /// Measured font ratios for `font-size-adjust` (metric per 100px of font
+    /// size) by resolved style and metric.
+    font_ratio_cache: Vec<(
+        TextStyle<'static, 'static, TextBrush>,
+        crate::aries_style_to_parley::FontSizeAdjustMetric,
+        Option<f32>,
+    )>,
     /// `font-display` block periods: family key and the instant its text may
     /// show the fallback. Text whose first family is listed is not painted
     /// until then (or until the font arrives and the entry is removed).
@@ -170,6 +177,101 @@ impl ParleyDocumentServices {
     /// physical face is registered under an internal family and this method
     /// preserves that capability-before-range behavior before shaping.
     pub(crate) fn resolve_font_families(
+        &mut self,
+        style: &mut TextStyle<'static, 'static, TextBrush>,
+        character: Option<char>,
+    ) {
+        self.resolve_font_families_unscaled(style, character);
+        self.apply_font_scale(style);
+    }
+
+    /// Scales the used font size of a resolved style: the primary web face's
+    /// `size-adjust`, or `font-size-adjust` when the style sets it (which
+    /// replaces it: the property fixes the font's own measure at
+    /// `value * font-size`). A number line-height keeps meaning
+    /// `n * the element's font-size`, so it is divided by the scale;
+    /// `normal` follows the font's own (scaled) metrics.
+    fn apply_font_scale(&mut self, style: &mut TextStyle<'static, 'static, TextBrush>) {
+        // A web face's `size-adjust` is applied per font while shaping (Parley's
+        // `FontContext::font_size_scales`), so glyphs a fallback font supplies
+        // keep the style's size. Only `font-size-adjust` scales the style.
+        let mut scale = 1.0;
+        if let Some(adjust) = style.brush.font_size_adjust
+            && let Some(ratio) = self.font_metric_ratio(style, adjust.metric)
+            && ratio > 0.0
+        {
+            scale = adjust.value / ratio;
+        }
+        if !scale.is_finite() || scale <= 0.0 || (scale - 1.0).abs() < 1e-4 {
+            return;
+        }
+        let scale = scale.clamp(0.05, 20.0);
+        style.font_size *= scale;
+        if let parley::LineHeight::FontSizeRelative(number) = style.line_height {
+            style.line_height = parley::LineHeight::FontSizeRelative(number / scale);
+        }
+    }
+
+    /// The first available font's `metric / font-size`, measured by shaping
+    /// one sample character at 100px (`x`, `H`, `0`, a CJK water character),
+    /// or from the font's OS/2 values for x and cap height. `None` when the
+    /// primary font lacks the measure or the sample came from a fallback font.
+    fn font_metric_ratio(
+        &mut self,
+        style: &TextStyle<'static, 'static, TextBrush>,
+        metric: crate::aries_style_to_parley::FontSizeAdjustMetric,
+    ) -> Option<f32> {
+        use crate::aries_style_to_parley::FontSizeAdjustMetric as Metric;
+        let mut probe = style.clone();
+        probe.font_size = 100.0;
+        probe.line_height = parley::LineHeight::MetricsRelative(1.0);
+        probe.brush.font_size_adjust = None;
+        let key = inline_font_metrics_cache_key(&probe);
+        if let Some((_, _, ratio)) = self
+            .font_ratio_cache
+            .iter()
+            .find(|(cached, cached_metric, _)| cached == &key && *cached_metric == metric)
+        {
+            return *ratio;
+        }
+        let sample = match metric {
+            Metric::ExHeight => "x",
+            Metric::CapHeight => "H",
+            Metric::ChWidth => "0",
+            Metric::IcWidth | Metric::IcHeight => "\u{6C34}",
+        };
+        let primary_font = self.primary_font_identity(&probe);
+        let mut builder = self
+            .layout_context
+            .style_run_builder(&mut self.font_context, sample, 1.0, true);
+        let style_index = builder.push_style(probe);
+        builder.push_style_run(style_index, ..);
+        let mut layout = builder.build(sample);
+        layout.break_all_lines(None);
+        let ratio = (|| {
+            let run = layout.lines().next()?.runs().next()?;
+            if primary_font
+                .is_some_and(|identity| identity != (run.font().font.data.id(), run.font().font.index))
+            {
+                return None;
+            }
+            let font_metrics = *run.font_metrics();
+            let measure = match metric {
+                Metric::ExHeight => font_metrics.x_height?,
+                Metric::CapHeight => font_metrics.cap_height?,
+                Metric::ChWidth | Metric::IcWidth | Metric::IcHeight => layout.full_width(),
+            };
+            (measure.is_finite() && measure > 0.0).then_some(measure / 100.0)
+        })();
+        drop(layout);
+        if self.font_ratio_cache.len() >= MAX_INLINE_FONT_METRICS_CACHE_ENTRIES {
+            self.font_ratio_cache.clear();
+        }
+        self.font_ratio_cache.push((key, metric, ratio));
+        ratio
+    }
+
+    fn resolve_font_families_unscaled(
         &mut self,
         style: &mut TextStyle<'static, 'static, TextBrush>,
         character: Option<char>,
@@ -478,6 +580,7 @@ impl ParleyDocumentServices {
         let FontContext {
             collection,
             source_cache,
+            ..
         } = &mut self.font_context;
         let mut query = collection.query(source_cache);
         query.set_families(query_families);
@@ -621,6 +724,11 @@ impl WebFontFace {
     /// `line-gap-override` from their descriptor text. `normal`, an invalid
     /// value or an empty string keeps the font's own value. They are written
     /// into the font when the face is registered (see `font_metric_adjust`).
+    /// `size-adjust` as a ratio, when it is not 100%.
+    pub(crate) fn size_adjust(&self) -> Option<f32> {
+        self.metric_adjust.size_adjust()
+    }
+
     pub fn with_metric_descriptors(
         mut self,
         size_adjust: &str,
@@ -1584,6 +1692,7 @@ fn build_parley_services(
     let font_context = FontContext {
         collection,
         source_cache: Default::default(),
+        font_size_scales: Default::default(),
     };
     let mut services = ParleyDocumentServices {
         font_context,
@@ -1592,6 +1701,7 @@ fn build_parley_services(
         web_font_families: BTreeMap::new(),
         font_family_resolution_plans: Vec::new(),
         inline_font_metrics_cache: Vec::new(),
+        font_ratio_cache: Vec::new(),
         blocked_families: Vec::new(),
         blocks_version: 0,
         #[cfg(test)]
@@ -1620,6 +1730,13 @@ impl ParleyDocumentServices {
         // Unlike an enumerated index, a stable slot never renames existing
         // families when an earlier-sorting resource finishes later.
         let internal_family_name = format!("\0aries-web-font:{slot}");
+        // `size-adjust`: a per-font size multiplier inside the shaper, keyed by
+        // blob id. A face with an adjustment gets its own blob identity (same
+        // bytes, no copy) so another face using the same file is not scaled.
+        let size_adjust = font.face.size_adjust();
+        let blob = if size_adjust.is_some() { Blob::new(Arc::new(blob)) } else { blob };
+        self.font_context
+            .set_font_size_scale(blob.id(), size_adjust.unwrap_or(1.0));
         let internal_fonts = self.font_context.collection.register_fonts(
             blob.clone(),
             Some(
@@ -1683,6 +1800,7 @@ impl ParleyDocumentServices {
     fn invalidate_font_selection(&mut self) {
         self.font_family_resolution_plans.clear();
         self.inline_font_metrics_cache.clear();
+        self.font_ratio_cache.clear();
         // A family which previously needed a platform substitution may now
         // have its own downloaded face. Keep the platform inventory, but do
         // not let the old substitution bypass that face.

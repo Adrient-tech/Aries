@@ -119,6 +119,16 @@ pub(crate) fn start_media_element_resource_fetch(
     {
         return Ok(MediaElementResourceFetchStart::PolicySkipped);
     }
+    #[cfg(all(
+        feature = "media-ext",
+        any(target_os = "linux", target_os = "macos"),
+        target_pointer_width = "64"
+    ))]
+    let range_log = super::media_range::MediaRangeLog::new(
+        environment.frame_id.clone(),
+        environment.document_url.clone(),
+        options.resource_type,
+    );
     let prepared = PreparedSubresourceFetch::prepare(
         scope,
         host,
@@ -128,6 +138,45 @@ pub(crate) fn start_media_element_resource_fetch(
         request_url,
         options.with_request_modes(request_mode, credentials_mode),
     );
+    // Video and audio from http(s) ask for their first megabyte only; a
+    // `206` answer then plays while the rest arrives on demand (byte ranges,
+    // `media_range.rs`), so a long file never has to download before it plays
+    // and seeking fetches only what is needed.
+    #[cfg(all(
+        feature = "media-ext",
+        any(target_os = "linux", target_os = "macos"),
+        target_pointer_width = "64"
+    ))]
+    let mut prepared = prepared;
+    #[cfg(all(
+        feature = "media-ext",
+        any(target_os = "linux", target_os = "macos"),
+        target_pointer_width = "64"
+    ))]
+    if host.manages_video(media_handle)
+        && matches!(prepared.dispatch.request.url.scheme(), "http" | "https")
+        && !prepared
+            .dispatch
+            .request
+            .request_headers
+            .to_byte_strings()
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("range"))
+    {
+        let context = super::media_range::MediaRangeContext::new(
+            resource_loader.request_client().clone(),
+            resource_loader.task_runner(),
+            prepared.dispatch.request.clone(),
+            range_log,
+        );
+        host.set_media_range_context(media_handle, sequence, context);
+        let (name, value) = super::media_range::first_range_header();
+        prepared
+            .dispatch
+            .request
+            .request_headers
+            .overlay(aries_fetch::RequestHeaders::from_utf8(vec![(name, value)]));
+    }
     let internal_id = host
         .record_media_subresource_fetch(
             v8::Global::new(scope, scope.get_current_context()),

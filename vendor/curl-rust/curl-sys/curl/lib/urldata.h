@@ -1034,6 +1034,8 @@ struct UserDefined {
   BIT(connect_only); /* make connection/request, then let application use the
                         socket */
   BIT(connect_only_ws); /* special websocket connect-only level */
+  BIT(aries_preconnect); /* Aries change: connect, then pool the connection
+                            (CURLOPT_ARIES_PRECONNECT) */
 #ifndef CURL_DISABLE_SMTP
   BIT(mail_rcpt_allowfails); /* allow RCPT TO command to fail for some
                                 recipients */

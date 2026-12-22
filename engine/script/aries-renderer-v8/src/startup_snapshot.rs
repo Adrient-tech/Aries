@@ -62,6 +62,11 @@ pub(crate) fn create_isolate(
 ) -> v8::OwnedIsolate {
     let (params, snapshot) = files::create_params(kind);
     let mut isolate = v8::Isolate::new(configure(params));
+    // Page isolates drain queued background and live-stream compiles on this
+    // thread (`prepare_queued`), so script fetches issued here may stream.
+    if kind == KIND_PAGE {
+        aries_v8_init::background_compile::register_isolate_thread();
+    }
     if let Some(snapshot) = snapshot {
         match SnapshotManifest::parse(snapshot.manifest) {
             Some(manifest) if manifest.kind == snapshot.kind => {

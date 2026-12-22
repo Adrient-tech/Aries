@@ -95,9 +95,10 @@ where
     }
     match style.position() {
         crate::LayoutPosition::Fixed => return Some(crate::PaintLayerKind::Fixed),
-        crate::LayoutPosition::Sticky if sticks_to_root(projection, id) => {
-            return Some(crate::PaintLayerKind::Sticky);
-        }
+        // Sticky to the root or to an inner scroll container; the record says
+        // which (`PaintStickyRecord::scroller`). The layer plan parents an
+        // inner one under its scroller's layer.
+        crate::LayoutPosition::Sticky => return Some(crate::PaintLayerKind::Sticky),
         _ => {}
     }
     let index = projection.world.boxes.index_of(id);
@@ -344,6 +345,33 @@ where
         .collect()
 }
 
+/// The nearest scroll container above a sticky box, unless it is the root.
+fn sticky_scroll_container<N>(projection: &PaintProjection<'_, N>, id: LayoutBoxId) -> Option<LayoutBoxId>
+where
+    N: Copy + Debug + Eq + Hash,
+{
+    if sticks_to_root(projection, id) {
+        return None;
+    }
+    let root = projection.world.root;
+    let mut ancestor = projection.world.boxes[id].parent;
+    let mut remaining = projection.world.boxes.len();
+    while let Some(candidate) = ancestor {
+        if candidate == root || remaining == 0 {
+            return None;
+        }
+        remaining -= 1;
+        if projection
+            .scroll_extent(projection.world.boxes.index_of(candidate))
+            .is_scroll_container
+        {
+            return Some(candidate);
+        }
+        ancestor = projection.world.boxes[candidate].parent;
+    }
+    None
+}
+
 fn sticky_record<N>(
     projection: &PaintProjection<'_, N>,
     id: LayoutBoxId,
@@ -366,15 +394,42 @@ where
         .local_transform()
         .map_rect(BoxAreas::for_box(projection, parent).padding_rect)
         .bounding_rect();
+    let normal_origin = projection
+        .geometry(projection.world.boxes.index_of(id))
+        .layout_origin_in_document;
+    let scroller = sticky_scroll_container(projection, id).and_then(|scroller| {
+        let index = projection.world.boxes.index_of(scroller);
+        let key = paint_layer_key(&projection.world.boxes[scroller].source()?);
+        let port = projection.scroll_extent(index).scrollport;
+        let owner = projection.geometry(index).layout_origin_in_document;
+        // Scroll-content origin of the container in document layout pixels.
+        let (content_x, content_y) = (owner.x + port.x, owner.y + port.y);
+        let parent_geometry = projection.geometry(projection.world.boxes.index_of(parent));
+        let padding = parent_geometry.padding_box;
+        let parent_origin = parent_geometry.layout_origin_in_document;
+        Some(crate::PaintStickyScroller {
+            key,
+            normal_origin: crate::PaintPoint::new(normal_origin.x - content_x, normal_origin.y - content_y),
+            container: crate::PaintRect::new(
+                parent_origin.x + padding.x - content_x,
+                parent_origin.y + padding.y - content_y,
+                padding.width,
+                padding.height,
+            ),
+            top: inset.top.maybe_resolve(port.height, resolve),
+            right: inset.right.maybe_resolve(port.width, resolve),
+            bottom: inset.bottom.maybe_resolve(port.height, resolve),
+            left: inset.left.maybe_resolve(port.width, resolve),
+        })
+    });
     Some(crate::PaintStickyRecord {
         top: inset.top.maybe_resolve(height, resolve),
         right: inset.right.maybe_resolve(width, resolve),
         bottom: inset.bottom.maybe_resolve(height, resolve),
         left: inset.left.maybe_resolve(width, resolve),
         container,
-        normal_origin: projection
-            .geometry(projection.world.boxes.index_of(id))
-            .layout_origin_in_document,
+        normal_origin: crate::PaintPoint::new(normal_origin.x, normal_origin.y),
+        scroller,
     })
 }
 

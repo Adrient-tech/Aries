@@ -9,6 +9,8 @@
 #[path = "planning.rs"]
 mod script_planning;
 mod script_stream_observer;
+mod stylesheet_early_imports;
+mod stylesheet_stream_scan;
 mod stylesheet_blocking;
 mod subresource_integrity;
 
@@ -210,6 +212,8 @@ pub(crate) use crate::stylesheet_blocking::{
 };
 
 pub use context_bootstrap::install_in_page_picture_in_picture_host;
+/// The Fullscreen API window channel (`set_host`, `complete`, `notify_exited`).
+pub use context_bootstrap::fullscreen::channel as fullscreen_channel;
 pub use context_bootstrap::{
     DEFAULT_ORIGIN_STORAGE_QUOTA_BYTES, IndexedDbKey, IndexedDbObjectStoreOptions,
     IndexedDbTransactionMode, SharedIndexedDbManager, WeakIndexedDbManager,

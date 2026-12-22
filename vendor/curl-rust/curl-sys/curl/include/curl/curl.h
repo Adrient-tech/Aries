@@ -2291,6 +2291,16 @@ typedef enum {
   CURLOPT_LASTENTRY /* the last unused */
 } CURLoption;
 
+/* Aries change (not in upstream curl): CURLOPT_ARIES_PRECONNECT, long 0/1.
+ * Like CURLOPT_CONNECT_ONLY the transfer ends once the connection (TCP, TLS,
+ * ALPN and the HTTP/2 preface setup) is ready, without sending a request.
+ * Unlike CURLOPT_CONNECT_ONLY the connection is NOT marked connect-only: when
+ * the transfer is done it goes back to the connection pool and the next
+ * transfer to the same origin reuses it, as for <link rel=preconnect>.
+ * Kept outside the CURLoption enum so CURLOPT_LASTENTRY and the option table
+ * stay as upstream. */
+#define CURLOPT_ARIES_PRECONNECT ((CURLoption)(CURLOPTTYPE_LONG + 9001))
+
 #ifndef CURL_NO_OLDIES /* define this to test if your app builds with all
                           the obsolete stuff removed! */
 

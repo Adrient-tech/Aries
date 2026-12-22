@@ -27,6 +27,7 @@ pub use aries_renderer_v8::renderer_output_transport_channel;
 pub use aries_renderer_v8::post_compositor_root_scroll;
 /// Picture-in-Picture: the in-page mini player of this engine process.
 pub use aries_renderer_v8::install_in_page_picture_in_picture_host;
+pub use aries_renderer_v8::fullscreen_channel;
 /// Entry point of the V8 startup snapshot helper process.
 pub use aries_renderer_v8::run_snapshot_helper as run_v8_snapshot_helper;
 pub use aries_renderer_v8::{

@@ -11,11 +11,98 @@ struct Table {
     next: u32,
     cdms: HashMap<u32, Arc<dyn ContentDecryptionModule>>,
     sessions: HashMap<u32, (u32, Box<dyn CdmSession>)>,
-    decryptors: HashMap<u32, Decryptor>,
+    /// Shared with the decrypt thread (`processAsync`).
+    decryptors: HashMap<u32, Arc<std::sync::Mutex<Decryptor>>>,
 }
 
 thread_local! {
     static TABLE: RefCell<Table> = RefCell::new(Table::default());
+}
+
+/// Segment decryption off the page thread. `processAsync` queues a job on
+/// the `aries-eme-decrypt` thread and returns its id; `takeResult` returns
+/// the packed result once it is ready (undefined before). The page thread
+/// neither copies the segment (the job holds the ArrayBuffer's backing
+/// store) nor runs AES.
+mod jobs {
+    use super::{ContentDecryptionModule, Decryptor};
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::{Arc, Mutex, OnceLock, mpsc};
+
+    pub(super) struct Job {
+        pub(super) id: u32,
+        pub(super) decryptor: Arc<Mutex<Decryptor>>,
+        pub(super) cdm: Arc<dyn ContentDecryptionModule>,
+        pub(super) bytes: bytes::Bytes,
+    }
+
+    static NEXT: AtomicU32 = AtomicU32::new(1);
+    static DONE: OnceLock<Mutex<HashMap<u32, Vec<u8>>>> = OnceLock::new();
+    static QUEUE: OnceLock<Option<mpsc::Sender<Job>>> = OnceLock::new();
+
+    fn done() -> &'static Mutex<HashMap<u32, Vec<u8>>> {
+        DONE.get_or_init(Mutex::default)
+    }
+
+    pub(super) fn next_id() -> u32 {
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Queues a job; `false` when the decrypt thread could not start.
+    pub(super) fn submit(job: Job) -> bool {
+        let queue = QUEUE.get_or_init(|| {
+            let (sender, receiver) = mpsc::channel::<Job>();
+            std::thread::Builder::new()
+                .name("aries-eme-decrypt".into())
+                .spawn(move || {
+                    for job in receiver {
+                        let packed = {
+                            let mut decryptor = job.decryptor.lock().unwrap_or_else(|p| p.into_inner());
+                            // The copy into a writable buffer happens here, not on the page.
+                            let processed = decryptor.process(job.bytes.to_vec(), job.cdm.as_ref());
+                            super::pack(&processed)
+                        };
+                        done().lock().unwrap_or_else(|p| p.into_inner()).insert(job.id, packed);
+                    }
+                })
+                .ok()
+                .map(|_| sender)
+        });
+        match queue {
+            Some(sender) => sender.send(job).is_ok(),
+            None => false,
+        }
+    }
+
+    pub(super) fn take(id: u32) -> Option<Vec<u8>> {
+        done().lock().unwrap_or_else(|p| p.into_inner()).remove(&id)
+    }
+}
+
+/// Packs a decrypt result for the script: u32 missing count, blobs; u32 keyId
+/// count, blobs; u32 initData count, (blob type, blob data)*; u32 decrypted;
+/// rest = data. A blob is u32 length + bytes.
+fn pack(processed: &aries_eme::Processed) -> Vec<u8> {
+    let mut out = Vec::with_capacity(processed.data.len() + 64);
+    let blob = |out: &mut Vec<u8>, bytes: &[u8]| {
+        out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(bytes);
+    };
+    for list in [&processed.missing, &processed.key_ids] {
+        out.extend_from_slice(&(list.len() as u32).to_le_bytes());
+        for kid in list {
+            blob(&mut out, kid);
+        }
+    }
+    out.extend_from_slice(&(processed.init_data.len() as u32).to_le_bytes());
+    for (kind, data) in &processed.init_data {
+        blob(&mut out, kind.as_bytes());
+        blob(&mut out, data);
+    }
+    out.extend_from_slice(&(processed.decrypted_samples as u32).to_le_bytes());
+    out.extend_from_slice(&processed.data);
+    out
 }
 
 enum Reply {
@@ -171,7 +258,7 @@ fn run<'s>(scope: &mut v8::PinScope<'s, '_>, args: &v8::FunctionCallbackArgument
             let mut t = t.borrow_mut();
             t.next += 1;
             let id = t.next;
-            t.decryptors.insert(id, Decryptor::new());
+            t.decryptors.insert(id, Arc::new(std::sync::Mutex::new(Decryptor::new())));
             f64::from(id)
         }))),
         "dropDecryptor" => {
@@ -186,30 +273,34 @@ fn run<'s>(scope: &mut v8::PinScope<'s, '_>, args: &v8::FunctionCallbackArgument
             let (decryptor, cdm_id) = (uint(scope, 1), uint(scope, 2));
             let bytes = aries_v8_util::buffer_source_bytes_from_value(scope, args.get(3)).ok_or("TypeError|expected a buffer")?;
             let cdm = TABLE.with(|t| t.borrow().cdms.get(&cdm_id).cloned()).ok_or("InvalidStateError|the MediaKeys object is closed")?;
-            let processed = TABLE.with(|t| {
-                t.borrow_mut().decryptors.get_mut(&decryptor).map(|d| d.process(bytes, cdm.as_ref()))
-            });
-            let processed = processed.ok_or("InvalidStateError|unknown decryptor")?;
-            let mut out = Vec::with_capacity(processed.data.len() + 64);
-            let blob = |out: &mut Vec<u8>, bytes: &[u8]| {
-                out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-                out.extend_from_slice(bytes);
-            };
-            for list in [&processed.missing, &processed.key_ids] {
-                out.extend_from_slice(&(list.len() as u32).to_le_bytes());
-                for kid in list {
-                    blob(&mut out, kid);
-                }
-            }
-            out.extend_from_slice(&(processed.init_data.len() as u32).to_le_bytes());
-            for (kind, data) in &processed.init_data {
-                blob(&mut out, kind.as_bytes());
-                blob(&mut out, data);
-            }
-            out.extend_from_slice(&(processed.decrypted_samples as u32).to_le_bytes());
-            out.extend_from_slice(&processed.data);
-            Ok(Reply::Bytes(out))
+            let decryptor = TABLE.with(|t| t.borrow().decryptors.get(&decryptor).cloned());
+            let decryptor = decryptor.ok_or("InvalidStateError|unknown decryptor")?;
+            let processed = decryptor
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .process(bytes, cdm.as_ref());
+            Ok(Reply::Bytes(pack(&processed)))
         }
+        // (op, decryptor, cdm, bytes) -> job id. The same result as `process`,
+        // computed on the decrypt thread; read it with `takeResult`.
+        "processAsync" => {
+            let (decryptor, cdm_id) = (uint(scope, 1), uint(scope, 2));
+            let bytes = crate::context_bootstrap::shared_buffer::bytes_of_value(scope, args.get(3))
+                .ok_or("TypeError|expected a non-shared buffer")?;
+            let cdm = TABLE.with(|t| t.borrow().cdms.get(&cdm_id).cloned()).ok_or("InvalidStateError|the MediaKeys object is closed")?;
+            let decryptor = TABLE.with(|t| t.borrow().decryptors.get(&decryptor).cloned());
+            let decryptor = decryptor.ok_or("InvalidStateError|unknown decryptor")?;
+            let id = jobs::next_id();
+            if !jobs::submit(jobs::Job { id, decryptor, cdm, bytes }) {
+                return Err("InvalidStateError|the decrypt thread is unavailable".to_owned());
+            }
+            Ok(Reply::Number(f64::from(id)))
+        }
+        // (op, job) -> packed result, or undefined while it runs.
+        "takeResult" => match jobs::take(uint(scope, 1)) {
+            Some(packed) => Ok(Reply::Bytes(packed)),
+            None => Ok(Reply::Undefined),
+        },
         other => Err(format!("TypeError|unknown EME operation {other}")),
     }
 }

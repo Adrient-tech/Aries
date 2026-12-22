@@ -293,13 +293,13 @@ struct NavigatorConnectionDeclaration {
     #[webapi(data_property, enumerable, value = DEFAULT_CONNECTION_DOWNLINK_MAX)]
     downlink_max: (),
 
-    #[webapi(data_property, enumerable, value = DEFAULT_CONNECTION_EFFECTIVE_TYPE)]
+    #[webapi(accessor_property, getter = navigator_connection_effective_type_getter_callback, enumerable)]
     effective_type: (),
 
-    #[webapi(data_property, enumerable, value = DEFAULT_CONNECTION_DOWNLINK)]
+    #[webapi(accessor_property, getter = navigator_connection_downlink_getter_callback, enumerable)]
     downlink: (),
 
-    #[webapi(data_property, enumerable, value = DEFAULT_CONNECTION_RTT)]
+    #[webapi(accessor_property, getter = navigator_connection_rtt_getter_callback, enumerable)]
     rtt: (),
 
     #[webapi(accessor_property, getter = navigator_connection_save_data_getter_callback, enumerable)]
@@ -764,6 +764,34 @@ fn navigator_user_activation_state_getter_callback<'s>(
 ) {
     let active = current_protocol_user_gesture_activation(scope);
     rv.set(v8::Boolean::new(scope, active).into());
+}
+
+// `navigator.connection` reports what this process measured on its own
+// transfers (`aries_fetch::network_quality`). Adaptive players (YouTube,
+// shaka-player, hls.js, dash.js) start at a quality picked from these.
+fn navigator_connection_effective_type_getter_callback<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    _args: v8::FunctionCallbackArguments<'s>,
+    mut rv: v8::ReturnValue<'_, v8::Value>,
+) {
+    let value = aries_fetch::network_quality::current().effective_type;
+    rv.set(v8str(scope, value).into());
+}
+
+fn navigator_connection_downlink_getter_callback<'s>(
+    _scope: &mut v8::PinScope<'s, '_>,
+    _args: v8::FunctionCallbackArguments<'s>,
+    mut rv: v8::ReturnValue<'_, v8::Value>,
+) {
+    rv.set_double(aries_fetch::network_quality::current().downlink);
+}
+
+fn navigator_connection_rtt_getter_callback<'s>(
+    _scope: &mut v8::PinScope<'s, '_>,
+    _args: v8::FunctionCallbackArguments<'s>,
+    mut rv: v8::ReturnValue<'_, v8::Value>,
+) {
+    rv.set_double(aries_fetch::network_quality::current().rtt);
 }
 
 fn navigator_connection_save_data_getter_callback<'s>(

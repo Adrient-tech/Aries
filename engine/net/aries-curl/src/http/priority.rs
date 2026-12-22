@@ -55,21 +55,75 @@ pub struct CriticalPageLoadGuard {
     page_key: u64,
 }
 
+/// Called with `(page_key, true)` when a document starts its critical load
+/// and `(page_key, false)` when it ends. The out-of-process network helper
+/// uses this to mirror the gate, since its scheduler runs in another process.
+pub type PageGateListener = Arc<dyn Fn(u64, bool) + Send + Sync>;
+
+static PAGE_GATE_LISTENERS: OnceLock<Mutex<Vec<(u64, PageGateListener)>>> = OnceLock::new();
+static NEXT_PAGE_GATE_LISTENER: AtomicUsize = AtomicUsize::new(1);
+
+/// Adds a listener for gate changes in this process. Keep the returned id
+/// and pass it to [`remove_page_gate_listener`] when the listener's owner
+/// (a network-helper connection) goes away.
+pub fn add_page_gate_listener(listener: PageGateListener) -> u64 {
+    let id = NEXT_PAGE_GATE_LISTENER.fetch_add(1, Ordering::SeqCst) as u64;
+    PAGE_GATE_LISTENERS
+        .get_or_init(Default::default)
+        .lock()
+        .push((id, listener));
+    id
+}
+
+/// Removes a listener added by [`add_page_gate_listener`].
+pub fn remove_page_gate_listener(id: u64) {
+    if let Some(listeners) = PAGE_GATE_LISTENERS.get() {
+        listeners.lock().retain(|(listener_id, _)| *listener_id != id);
+    }
+}
+
+fn notify_page_gate(page_key: u64, loading: bool) {
+    let Some(listeners) = PAGE_GATE_LISTENERS.get() else {
+        return;
+    };
+    let listeners: Vec<PageGateListener> = listeners
+        .lock()
+        .iter()
+        .map(|(_, listener)| listener.clone())
+        .collect();
+    for listener in listeners {
+        listener(page_key, loading);
+    }
+}
+
+/// Documents currently in their critical load, per page key.
+pub fn critical_page_load_snapshot() -> Vec<(u64, usize)> {
+    critical_page_loads()
+        .lock()
+        .iter()
+        .map(|(key, count)| (*key, *count))
+        .collect()
+}
+
 /// Marks one document as still loading its critical HTML/CSS/JS.
 pub fn begin_critical_page_load(page_key: u64) -> CriticalPageLoadGuard {
     *critical_page_loads().lock().entry(page_key).or_insert(0) += 1;
+    notify_page_gate(page_key, true);
     CriticalPageLoadGuard { page_key }
 }
 
 impl Drop for CriticalPageLoadGuard {
     fn drop(&mut self) {
-        let mut loads = critical_page_loads().lock();
-        if let Some(count) = loads.get_mut(&self.page_key) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                loads.remove(&self.page_key);
+        {
+            let mut loads = critical_page_loads().lock();
+            if let Some(count) = loads.get_mut(&self.page_key) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    loads.remove(&self.page_key);
+                }
             }
         }
+        notify_page_gate(self.page_key, false);
     }
 }
 

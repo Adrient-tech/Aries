@@ -146,9 +146,21 @@ async fn fetch_browser_subresource_with_preflight_headers_and_observer(
     .await?;
     let cancel_handle = cancel_handle.unwrap_or_default();
     let response_cancel = cancel_handle.child_for_subrequest();
+    let started = std::time::Instant::now();
     let observed =
         fetch_once_with_network_metadata(&loader, request, Some(response_cancel.clone())).await?;
     cancel_handle.adopt_response_progress(&response_cancel);
+    // Feeds `navigator.connection` (downlink, rtt, effectiveType). Cached
+    // answers say nothing about the network.
+    let response = observed.response();
+    if !response.from_cache {
+        let timing = response_cancel.response_timing();
+        let first_byte = timing
+            .response_started_at()
+            .map(|at| at.saturating_duration_since(timing.request_started_at().unwrap_or(started)));
+        let bytes = response.materialized_body_len().unwrap_or(0) as u64;
+        aries_fetch::network_quality::record_transfer(bytes, first_byte, started.elapsed());
+    }
     Ok(observed)
 }
 

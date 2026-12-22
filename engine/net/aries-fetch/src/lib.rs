@@ -24,6 +24,7 @@ mod file_loader;
 mod headers;
 pub mod hsts_preload;
 mod network_fetch_result;
+pub mod network_quality;
 mod proxy;
 mod proxy_connect;
 mod referrer_policy;

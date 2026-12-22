@@ -104,7 +104,7 @@ pub use snapshot::{
     PaintGradientHueDirection, PaintGradientInterpolation, PaintGradientStop, PaintImage,
     PaintImageId, PaintImageResource, PaintImageSampling, PaintLayerKind, PaintLayerRecord,
     PaintLineCap, PaintLineJoin, PaintScrollRecord, PaintScrollerRecord, PaintSnapRecord,
-    PaintStickyRecord,
+    PaintStickyRecord, PaintStickyScroller,
     PaintLinearGradient, PaintLink, PaintLinkTarget, PaintPath, PaintPathElement, PaintPixelGrid, PaintPlane,
     PaintPoint, PaintRadialGradient, PaintRect, PaintShape, PaintSize, PaintSnapshot, PaintStroke,
     PaintSvgImage, PaintSvgImageId, PaintSvgImageResource, PaintTextDecoration,

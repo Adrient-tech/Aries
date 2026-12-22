@@ -517,6 +517,10 @@ pub const CURLOPT_FTP_FILEMETHOD: CURLoption = CURLOPTTYPE_LONG + 138;
 pub const CURLOPT_LOCALPORT: CURLoption = CURLOPTTYPE_LONG + 139;
 pub const CURLOPT_LOCALPORTRANGE: CURLoption = CURLOPTTYPE_LONG + 140;
 pub const CURLOPT_CONNECT_ONLY: CURLoption = CURLOPTTYPE_LONG + 141;
+/// Aries change (vendored curl patch): connect and complete TLS/ALPN, then
+/// return the connection to the pool for the next transfer. See
+/// `CURLOPT_ARIES_PRECONNECT` in curl/include/curl/curl.h.
+pub const CURLOPT_ARIES_PRECONNECT: CURLoption = CURLOPTTYPE_LONG + 9001;
 pub const CURLOPT_CONV_FROM_NETWORK_FUNCTION: CURLoption = CURLOPTTYPE_FUNCTIONPOINT + 142;
 pub const CURLOPT_CONV_TO_NETWORK_FUNCTION: CURLoption = CURLOPTTYPE_FUNCTIONPOINT + 143;
 pub const CURLOPT_CONV_FROM_UTF8_FUNCTION: CURLoption = CURLOPTTYPE_FUNCTIONPOINT + 144;

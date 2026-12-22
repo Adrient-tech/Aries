@@ -465,7 +465,11 @@ impl DocumentRuntime {
                 loader = Some(authority.request_client().clone());
             }
             if let Some(loader) = loader.as_ref() {
-                loader.prefetch_dns(&url);
+                if link_rel_includes_token(rel, "preconnect") {
+                    loader.preconnect(&url);
+                } else {
+                    loader.prefetch_dns(&url);
+                }
             }
         }
     }

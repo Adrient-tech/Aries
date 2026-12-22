@@ -250,9 +250,14 @@ pub(in crate::context_bootstrap) fn install<'s>(
         any(target_os = "linux", target_os = "macos"),
         target_pointer_width = "64"
     ))]
-    if secure_context_available {
-        // Installed on first use of any WebCodecs constructor.
-        install_lazy_shim(scope, global, LAZY_WEBCODECS)?;
+    {
+        // MediaCapabilities reports `smooth` / `powerEfficient` from what the
+        // GPU really decodes (probed once, on first use, not here).
+        aries_webapi::media_capabilities::set_hardware_codec_probe(aries_video::hardware_video_codecs);
+        if secure_context_available {
+            // Installed on first use of any WebCodecs constructor.
+            install_lazy_shim(scope, global, LAZY_WEBCODECS)?;
+        }
     }
     Ok(())
 }

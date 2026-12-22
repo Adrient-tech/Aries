@@ -940,7 +940,7 @@ fn proxy_header_authorization(request: &Request) -> Option<String> {
         })
 }
 
-fn enforce_request_target_address_policy(config: &FetchConfig, request_url: &Url) -> Result<()> {
+pub(crate) fn enforce_request_target_address_policy(config: &FetchConfig, request_url: &Url) -> Result<()> {
     if !config.block_private_networks() && config.block_cidrs().is_empty() {
         return Ok(());
     }
@@ -983,7 +983,7 @@ pub(crate) fn normalized_http_host_resolve_entries(entries: &[String]) -> Result
     Ok(HostResolveOverrides::parse(entries)?.normalized_entries())
 }
 
-fn configure_curl_http_protocol_allowlist<H: Handler>(easy: &mut Easy2<H>) -> Result<()> {
+pub(crate) fn configure_curl_http_protocol_allowlist<H: Handler>(easy: &mut Easy2<H>) -> Result<()> {
     for (option, description) in [
         (CURL_OPTION_PROTOCOLS_STR, "request protocols"),
         (CURL_OPTION_REDIR_PROTOCOLS_STR, "redirect protocols"),

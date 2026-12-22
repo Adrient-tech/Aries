@@ -118,8 +118,15 @@ pub(crate) fn resolve_style_metrics<B: Brush>(
         let font_metrics = first_available_font(&mut query, rcx, style)
             .and_then(|font| {
                 let variations = rcx.variations(style.font_variations).unwrap_or(&[]);
-                shaped_run_metrics(shaped_text, &font, style.font_size, variations)
-                    .or_else(|| FontMetrics::from_font_instance(&font, style.font_size, variations))
+                // The font's own size: the style's size times the face's `size-adjust`.
+                let size = style.font_size
+                    * fcx
+                        .font_size_scales
+                        .get(&font.font.data.id())
+                        .copied()
+                        .unwrap_or(1.0);
+                shaped_run_metrics(shaped_text, &font, size, variations)
+                    .or_else(|| FontMetrics::from_font_instance(&font, size, variations))
             })
             .unwrap_or_else(|| FontMetrics::fallback(style.font_size));
 

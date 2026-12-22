@@ -4574,7 +4574,9 @@ fn fetch_client_cache_respects_pragma_no_cache_response() {
 }
 
 #[test]
-fn fetch_client_cache_respects_private_response() {
+fn fetch_client_cache_stores_private_response_in_the_profile_cache() {
+    // The disk cache belongs to one browser profile, a private cache in
+    // RFC 9111 terms, so `Cache-Control: private` responses are reused.
     let cache_dir = unique_test_cache_dir();
     let server = ScriptedHttpServer::spawn(vec![
         ScriptedResponse::ok("hit-1").with_header("Cache-Control", "private, max-age=60"),
@@ -4588,8 +4590,8 @@ fn fetch_client_cache_respects_private_response() {
     let second = fetch_with_config_for_test(&config, Request::get(&server.url()).unwrap()).unwrap();
 
     assert_eq!(first.body_text(), "hit-1");
-    assert_eq!(second.body_text(), "hit-2");
-    assert_eq!(server.hits(), 2);
+    assert_eq!(second.body_text(), "hit-1");
+    assert_eq!(server.hits(), 1);
 
     server.shutdown();
     let _ = std::fs::remove_dir_all(cache_dir);

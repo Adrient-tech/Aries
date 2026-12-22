@@ -289,6 +289,9 @@ pub(crate) mod devices;
 mod eme;
 mod media_recorder;
 mod media_session;
+pub mod fullscreen;
+pub(crate) mod shared_buffer;
+mod network_information;
 #[path = "context_bootstrap/picture_in_picture/mod.rs"]
 mod pip_page;
 pub use pip_page::channel::install_in_page_host as install_in_page_picture_in_picture_host;

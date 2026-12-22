@@ -499,6 +499,16 @@ fn configuration_supported(
     })
 }
 
+/// The decoder's VA-API probe (`aries_video::hardware_video_codecs`): bits
+/// 1 H.264, 2 HEVC, 4 VP8, 8 VP9, 16 AV1. The renderer installs it; this
+/// crate does not depend on the decoder.
+static HARDWARE_PROBE: std::sync::OnceLock<fn() -> u8> = std::sync::OnceLock::new();
+
+/// Installs the hardware decode probe used for `smooth` / `powerEfficient`.
+pub fn set_hardware_codec_probe(probe: fn() -> u8) {
+    let _ = HARDWARE_PROBE.set(probe);
+}
+
 /// Largest picture the decoders accept (8K UHD with headroom).
 const MAX_DECODE_PIXELS: u64 = 8192 * 4608;
 
@@ -527,28 +537,44 @@ fn decode_quality(media: &MediaConfiguration) -> (bool, bool) {
         .unwrap_or_default()
         .to_ascii_lowercase();
     let essence = video.content_type.to_ascii_lowercase();
-    let (codec, per_core, hardware_codec) = if codecs.starts_with("av01") || essence.contains("av1") {
-        ("av1", 18_000_000.0, false)
-    } else if codecs.starts_with("vp09") || codecs.starts_with("vp9") || essence.contains("vp9") {
-        ("vp9", 30_000_000.0, true)
-    } else if codecs.starts_with("vp8") || essence.contains("vp8") {
-        ("vp8", 50_000_000.0, true)
-    } else if codecs.starts_with("hev1") || codecs.starts_with("hvc1") {
-        ("hevc", 25_000_000.0, true)
-    } else {
-        ("h264", 40_000_000.0, true)
+    // (VA-API probe bit, software pixels per second per core, largest
+    // hardware picture in pixels).
+    let (bit, per_core, hardware_pixels): (u8, f64, f64) =
+        if codecs.starts_with("av01") || essence.contains("av1") {
+            (16, 18_000_000.0, 8192.0 * 4352.0)
+        } else if codecs.starts_with("vp09") || codecs.starts_with("vp9") || essence.contains("vp9") {
+            (8, 30_000_000.0, 8192.0 * 4352.0)
+        } else if codecs.starts_with("vp8") || essence.contains("vp8") {
+            (4, 50_000_000.0, 4096.0 * 2304.0)
+        } else if codecs.starts_with("hev1") || codecs.starts_with("hvc1") {
+            (2, 25_000_000.0, 8192.0 * 4352.0)
+        } else {
+            (1, 40_000_000.0, 4096.0 * 2304.0)
+        };
+    // With the decoder's probe installed, hardware support is what the GPU
+    // really decoded; without it, any VA-API device counts for everything
+    // but AV1.
+    let hardware_codec = match HARDWARE_PROBE.get() {
+        Some(probe) => probe() & bit != 0,
+        None => bit != 16 && hardware_decode_present(),
     };
-    let _ = codec;
     let fps = if video.framerate.is_finite() && video.framerate > 0.0 {
         video.framerate
     } else {
         30.0
     };
     let pixel_rate = f64::from(video.width) * f64::from(video.height) * fps;
+    let pixels = f64::from(video.width) * f64::from(video.height);
+    // GPUs that decode 8K do so at 30 fps at least, 4K at 60 fps.
     let hardware = hardware_codec
         && hardware_decode_present()
-        && u64::from(video.width) * u64::from(video.height) <= 4096 * 2304
-        && pixel_rate <= 4096.0 * 2304.0 * 60.0;
+        && pixels <= hardware_pixels
+        && pixel_rate
+            <= if hardware_pixels > 4096.0 * 2304.0 {
+                8192.0 * 4352.0 * 30.0
+            } else {
+                4096.0 * 2304.0 * 60.0
+            };
     if hardware {
         return (true, true);
     }

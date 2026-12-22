@@ -49,6 +49,11 @@ pub(super) struct FragmentedVideo {
     next_timestamp: f64,
     ended: bool,
     draining: bool,
+    /// `appendWindowStart` / `appendWindowEnd` in seconds.
+    window: Option<(f64, f64)>,
+    /// A frame was dropped at the append window: frames up to the next
+    /// keyframe are dropped too (they could not be decoded).
+    need_keyframe: bool,
 }
 
 impl FragmentedVideo {
@@ -127,6 +132,21 @@ impl FragmentedVideo {
             );
             let pts = packet.pts.saturating_add(offset);
             let dts = packet.dts.saturating_add(offset);
+            let key = packet.flags & ffi::AV_PKT_FLAG_KEY as i32 != 0;
+            if let Some((window_start, window_end)) = self.window {
+                let begin = as_seconds(pts);
+                let finish = as_seconds(pts.saturating_add(packet.duration));
+                if begin < window_start || finish > window_end {
+                    self.need_keyframe = true;
+                    continue;
+                }
+            }
+            if self.need_keyframe {
+                if !key {
+                    continue;
+                }
+                self.need_keyframe = false;
+            }
             packet.set_pts(pts);
             packet.set_dts(dts);
             start = start.min(as_seconds(pts));
@@ -143,6 +163,17 @@ impl FragmentedVideo {
             add_range(&mut self.ranges, start.max(0.0), end, RANGE_GAP_TOLERANCE);
         }
         Ok(())
+    }
+
+    /// Frames outside `[start, end)` seconds are not buffered.
+    pub(super) fn set_append_window(&mut self, start: f64, end: f64) {
+        self.window = (start > 0.0 || end.is_finite()).then_some((start, end));
+    }
+
+    /// `SourceBuffer.abort()`: forgets a half-received segment.
+    pub(super) fn reset_parser(&mut self) {
+        self.segmenter.reset_parser();
+        self.need_keyframe = true;
     }
 
     pub(super) fn snapshot(&self) -> FragmentAppend {

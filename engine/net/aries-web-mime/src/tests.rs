@@ -349,6 +349,10 @@ fn matches_script_and_form_content_types() {
         "video/webm; codecs=\"vp09.00.10.08\"",
         "audio/webm; codecs=\"opus\"",
         "video/mp4; codecs=\"av01.0.05M.08\"",
+        // Dolby Digital and Digital Plus (Netflix, Prime Video, Hotstar).
+        "audio/mp4; codecs=\"ec-3\"",
+        "audio/mp4; codecs=\"ac-3\"",
+        "audio/mp4; codecs=\"mp4a.a6\"",
     ] {
         assert!(is_media_source_type_supported(supported), "{supported}");
     }

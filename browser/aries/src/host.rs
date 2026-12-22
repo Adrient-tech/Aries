@@ -102,6 +102,52 @@ pub enum BrowserEvent {
         remote_key: Option<u64>,
         document: Option<RendererDocumentLifecycleIdentity>,
     },
+    /// The Fullscreen API: a page asked the window to hide its chrome and fill
+    /// the screen (`enter`), or to return to normal. Answer an `enter` with
+    /// `TabCommand::Fullscreen(FullscreenAnswer::Done { .. })`. `remote_key`
+    /// names a tab in a renderer process; `None` is a tab of this process.
+    Fullscreen { remote_key: Option<u64>, request: u64, enter: bool },
+}
+
+/// The window's answers to the Fullscreen API.
+#[derive(Clone, Copy, Debug)]
+pub enum FullscreenAnswer {
+    /// The window is fullscreen for the page (`ok`) or refused.
+    Done { request: u64, ok: bool },
+    /// The window left fullscreen (Esc, F11, tab switch, window manager).
+    Exited,
+}
+
+/// Fullscreen requests of the pages in this process go to the window as
+/// `BrowserEvent::Fullscreen`.
+struct WindowFullscreenHost(EventSink);
+
+impl aries_core::fullscreen_channel::FullscreenHost for WindowFullscreenHost {
+    fn request(&self, request: aries_core::fullscreen_channel::FullscreenRequest) {
+        use aries_core::fullscreen_channel::FullscreenRequest as Request;
+        let event = match request {
+            Request::Enter { request_id, .. } => {
+                BrowserEvent::Fullscreen { remote_key: None, request: request_id, enter: true }
+            }
+            Request::Exit { .. } => BrowserEvent::Fullscreen { remote_key: None, request: 0, enter: false },
+        };
+        if self.0.send(event).is_err()
+            && let Request::Enter { request_id, .. } = request
+        {
+            aries_core::fullscreen_channel::complete(request_id, Err("the window is gone".to_owned()));
+        }
+    }
+}
+
+/// Applies the window's fullscreen answer to the pages of this process.
+fn apply_fullscreen_answer(answer: FullscreenAnswer) {
+    match answer {
+        FullscreenAnswer::Done { request, ok } => aries_core::fullscreen_channel::complete(
+            request,
+            if ok { Ok(()) } else { Err("the window could not enter fullscreen".to_owned()) },
+        ),
+        FullscreenAnswer::Exited => aries_core::fullscreen_channel::notify_exited(),
+    }
 }
 
 pub struct TabConnection {
@@ -286,6 +332,8 @@ pub enum TabCommand {
     Emulation { json: String, reply: oneshot::Sender<Result<(), String>> },
     /// DevTools: a `DOMDebugger` request the page answers itself (see `dom_debugger`).
     DomDebugger { json: String, reply: oneshot::Sender<Result<serde_json::Value, String>> },
+    /// The window's answer to a `BrowserEvent::Fullscreen`.
+    Fullscreen(FullscreenAnswer),
 }
 
 /// The last color scheme sent with `TabCommand::ColorScheme`: 0 system,
@@ -415,6 +463,7 @@ impl BrowserHost {
             next: 1,
         }));
         let events = EventSink { routes: routes.clone(), window: None };
+        aries_core::fullscreen_channel::set_host(Arc::new(WindowFullscreenHost(events.clone())));
         let (client, mut download_commands, download_entries) =
             DownloadClient::channel(directory.clone());
         let (shutdown, mut stopping) = oneshot::channel();
@@ -1231,6 +1280,10 @@ async fn run_tab(browser: Browser, downloads: Rc<Downloads>, mut tab: OpenTab) {
                         let code = scheme_code(scheme);
                         COLOR_SCHEME.store(code, std::sync::atomic::Ordering::SeqCst);
                         page.set_emulated_media_async(&emulated_scheme(code)).await
+                    }
+                    TabCommand::Fullscreen(answer) => {
+                        apply_fullscreen_answer(answer);
+                        Ok(())
                     }
                     TabCommand::PermissionOverrides(entries) => {
                         remember_permission_overrides(&entries);
@@ -2144,6 +2197,8 @@ pub fn run_renderer_child() -> Result<()> {
         let mut tabs: std::collections::HashMap<u32, (mpsc::UnboundedSender<aries_process::renderer::RendererRequest>, RendererPageWindowIdentity)> =
             std::collections::HashMap::new();
         let mut next_tab = FIRST_TAB;
+        // The tab that last had focus: a fullscreen request goes to its window.
+        let mut focused_tab = FIRST_TAB;
         let mut announced = std::collections::HashSet::<u64>::new();
         let mut progress_sent = std::collections::HashMap::<u64, (u64, bool, Option<u64>)>::new();
         // W20: ids of cross-site popups a native popup unlocked (see above).
@@ -2172,6 +2227,16 @@ pub fn run_renderer_child() -> Result<()> {
                     let Some((tab, request)) = request else { break };
                     match request {
                         RendererRequest::Shutdown => break,
+                        RendererRequest::FullscreenDone { request, ok } => {
+                            apply_fullscreen_answer(FullscreenAnswer::Done { request, ok });
+                        }
+                        RendererRequest::FullscreenExited => apply_fullscreen_answer(FullscreenAnswer::Exited),
+                        RendererRequest::Activity { focused: true, visible } if visible => {
+                            focused_tab = tab;
+                            if let Some((queue, _)) = tabs.get(&tab) {
+                                let _ = queue.send(RendererRequest::Activity { focused: true, visible });
+                            }
+                        }
                         RendererRequest::PermissionAnswer { id, allow } => child_permission_answer(id, allow),
                         RendererRequest::DeviceChosen { id, key } => child_device_chosen(id, key),
                         RendererRequest::DownloadControl { id, action } => {
@@ -2321,6 +2386,14 @@ pub fn run_renderer_child() -> Result<()> {
                         if let Some(tab) = closed {
                             let _ = send_renderer_event(&writer, tab, &RendererEvent::Closed);
                         }
+                    }
+                    Some(BrowserEvent::Fullscreen { request, enter, .. }) => {
+                        let tab = if tabs.contains_key(&focused_tab) {
+                            focused_tab
+                        } else {
+                            tabs.keys().min().copied().unwrap_or(FIRST_TAB)
+                        };
+                        let _ = send_renderer_event(&writer, tab, &RendererEvent::Fullscreen { request, enter });
                     }
                     Some(BrowserEvent::PrintRequested { .. }) => {
                         // A page asked to print. Its document is not tied to a tab
@@ -2896,6 +2969,8 @@ async fn child_tab(
                     RendererRequest::SiteStorageList { .. }
                     | RendererRequest::SiteStorageClear { .. }
                     | RendererRequest::DeviceChosen { .. } => {}
+                    // Handled by the process loop.
+                    RendererRequest::FullscreenDone { .. } | RendererRequest::FullscreenExited => {}
                 }
             }
             Ok(()) = state_rx.changed() => {
@@ -4223,6 +4298,12 @@ async fn run_remote_tab(
                         COLOR_SCHEME.store(code, std::sync::atomic::Ordering::SeqCst);
                         let _ = remote.send(Request::ColorScheme { scheme: code });
                     }
+                    TabCommand::Fullscreen(answer) => {
+                        let _ = remote.send(match answer {
+                            FullscreenAnswer::Done { request, ok } => Request::FullscreenDone { request, ok },
+                            FullscreenAnswer::Exited => Request::FullscreenExited,
+                        });
+                    }
                     TabCommand::PermissionOverrides(entries) => {
                         remember_permission_overrides(&entries);
                         let _ = remote.send(Request::PermissionOverrides {
@@ -4835,6 +4916,9 @@ async fn run_remote_tab(
                     }
                     RendererEvent::PrintRequested => {
                         let _ = events.send(BrowserEvent::PrintRequested { remote_key: Some(remote_key), document: None });
+                    }
+                    RendererEvent::Fullscreen { request, enter } => {
+                        let _ = events.send(BrowserEvent::Fullscreen { remote_key: Some(remote_key), request, enter });
                     }
                     RendererEvent::Captured { id, png } => {
                         asked.remove(&id);

@@ -580,3 +580,85 @@ impl AriesStyleEngine {
         out
     }
 }
+
+/// Longhands whose animation makes a box a stacking context and a compositor
+/// layer for the animation's whole run (a running animation of these acts like
+/// `will-change` on them).
+fn is_compositor_property(name: &str) -> bool {
+    matches!(
+        name,
+        "transform"
+            | "translate"
+            | "rotate"
+            | "scale"
+            | "opacity"
+            | "filter"
+            | "backdrop-filter"
+            | "-webkit-backdrop-filter"
+            | "clip-path"
+            | "mask"
+            | "mask-image"
+            | "mask-size"
+            | "mask-position"
+            | "mask-repeat"
+            | "mask-origin"
+            | "mask-clip"
+            | "mask-composite"
+            | "mask-mode"
+            | "offset-path"
+            | "offset-distance"
+            | "offset-rotate"
+            | "offset-anchor"
+            | "offset-position"
+    )
+}
+
+impl AriesStyleEngine {
+    /// Whether `target` has a running CSS animation or transition, or a
+    /// sampled Web Animation, of a compositor property (see
+    /// `is_compositor_property`). Color or size animations do not count.
+    pub(crate) fn element_has_compositor_animation(&self, target: DomHandle) -> bool {
+        if self
+            .compositor_web_animation_targets
+            .lock()
+            .is_ok_and(|targets| targets.contains(&target))
+        {
+            return true;
+        }
+        let key = style::animation::AnimationSetKey::new_for_non_pseudo(style::dom::OpaqueNode(
+            target.index(),
+        ));
+        let animations = self.dom_adapter.animations();
+        let sets = animations.sets.read();
+        let Some(set) = sets.get(&key) else { return false };
+        let live = |state: &AnimationState| {
+            !matches!(state, AnimationState::Finished | AnimationState::Canceled)
+        };
+        set.animations.iter().any(|animation| {
+            live(&animation.state)
+                && animation
+                    .properties_changed()
+                    .iter()
+                    .any(|property| is_compositor_property(property.name().as_ref()))
+        }) || set.transitions.iter().any(|transition| {
+            live(&transition.state)
+                && is_compositor_property(transition.property_animation.property_id().name().as_ref())
+        })
+    }
+
+    /// Replaces the Web Animation targets that animate a compositor property.
+    /// Returns the targets that entered or left the set (their layout styles
+    /// must be read again); empty when nothing changed.
+    pub(crate) fn set_compositor_web_animation_targets(
+        &self,
+        targets: std::collections::HashSet<DomHandle>,
+    ) -> Vec<DomHandle> {
+        let Ok(mut current) = self.compositor_web_animation_targets.lock() else { return Vec::new() };
+        if *current == targets {
+            return Vec::new();
+        }
+        let changed = current.symmetric_difference(&targets).copied().collect();
+        *current = targets;
+        changed
+    }
+}

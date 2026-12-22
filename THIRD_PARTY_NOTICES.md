@@ -47,6 +47,8 @@ These dependencies are fetched by Cargo from their own repositories. They keep t
 
 `vendor/curl-rust` comes from the github.com/lexmount/curl-rust fork at rev 0392e12 (git history left out). Aries added the `zstd` and `http3` features in `curl-sys/build.rs`, `curl-sys/Cargo.toml` and `Cargo.toml` (marked "Aries"): the build script compiles the zstd decoder, ngtcp2 with its BoringSSL-compatible crypto helper (used with AWS-LC) and nghttp3 from `vendor/`. `vendor/zstd`, `vendor/ngtcp2` and `vendor/nghttp3` are the unchanged release tarballs (SHA-256 `2ba599ae...`, `85174d67...`, `0dc9a55d...`).
 
+Aries modified libcurl in `vendor/curl-rust/curl-sys/curl` (each change is marked "Aries change"): a new easy option `CURLOPT_ARIES_PRECONNECT` (`include/curl/curl.h`, defined outside the option enum; `lib/urldata.h`, `lib/setopt.c`, `lib/multi.c`, `lib/http2.c`). A transfer with this option stops after the connection is ready (TCP, TLS, ALPN, HTTP/2 preface), like `CURLOPT_CONNECT_ONLY`, but the connection is not marked connect-only, so it returns to the connection pool and the next request to the same origin reuses it. The constant is also added to `curl-sys/lib.rs`. These modified files remain under the curl license.
+
 ## Media (audio and video)
 
 | Library | Use in Aries | License | How it is linked |

@@ -160,6 +160,11 @@ impl BrowserWindow {
         match id {
             // Esc closes the innermost thing that is open, then stops loading.
             "nav.stop" => {
+                // Esc first leaves page fullscreen (`requestFullscreen`).
+                if self.page_is_fullscreen() {
+                    self.leave_page_fullscreen(true, window, cx);
+                    return true;
+                }
                 if self.find_state.open {
                     self.close_find(window, cx);
                     return true;
@@ -237,7 +242,13 @@ impl BrowserWindow {
                 }
             }
             "window.close" => window.remove_window(),
-            "window.fullscreen" => window.toggle_fullscreen(),
+            "window.fullscreen" => {
+                if self.page_is_fullscreen() {
+                    self.leave_page_fullscreen(true, window, cx);
+                } else {
+                    window.toggle_fullscreen();
+                }
+            }
             "app.quit" => cx.quit(),
             // Page
             "page.save" => self.save_page(window, cx),

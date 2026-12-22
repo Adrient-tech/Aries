@@ -38,6 +38,14 @@ pub(super) struct VideoPlayback {
     /// Sound of a whole file (`<audio src>` / `<video src>`).
     file_audio: Option<AudioPlayback>,
     network_request: Option<u64>,
+    /// How later byte ranges of this load are fetched (first request sent
+    /// with `Range`), until a `206` answer turns it into `ranged`.
+    range_context: Option<crate::network_host::MediaRangeContext>,
+    /// The file when it plays over HTTP byte ranges.
+    ranged: Option<Arc<aries_video::RangedResource>>,
+    /// Finished range requests of `ranged`, for DevTools' Network panel.
+    range_log: Option<crate::network_host::MediaRangeLog>,
+    last_progress: Option<Instant>,
     metadata: Option<VideoMetadata>,
     shown: Option<VideoFrame>,
     /// Decoded pictures waiting for their presentation time, oldest first.
@@ -142,6 +150,10 @@ impl VideoPlayback {
             fragment: None,
             file_audio: None,
             network_request: None,
+            range_context: None,
+            ranged: None,
+            range_log: None,
+            last_progress: None,
             metadata: None,
             shown: None,
             queue: VecDeque::new(),
@@ -170,7 +182,8 @@ impl VideoPlayback {
             return 3;
         };
         if shown.surface.is_some() {
-            return 4;
+            // The decoder's surface pool was grown for this many.
+            return aries_video::GPU_QUEUE_FRAMES;
         }
         let bytes = (shown.image.width as usize * shown.image.height as usize * 4).max(1);
         (64 * 1024 * 1024 / bytes).clamp(2, 8)
@@ -229,6 +242,10 @@ impl VideoPlayback {
 
 impl Drop for VideoPlayback {
     fn drop(&mut self) {
+        // Wakes a decoder thread waiting for bytes; later fetches are dropped.
+        if let Some(ranged) = &self.ranged {
+            ranged.close();
+        }
         if let Some(audio) = self.audio() {
             audio.set_clock(None);
         }
@@ -459,6 +476,75 @@ impl PageScriptHost {
         true
     }
 
+    /// The first request of this load asked for a byte range; later ranges
+    /// are fetched the same way (see `network_host::media_range`).
+    pub(crate) fn set_media_range_context(
+        &mut self,
+        media: DomHandle,
+        sequence: MediaLoadSequenceId,
+        context: crate::network_host::MediaRangeContext,
+    ) {
+        if let Some(video) = self
+            .video_playbacks
+            .get_mut(&media)
+            .filter(|video| video.sequence == sequence)
+        {
+            video.range_context = Some(context);
+        }
+    }
+
+    /// Plays a file over HTTP byte ranges: `initial` is the first range,
+    /// `len` the file size from `Content-Range`. Returns false when the load
+    /// is no longer current or no range context was kept.
+    pub(crate) fn start_ranged_video(
+        &mut self,
+        scope: &mut v8::PinScope<'_, '_>,
+        media: DomHandle,
+        sequence: MediaLoadSequenceId,
+        request: u64,
+        len: u64,
+        initial: Bytes,
+    ) -> bool {
+        if !self.pending_media_load_sequence_is_current(media, sequence)
+            || !self.video_playbacks.get(&media).is_some_and(|video| {
+                video.sequence == sequence
+                    && video.worker.is_none()
+                    && video.task.is_none()
+                    && video.range_context.is_some()
+            })
+        {
+            return false;
+        }
+        let at_limit = self.video_decoder_limit_reached();
+        let Some(task) = self.prepare_video_update(scope, media, false) else {
+            return false;
+        };
+        let video = self.video_playbacks.get_mut(&media).expect("video target");
+        video.network_request = Some(request);
+        let context = video.range_context.take().expect("range context");
+        video.range_log = Some(context.log());
+        let open = if at_limit {
+            Err(anyhow::anyhow!("video decode resource limit exceeded"))
+        } else {
+            let resource = context.resource(len, initial);
+            video.ranged = Some(resource.clone());
+            let completion = task.clone();
+            let audio = AudioPlayback::default();
+            video.file_audio = Some(audio.clone());
+            VideoWorker::open_ranged(resource, Some(audio), move |result| {
+                completion.complete(VideoUpdate::Decode { result, seek: None });
+            })
+        };
+        match open {
+            Ok(worker) => video.worker = Some(worker),
+            Err(error) => task.complete(VideoUpdate::Decode {
+                result: Err(error),
+                seek: None,
+            }),
+        }
+        true
+    }
+
     pub(super) fn video_decoder_limit_reached(&self) -> bool {
         self.video_playbacks
             .values()
@@ -639,6 +725,18 @@ impl PageScriptHost {
         };
         if let Some(fragment) = &video.fragment {
             return fragment.ranges.clone();
+        }
+        // A ranged file: the byte ranges held, mapped to time by position.
+        if let Some(ranged) = &video.ranged
+            && let Some(duration) = video.duration().filter(|duration| duration.is_finite())
+            && !ranged.is_empty()
+        {
+            let len = ranged.len() as f64;
+            return ranged
+                .byte_ranges()
+                .into_iter()
+                .map(|(start, end)| (start as f64 / len * duration, end as f64 / len * duration))
+                .collect();
         }
         video
             .duration()
@@ -860,7 +958,30 @@ impl PageScriptHost {
     /// Keeps the decoder busy and schedules the next presentation. The decoder
     /// runs up to `queue_depth` pictures ahead of the clock; presenting a
     /// picture never waits for the next decode.
+    /// Lists the range requests a ranged file finished since the last call in
+    /// DevTools' Network panel (one entry per request, with its `206` head).
+    fn record_media_range_requests(&mut self, media: DomHandle) {
+        let Some(log) = self
+            .video_playbacks
+            .get(&media)
+            .and_then(|video| video.range_log.clone())
+        else {
+            return;
+        };
+        for (url, result) in log.take() {
+            self.record_get_subresource_network_result_with_initiator(
+                log.frame_id.clone(),
+                log.document_url.clone(),
+                url,
+                log.resource_type,
+                crate::types::SubresourceRequestInitiatorType::Other,
+                &result,
+            );
+        }
+    }
+
     pub(super) fn pump_video(&mut self, scope: &mut v8::PinScope<'_, '_>, media: DomHandle) {
+        self.record_media_range_requests(media);
         let Some(video) = self.video_playbacks.get_mut(&media) else {
             return;
         };
@@ -1221,11 +1342,24 @@ fn present_video(
         present_frame(host, media, frame);
     }
     host.evict_played_media_source(media);
+    let progress = host.video_playbacks.get_mut(&media).is_some_and(|video| {
+        let due = video
+            .last_progress
+            .is_none_or(|last| last.elapsed() >= Duration::from_millis(350));
+        let received = due && video.ranged.as_ref().is_some_and(|ranged| ranged.take_received() > 0);
+        if received {
+            video.last_progress = Some(Instant::now());
+        }
+        received
+    });
     host.set_media_current_time(media, position);
     host.pump_video(scope, media);
     if timeupdate {
         refresh_media_active_text_track_cues(scope, host_ptr, media);
         dispatch_text_control_event(scope, host_ptr, media, "timeupdate");
+    }
+    if progress {
+        dispatch_text_control_event(scope, host_ptr, media, "progress");
     }
     if ended && unsafe { &*host_ptr }.video_ended(media) {
         dispatch_text_control_event(scope, host_ptr, media, "ended");

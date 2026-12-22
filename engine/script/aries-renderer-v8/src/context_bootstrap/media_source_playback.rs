@@ -27,6 +27,8 @@ const OFFSET: &str = "__ariesSourceBufferTimestampOffset";
 const TRACKS: &str = "__ariesSourceBufferTracks";
 const WINDOW_START: &str = "__ariesSourceBufferWindowStart";
 const WINDOW_END: &str = "__ariesSourceBufferWindowEnd";
+/// Set by `abort()` while an append runs: its completion fires no events.
+const ABORTED: &str = "__ariesSourceBufferAborted";
 const MAX_APPEND_BYTES: usize = 128 * 1024 * 1024;
 
 #[derive(WebApiFunctionTemplate)]
@@ -634,7 +636,10 @@ fn append_buffer<'s>(
             "QuotaExceededError",
         );
     }
-    let bytes = Bytes::from(data.to_vec(scope));
+    // No copy on the page thread: the bytes keep the ArrayBuffer's backing
+    // store alive and the decoder thread parses them (`shared_buffer.rs`).
+    let bytes = super::shared_buffer::bytes_of(scope, &data)
+        .unwrap_or_else(|| Bytes::from(data.to_vec(scope)));
     let offset = offset(scope, buffer);
     let tracks = buffer_tracks(scope, buffer);
     if unsafe { &mut *host }.append_media_source_buffer(scope, media, buffer, tracks, bytes, offset)
@@ -682,8 +687,8 @@ fn window_end<'s>(
     rv.set_double(window_value(scope, buffer, WINDOW_END, f64::INFINITY));
 }
 
-/// The append window is stored and read back, but appends are not clipped to
-/// it (players only use it to trim edges of a segment).
+/// `appendWindowStart` / `appendWindowEnd`: frames presented outside the
+/// window are dropped by the decoder thread (video up to the next keyframe).
 fn set_window<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     args: v8::FunctionCallbackArguments<'s>,
@@ -696,11 +701,25 @@ fn set_window<'s>(
         return crate::util::throw_type_error(scope, "The append window must be nonnegative.");
     }
     let buffer = target(scope, args.this());
+    let Some((host, media, source)) = buffer_attachment(scope, buffer) else {
+        return;
+    };
     if flag(scope, buffer, UPDATING) {
         return invalid_state(scope);
     }
-    let value = v8::Number::new(scope, value);
-    set_private_value(scope, buffer, key, value.into());
+    let start = if key == WINDOW_START { value } else { window_value(scope, buffer, WINDOW_START, 0.0) };
+    let end = if key == WINDOW_END { value } else { window_value(scope, buffer, WINDOW_END, f64::INFINITY) };
+    if key == WINDOW_START && value >= end {
+        return crate::util::throw_type_error(scope, "appendWindowStart must be less than appendWindowEnd.");
+    }
+    if key == WINDOW_END && value <= start {
+        return crate::util::throw_type_error(scope, "appendWindowEnd must be greater than appendWindowStart.");
+    }
+    let _ = source;
+    let number = v8::Number::new(scope, value);
+    set_private_value(scope, buffer, key, number.into());
+    let tracks = buffer_tracks(scope, buffer);
+    unsafe { &mut *host }.set_media_source_append_window(media, tracks, start, end);
 }
 
 fn set_window_start<'s>(
@@ -747,14 +766,48 @@ fn remove<'s>(
     }
 }
 
-/// `SourceBuffer.abort()`. Appends run to completion on the decoder thread
-/// and cannot be cancelled, so there is nothing to reset: the next append
-/// starts at an initialization or media segment boundary anyway.
+/// `SourceBuffer.abort()`: ends a running append at once (`abort`,
+/// `updateend`), drops any half-received segment so the next append starts
+/// at a segment boundary, and resets the append window. Bytes the decoder
+/// thread already parsed stay buffered, as the reset parser loop allows.
 fn abort<'s>(
-    _scope: &mut v8::PinScope<'s, '_>,
-    _args: v8::FunctionCallbackArguments<'s>,
+    scope: &mut v8::PinScope<'s, '_>,
+    args: v8::FunctionCallbackArguments<'s>,
     _rv: v8::ReturnValue<'_, v8::Value>,
 ) {
+    let buffer = target(scope, args.this());
+    let Some((host, media, source)) = buffer_attachment(scope, buffer) else {
+        return;
+    };
+    if state(scope, source) != "open" {
+        return invalid_state(scope);
+    }
+    let tracks = buffer_tracks(scope, buffer);
+    if flag(scope, buffer, UPDATING) {
+        set_flag(scope, buffer, ABORTED, true);
+        set_updating(scope, buffer, false);
+        dispatch_event(scope, buffer, "abort");
+        dispatch_event(scope, buffer, "updateend");
+    }
+    let undefined = v8::undefined(scope);
+    for key in [WINDOW_START, WINDOW_END] {
+        set_private_value(scope, buffer, key, undefined.into());
+    }
+    let host = unsafe { &mut *host };
+    host.reset_media_source_parser(media, tracks);
+    host.set_media_source_append_window(media, tracks, 0.0, f64::INFINITY);
+}
+
+/// True once: the append that `abort()` cut short has completed.
+pub(crate) fn take_aborted(
+    scope: &mut v8::PinScope<'_, '_>,
+    buffer: v8::Local<'_, v8::Object>,
+) -> bool {
+    let aborted = flag(scope, buffer, ABORTED);
+    if aborted {
+        set_flag(scope, buffer, ABORTED, false);
+    }
+    aborted
 }
 
 /// `SourceBuffer.changeType(type)`: the new type must be supported and keep

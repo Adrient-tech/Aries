@@ -1314,6 +1314,28 @@ pub struct PaintStickyRecord {
     pub container: PaintRect,
     /// Border-box origin before sticky displacement, in document CSS pixels.
     pub normal_origin: PaintPoint,
+    /// Set when the box sticks to an inner scroll container instead of the
+    /// root scroller.
+    pub scroller: Option<PaintStickyScroller>,
+}
+
+/// Sticky constraints against an inner scroll container, in that
+/// container's scroll-content CSS pixels (0,0 = content origin at scroll
+/// offset 0), so the compositor can apply them from the container's own
+/// offset when the container is a compositor layer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PaintStickyScroller {
+    /// `paint_layer_key` of the scroll container.
+    pub key: u64,
+    /// Border-box origin before sticky displacement.
+    pub normal_origin: PaintPoint,
+    /// Containing block (padding box) the box may not leave.
+    pub container: PaintRect,
+    /// Insets resolved against the container's scrollport.
+    pub top: Option<f32>,
+    pub right: Option<f32>,
+    pub bottom: Option<f32>,
+    pub left: Option<f32>,
 }
 
 /// One box drawn as a compositor layer candidate.

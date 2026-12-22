@@ -116,6 +116,18 @@ impl RendererStylesheetFetcher {
     ) -> Option<&crate::content_security_policy::StylesheetFetchCspContext> {
         self.csp_context.as_ref()
     }
+
+    /// The request parameters an `@import` fetched by this fetcher depends on.
+    /// Early and graph import fetches join only when these match.
+    pub(crate) fn import_request_signature(&self) -> String {
+        format!(
+            "{:?}|{}|{}|{}",
+            self.request_resource_type,
+            self.link_preload,
+            self.csp_context.is_some(),
+            self.service_worker_context.is_some(),
+        )
+    }
 }
 
 impl StylesheetFetcher for RendererStylesheetFetcher {
@@ -156,6 +168,16 @@ impl StylesheetFetcher for RendererStylesheetFetcher {
             .csp_context
             .as_ref()
             .map(|context| context.for_request(options.nonce()));
+        // Imports found while this sheet downloads start through the same
+        // fetcher and join the import graph later (no second download).
+        let early_import_starter: crate::stylesheet_stream_scan::EarlyImportStarter = {
+            let fetcher = parking_lot::Mutex::new(self.clone());
+            let document_url = document_url.clone();
+            std::sync::Arc::new(move |import_url: Url| {
+                let fetcher = fetcher.lock().clone();
+                crate::stylesheet_early_imports::start(&fetcher, &document_url, import_url);
+            })
+        };
         Box::pin(async move {
             fetch_stylesheet_readiness_with_service_worker(
                 loader,
@@ -168,6 +190,7 @@ impl StylesheetFetcher for RendererStylesheetFetcher {
                 link_preload,
                 csp_check,
                 request_initiator_type,
+                Some(early_import_starter),
             )
             .await
         })
@@ -205,6 +228,7 @@ pub(crate) async fn fetch_stylesheet_readiness_with_service_worker(
     link_preload: bool,
     csp_check: Option<crate::content_security_policy::StylesheetRequestCspCheck>,
     request_initiator_type: SubresourceRequestInitiatorType,
+    early_import_starter: Option<crate::stylesheet_stream_scan::EarlyImportStarter>,
 ) -> StylesheetFetchTerminal {
     let mut request = stylesheet_readiness_request(
         &document_url,
@@ -215,6 +239,14 @@ pub(crate) async fn fetch_stylesheet_readiness_with_service_worker(
         link_preload,
         None,
     );
+    // From the first chunk on, find @import / url() targets and warm DNS.
+    request = request.with_body_chunk_observer(std::sync::Arc::new(
+        crate::stylesheet_stream_scan::StylesheetStreamScan::new(
+            url.clone(),
+            loader.clone(),
+            early_import_starter,
+        ),
+    ));
     if let Some(check) = &csp_check {
         if let Err(error) = check(&url, 0) {
             return StylesheetFetchTerminal::network_error(error.to_string());

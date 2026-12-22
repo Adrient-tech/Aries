@@ -1556,7 +1556,7 @@ fn apply_track_terminal(
             RendererPageTextTrackLoadTaskKind::NetworkTerminal,
             PendingTextTrackLoadTerminal::Ready(body),
         ) => {
-            for cue in parse_vtt_cues(&body) {
+            for cue in parse_text_track_cues(&body) {
                 if let Some(cue_object) = build_vtt_cue(scope, &cue) {
                     add_cue_to_track(scope, track, cue_object);
                     set_text_track_cue_track(scope, cue_object, track.into());
@@ -1768,6 +1768,27 @@ enum ParsedCueLine {
     Auto,
     Number(f64),
     Percent(f64),
+}
+
+/// WebVTT, or TTML / IMSC (`ttml.rs`) when the file is XML.
+fn parse_text_track_cues(text: &str) -> Vec<ParsedCue> {
+    if !super::ttml::is_ttml(text) {
+        return parse_vtt_cues(text);
+    }
+    super::ttml::parse_ttml_cues(text)
+        .into_iter()
+        .map(|cue| ParsedCue {
+            id: cue.id,
+            start: cue.start,
+            end: cue.end,
+            text: cue.text,
+            line: cue.line_percent.map_or(ParsedCueLine::Auto, ParsedCueLine::Percent),
+            position: None,
+            size: None,
+            align: cue.align,
+            vertical: None,
+        })
+        .collect()
 }
 
 fn parse_vtt_cues(text: &str) -> Vec<ParsedCue> {

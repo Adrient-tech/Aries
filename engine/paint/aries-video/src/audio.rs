@@ -64,6 +64,8 @@ pub(crate) enum AudioEvent {
     },
     Clear,
     PruneBefore(f64),
+    /// `SourceBuffer.remove(start, end)` of decoded sound in the middle.
+    RemoveRange(f64, f64),
 }
 
 impl AudioPlayback {
@@ -97,7 +99,18 @@ impl AudioPlayback {
                 }
                 Ok(())
             }
+            AudioEvent::RemoveRange(start, end) => {
+                if start.is_finite() && !end.is_nan() && end > start {
+                    self.remove_range(start, end);
+                }
+                Ok(())
+            }
         }
+    }
+
+    /// Channels of the decoded sound (1, 2, 6 or 8), 0 before any arrived.
+    pub fn channels(&self) -> usize {
+        self.0.lock().channels
     }
 
     pub fn set_clock(&self, clock: Option<(Instant, f64, f64)>) {
@@ -161,7 +174,10 @@ impl AudioPlayback {
             }
             return;
         }
-        if self.0.lock().forward.is_some() {
+        let forward = self.0.lock().forward.clone();
+        if let Some(forward) = forward {
+            // The media helper: the browser's copy of the PCM drops the range.
+            forward(AudioEvent::RemoveRange(start, end));
             return;
         }
         let mut state = self.0.lock();
@@ -378,7 +394,7 @@ impl AudioDecoder {
             let rate = u32::try_from(frame.sample_rate)?;
             ensure!(rate > 0, "audio frame has no sample rate");
             let samples = self.convert(&frame)?;
-            let channels = frame.ch_layout.nb_channels.clamp(1, 2) as usize;
+            let channels = output_channels(frame.ch_layout.nb_channels) as usize;
             let time = if frame.best_effort_timestamp == ffi::AV_NOPTS_VALUE {
                 self.next_timestamp.unwrap_or(offset)
             } else {
@@ -399,7 +415,9 @@ impl AudioDecoder {
     fn convert(&mut self, frame: &AVFrame) -> Result<Vec<i16>> {
         let in_channels = frame.ch_layout.nb_channels;
         ensure!(in_channels > 0, "audio frame has no channels");
-        let out_channels = in_channels.min(2);
+        // Surround (5.1, 7.1) stays surround; the speaker side downmixes
+        // only when the device has fewer channels (`AudioState::mix_into`).
+        let out_channels = output_channels(in_channels);
         let key = (frame.format, frame.sample_rate, in_channels);
         let out_layout = AVChannelLayout::from_nb_channels(out_channels);
         if self.resampler.as_ref().is_none_or(|(_, current)| *current != key) {
@@ -434,6 +452,18 @@ impl AudioDecoder {
         };
         samples.truncate(written.max(0) as usize * out_channels as usize);
         Ok(samples)
+    }
+}
+
+/// Channels kept after decoding: mono and stereo as they are, 3-4 channels
+/// folded to stereo, 5-6 as 5.1 and 7 or more as 7.1, in FFmpeg's native
+/// order (FL FR FC LFE [BL BR] SL SR).
+pub(super) fn output_channels(input: i32) -> i32 {
+    match input {
+        ..=1 => 1,
+        2..=4 => 2,
+        5 | 6 => 6,
+        _ => 8,
     }
 }
 
@@ -497,9 +527,21 @@ pub(super) struct FragmentedAudio {
     decoder: Option<AudioDecoder>,
     ranges: Vec<(f64, f64)>,
     sink: AudioSink,
+    /// `appendWindowStart` / `appendWindowEnd` in seconds.
+    window: Option<(f64, f64)>,
 }
 
 impl FragmentedAudio {
+    /// Sound outside `[start, end)` seconds is not buffered.
+    pub(super) fn set_append_window(&mut self, start: f64, end: f64) {
+        self.window = (start > 0.0 || end.is_finite()).then_some((start, end));
+    }
+
+    /// `SourceBuffer.abort()`: forgets a half-received segment.
+    pub(super) fn reset_parser(&mut self) {
+        self.segmenter.reset_parser();
+    }
+
     pub(super) fn new(playback: AudioPlayback) -> Self {
         Self {
             playback,
@@ -508,6 +550,7 @@ impl FragmentedAudio {
             decoder: None,
             ranges: Vec::new(),
             sink: AudioSink::default(),
+            window: None,
         }
     }
 
@@ -590,6 +633,15 @@ impl FragmentedAudio {
         let Some((rate, channels)) = spec else {
             return Ok(());
         };
+        if let Some((window_start, window_end)) = self.window {
+            // Whole decoded blocks outside the append window are dropped.
+            let rate_f = f64::from(rate);
+            decoded.retain(|(first, block)| {
+                let begin = *first as f64 / rate_f;
+                let finish = begin + (block.len() / channels.max(1)) as f64 / rate_f;
+                begin >= window_start && finish <= window_end
+            });
+        }
         let samples: usize = decoded.iter().map(|(_, block)| block.len()).sum();
         ensure!(
             samples <= MAX_PCM_SAMPLES,
@@ -613,8 +665,8 @@ pub(super) struct FileAudio {
 }
 
 impl FileAudio {
-    pub(super) fn open(bytes: Bytes, playback: AudioPlayback) -> Result<Self> {
-        let format = open_input(None, vec![bytes])?;
+    pub(super) fn open_source(source: crate::demux::InputSource, playback: AudioPlayback) -> Result<Self> {
+        let format = crate::demux::open_input_source(None, source)?;
         let (stream, time_base) = audio_stream(&format)?;
         let start = {
             let stream = &format.streams()[stream];
@@ -712,29 +764,101 @@ fn capture_loop(state: std::sync::Weak<Mutex<AudioState>>) {
     }
 }
 
+/// ITU-R BS.775 downmix weight of the centre and surround channels.
+const DOWNMIX: f32 = std::f32::consts::FRAC_1_SQRT_2;
+
 impl AudioState {
-    fn frame(&self, time: f64) -> [f32; 2] {
-        if self.rate == 0 || self.channels == 0 {
-            return [0.0; 2];
+    /// One output frame at media time `time` for a device with `out.len()`
+    /// channels. A stream with the device's channel count maps one to one; a
+    /// mono or stereo stream on a surround device fills front left/right; a
+    /// 7.1 stream on a 5.1 device folds its back pair into the sides; any
+    /// other surround stream on a stereo or mono device is downmixed (LFE
+    /// dropped, centre and surrounds at -3 dB, normalised so it cannot clip).
+    fn mix_into(&self, time: f64, out: &mut [f32]) {
+        out.fill(0.0);
+        if self.rate == 0 || self.channels == 0 || out.is_empty() {
+            return;
         }
         let position = time * f64::from(self.rate);
         let index = position.floor() as i64;
         let Some((&start, block)) = self.blocks.range(..=index).next_back() else {
-            return [0.0; 2];
+            return;
         };
         let frames = block.len() / self.channels;
         let offset = index.saturating_sub(start) as usize;
         if offset >= frames {
-            return [0.0; 2];
+            return;
         }
         let next = (offset + 1).min(frames - 1);
         let fraction = (position - position.floor()) as f32;
-        let sample = |channel| {
+        let scale = self.gain / 32768.0;
+        let sample = |channel: usize| {
             let a = f32::from(block[offset * self.channels + channel]);
             let b = f32::from(block[next * self.channels + channel]);
-            (a + (b - a) * fraction) * (self.gain / 32768.0)
+            (a + (b - a) * fraction) * scale
         };
-        [sample(0), sample(self.channels - 1)]
+        let source = self.channels;
+        let device = out.len();
+        if source == device || (source <= 2 && device > 2) {
+            if source == 1 && device >= 2 {
+                let mono = sample(0);
+                out[0] = mono;
+                out[1] = mono;
+            } else {
+                for (channel, slot) in out.iter_mut().enumerate().take(source) {
+                    *slot = sample(channel);
+                }
+            }
+            return;
+        }
+        if source == 8 && device == 6 {
+            // 7.1 (FL FR FC LFE BL BR SL SR) on 5.1 (FL FR FC LFE SL SR).
+            for (channel, slot) in out.iter_mut().enumerate().take(4) {
+                *slot = sample(channel);
+            }
+            out[4] = (sample(4) + sample(6)) * DOWNMIX;
+            out[5] = (sample(5) + sample(7)) * DOWNMIX;
+            return;
+        }
+        let (left, right) = self.stereo_of(&sample);
+        if device == 1 {
+            out[0] = (left + right) * 0.5;
+        } else {
+            out[0] = left;
+            out[1] = right;
+        }
+    }
+
+    /// Stereo downmix of one stream frame.
+    fn stereo_of(&self, sample: &impl Fn(usize) -> f32) -> (f32, f32) {
+        match self.channels {
+            1 => (sample(0), sample(0)),
+            2 => (sample(0), sample(1)),
+            6 | 8 => {
+                // FL FR FC LFE, then surround pairs.
+                let centre = sample(2) * DOWNMIX;
+                let mut left = sample(0) + centre;
+                let mut right = sample(1) + centre;
+                let mut pairs = 0.0;
+                let mut channel = 4;
+                while channel + 1 < self.channels {
+                    left += sample(channel) * DOWNMIX;
+                    right += sample(channel + 1) * DOWNMIX;
+                    pairs += 1.0;
+                    channel += 2;
+                }
+                let norm = 1.0 / (1.0 + DOWNMIX + DOWNMIX * pairs);
+                (left * norm, right * norm)
+            }
+            _ => (sample(0), sample(self.channels - 1)),
+        }
+    }
+
+    /// The stereo frame at `time` (Web Audio capture and stereo outputs).
+    fn frame(&self, time: f64) -> [f32; 2] {
+        let mut out = [0.0; 2];
+        self.mix_into(time, &mut out);
+        out
     }
 }
 
@@ -777,18 +901,15 @@ fn open_output(playback: AudioPlayback) -> Result<coreaudio::audio_unit::AudioUn
             / 1_000_000_000.0;
         let time = position + (anchor.elapsed().as_secs_f64() + delay) * speed;
         let step = speed / format.sample_rate;
-        for (channel, plane) in args.data.channels_mut().enumerate() {
-            if channel >= 2 {
-                plane.fill(0.0);
-                continue;
-            }
-            for (index, sample) in plane.iter_mut().enumerate() {
-                let stereo = state.frame(time + index as f64 * step);
-                *sample = if format.channels == 1 {
-                    (stereo[0] + stereo[1]) * 0.5
-                } else {
-                    stereo[channel]
-                };
+        // The device's own channel layout: a 5.1 or 7.1 device gets the
+        // stream's surround channels, a stereo device a downmix.
+        let mut planes: Vec<&mut [f32]> = args.data.channels_mut().collect();
+        let mut frame = vec![0.0_f32; planes.len()];
+        let frames = planes.first().map_or(0, |plane| plane.len());
+        for index in 0..frames {
+            state.mix_into(time + index as f64 * step, &mut frame);
+            for (plane, value) in planes.iter_mut().zip(&frame) {
+                plane[index] = *value;
             }
         }
         Ok(())
@@ -828,7 +949,25 @@ fn open_alsa_output(playback: AudioPlayback) -> Result<cpal::Stream> {
     let device = host
         .default_output_device()
         .ok_or_else(|| anyhow!("no default audio output device"))?;
-    let supported = device.default_output_config()?;
+    let default = device.default_output_config()?;
+    // A surround stream opens the device with its own channel count when the
+    // device offers it (f32 at the default rate); otherwise the default
+    // (usually stereo) config is used and the stream is downmixed.
+    let wanted = playback.channels().max(1) as u16;
+    let rate_wanted = default.sample_rate();
+    let surround = (wanted > 2)
+        .then(|| device.supported_output_configs().ok())
+        .flatten()
+        .and_then(|mut configs| {
+            configs.find(|range| {
+                range.channels() == wanted
+                    && range.sample_format() == cpal::SampleFormat::F32
+                    && range.min_sample_rate() <= rate_wanted
+                    && rate_wanted <= range.max_sample_rate()
+            })
+        })
+        .map(|range| range.with_sample_rate(rate_wanted));
+    let supported = surround.unwrap_or(default);
     let channels = usize::from(supported.channels());
     let rate = f64::from(supported.sample_rate().0);
     let config: cpal::StreamConfig = supported.into();
@@ -854,15 +993,7 @@ fn open_alsa_output(playback: AudioPlayback) -> Result<cpal::Stream> {
             let time = position + (anchor.elapsed().as_secs_f64() + delay) * speed;
             let step = speed / rate;
             for (index, frame) in data.chunks_mut(channels).enumerate() {
-                let stereo = state.frame(time + index as f64 * step);
-                for (channel, sample) in frame.iter_mut().enumerate() {
-                    *sample = match (channels, channel) {
-                        (1, _) => (stereo[0] + stereo[1]) * 0.5,
-                        (_, 0) => stereo[0],
-                        (_, 1) => stereo[1],
-                        _ => 0.0,
-                    };
-                }
+                state.mix_into(time + index as f64 * step, frame);
             }
         },
         |error| eprintln!("Aries: audio output error: {error}"),
@@ -885,7 +1016,35 @@ mod pulse {
     use std::time::Duration;
 
     const RATE: u32 = 48_000;
+    /// Stereo: the fallback when a surround stream cannot be opened.
     const CHANNELS: usize = 2;
+    // `pa_channel_position_t` values.
+    const FRONT_LEFT: c_int = 1;
+    const FRONT_RIGHT: c_int = 2;
+    const FRONT_CENTER: c_int = 3;
+    const REAR_LEFT: c_int = 5;
+    const REAR_RIGHT: c_int = 6;
+    const LFE: c_int = 7;
+    const SIDE_LEFT: c_int = 10;
+    const SIDE_RIGHT: c_int = 11;
+
+    #[repr(C)]
+    struct ChannelMap {
+        channels: u8,
+        map: [c_int; 32],
+    }
+
+    /// FFmpeg's native order of the decoded PCM as a PulseAudio map.
+    fn channel_map(channels: usize) -> Option<ChannelMap> {
+        let positions: &[c_int] = match channels {
+            6 => &[FRONT_LEFT, FRONT_RIGHT, FRONT_CENTER, LFE, SIDE_LEFT, SIDE_RIGHT],
+            8 => &[FRONT_LEFT, FRONT_RIGHT, FRONT_CENTER, LFE, REAR_LEFT, REAR_RIGHT, SIDE_LEFT, SIDE_RIGHT],
+            _ => return None,
+        };
+        let mut map = [0; 32];
+        map[..positions.len()].copy_from_slice(positions);
+        Some(ChannelMap { channels: channels as u8, map })
+    }
     /// Samples written per call: 10 ms.
     const CHUNK_FRAMES: usize = 480;
     const PA_SAMPLE_FLOAT32LE: c_int = 5;
@@ -930,6 +1089,7 @@ mod pulse {
     struct Stream {
         _library: libloading::Library,
         handle: *mut c_void,
+        channels: usize,
         write: Write,
         latency: Latency,
         free: Free,
@@ -946,7 +1106,12 @@ mod pulse {
     }
 
     impl Stream {
-        fn open() -> Result<Self> {
+        /// Opens a stream with `channels` (2, or 6/8 with their channel map).
+        /// PulseAudio and PipeWire route a surround stream to a surround sink
+        /// as it is and remix it themselves for a stereo sink.
+        fn open(channels: usize) -> Result<Self> {
+            let map = channel_map(channels);
+            let channels = if map.is_some() { channels } else { CHANNELS };
             // Loading the system PulseAudio client library runs its
             // initializers only; the symbols below match its C API.
             unsafe {
@@ -958,10 +1123,10 @@ mod pulse {
                 let spec = SampleSpec {
                     format: PA_SAMPLE_FLOAT32LE,
                     rate: RATE,
-                    channels: CHANNELS as u8,
+                    channels: channels as u8,
                 };
                 // Ask for about 40 ms of buffering so the clock stays tight.
-                let bytes_per_ms = RATE / 1000 * (CHANNELS as u32) * 4;
+                let bytes_per_ms = RATE / 1000 * (channels as u32) * 4;
                 let attr = BufferAttr {
                     maxlength: u32::MAX,
                     tlength: bytes_per_ms * 40,
@@ -977,7 +1142,8 @@ mod pulse {
                     std::ptr::null(),
                     c"Media".as_ptr(),
                     &spec,
-                    std::ptr::null(),
+                    map.as_ref()
+                        .map_or(std::ptr::null(), |map| (map as *const ChannelMap).cast::<c_void>()),
                     &attr,
                     &mut error,
                 );
@@ -987,6 +1153,7 @@ mod pulse {
                 Ok(Self {
                     _library: library,
                     handle,
+                    channels,
                     write,
                     latency,
                     free,
@@ -997,7 +1164,13 @@ mod pulse {
 
     impl PulseOutput {
         pub(crate) fn open(playback: AudioPlayback) -> Result<Self> {
-            let stream = Stream::open()?;
+            // Surround first; stereo (our own downmix) when the server refuses.
+            let wanted = playback.channels();
+            let stream = match Stream::open(wanted) {
+                Ok(stream) => stream,
+                Err(_) if wanted > CHANNELS => Stream::open(CHANNELS)?,
+                Err(error) => return Err(error),
+            };
             let stop = Arc::new(AtomicBool::new(false));
             let stopped = stop.clone();
             let thread = std::thread::Builder::new()
@@ -1020,7 +1193,8 @@ mod pulse {
     }
 
     fn run(stream: Stream, playback: AudioPlayback, stop: Arc<AtomicBool>) {
-        let mut buffer = vec![0.0_f32; CHUNK_FRAMES * CHANNELS];
+        let channels = stream.channels;
+        let mut buffer = vec![0.0_f32; CHUNK_FRAMES * channels];
         let step_seconds = 1.0 / f64::from(RATE);
         while !stop.load(Ordering::Relaxed) {
             let mut error = 0;
@@ -1032,9 +1206,8 @@ mod pulse {
                     Some((anchor, position, speed)) => {
                         let start = position + (anchor.elapsed().as_secs_f64() + latency) * speed;
                         let step = step_seconds * speed;
-                        for (index, frame) in buffer.chunks_mut(CHANNELS).enumerate() {
-                            let stereo = state.frame(start + index as f64 * step);
-                            frame.copy_from_slice(&stereo);
+                        for (index, frame) in buffer.chunks_mut(channels).enumerate() {
+                            state.mix_into(start + index as f64 * step, frame);
                         }
                         true
                     }

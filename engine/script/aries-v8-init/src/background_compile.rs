@@ -303,10 +303,14 @@ pub fn prepare_queued(isolate: &mut v8::Isolate) {
     for (url, source) in pending {
         prepare_classic(isolate, &url, &source);
     }
+    register_isolate_thread();
     let live: Vec<PendingLive> = LIVE_QUEUED.with(|queued| {
         queued
             .try_borrow_mut()
-            .map(|mut queued| std::mem::take(&mut *queued))
+            .map(|mut queued| {
+                prune_live_queue(&mut queued);
+                std::mem::take(&mut *queued)
+            })
             .unwrap_or_default()
     });
     for pending in live {
@@ -466,7 +470,55 @@ pub struct LiveStreamFeed {
     tx: Mutex<Option<std::sync::mpsc::Sender<Vec<u8>>>>,
     state: Mutex<LiveFeedState>,
     digest: Arc<Mutex<LiveDigest>>,
+    /// Shared with the queued start: bytes waiting in the channel before
+    /// V8 began reading, and whether it began.
+    unstarted: Arc<UnstartedBytes>,
 }
+
+/// Bytes a live stream holds before its V8 task starts. Capped per stream
+/// and in total; past either cap the stream is aborted and its bytes freed.
+#[derive(Default)]
+struct UnstartedBytes {
+    /// (bytes waiting, V8 started or stream gone)
+    state: Mutex<(usize, bool)>,
+}
+
+/// Unstarted bytes one stream may hold.
+const MAX_UNSTARTED_STREAM_BYTES: usize = 8 * 1024 * 1024;
+/// Unstarted bytes all streams of the process may hold.
+const MAX_UNSTARTED_TOTAL_BYTES: usize = 32 * 1024 * 1024;
+static UNSTARTED_TOTAL: AtomicUsize = AtomicUsize::new(0);
+/// A queued stream not started within this time is dropped (its thread runs
+/// no isolate, or the isolate is idle); dropping frees its buffered bytes.
+const MAX_UNSTARTED_AGE: Duration = Duration::from_secs(10);
+
+impl UnstartedBytes {
+    /// Account `len` more bytes; false when a cap is exceeded.
+    fn add(&self, len: usize) -> bool {
+        let mut state = self.state.lock();
+        if state.1 {
+            return true;
+        }
+        state.0 += len;
+        let total = UNSTARTED_TOTAL.fetch_add(len, Ordering::SeqCst) + len;
+        state.0 <= MAX_UNSTARTED_STREAM_BYTES && total <= MAX_UNSTARTED_TOTAL_BYTES
+    }
+
+    /// Stop counting (V8 is reading, or the stream is gone).
+    fn release(&self) {
+        let mut state = self.state.lock();
+        if !state.1 {
+            state.1 = true;
+            UNSTARTED_TOTAL.fetch_sub(std::mem::take(&mut state.0), Ordering::SeqCst);
+        }
+    }
+}
+
+// The feed is handed to network tasks on other threads.
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<LiveStreamFeed>();
+};
 
 struct LiveFeedState {
     hash: Option<code_cache::StreamingSourceHash>,
@@ -489,6 +541,12 @@ impl LiveStreamFeed {
         state.tail = chunk.split_off(chunk.len() - keep);
         drop(state);
         if chunk.is_empty() {
+            return;
+        }
+        if !self.unstarted.add(chunk.len()) {
+            // V8 has not started and the bytes would pile up: give up on
+            // streaming this script; it compiles the normal way.
+            self.abort();
             return;
         }
         let failed = self
@@ -529,6 +587,13 @@ impl LiveStreamFeed {
 impl Drop for LiveStreamFeed {
     fn drop(&mut self) {
         self.end(false);
+    }
+}
+
+impl Drop for PendingLive {
+    fn drop(&mut self) {
+        // Never started: its channel (and bytes) go away with it.
+        self.unstarted.release();
     }
 }
 
@@ -589,12 +654,31 @@ impl SourceChunks for ChannelSource {
 struct PendingLive {
     url: String,
     module: bool,
-    rx: std::sync::mpsc::Receiver<Vec<u8>>,
+    rx: Option<std::sync::mpsc::Receiver<Vec<u8>>>,
     digest: Arc<Mutex<LiveDigest>>,
+    unstarted: Arc<UnstartedBytes>,
+    queued_at: std::time::Instant,
 }
 
 thread_local! {
     static LIVE_QUEUED: RefCell<Vec<PendingLive>> = const { RefCell::new(Vec::new()) };
+    /// Set once this thread drained work into an isolate.
+    static ISOLATE_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Mark the calling thread as one that runs an isolate and calls
+/// [`prepare_queued`]. Live streams begun on other threads could never start
+/// (V8 streaming must start on the isolate's own thread), so they are
+/// refused there unless the thread is marked. Isolate owners call this when
+/// they create their isolate; [`prepare_queued`] also marks the thread.
+pub fn register_isolate_thread() {
+    ISOLATE_THREAD.with(|flag| flag.set(true));
+}
+
+/// Drop queued live streams that waited too long; frees their bytes.
+fn prune_live_queue(queued: &mut Vec<PendingLive>) {
+    let now = std::time::Instant::now();
+    queued.retain(|pending| now.duration_since(pending.queued_at) < MAX_UNSTARTED_AGE);
 }
 
 /// Begin compiling a classic script or module while it downloads. Call on
@@ -605,20 +689,30 @@ pub fn begin_live_stream(url: &str, module: bool) -> Option<Arc<LiveStreamFeed>>
     if !enabled() || url.is_empty() {
         return None;
     }
+    // Route: V8 streaming starts only on the isolate's own thread. A call
+    // from a thread that runs no isolate is refused instead of queueing work
+    // that could never start.
+    if !ISOLATE_THREAD.with(std::cell::Cell::get) {
+        return None;
+    }
     let (tx, rx) = std::sync::mpsc::channel();
     let digest = Arc::new(Mutex::new(LiveDigest::default()));
+    let unstarted = Arc::new(UnstartedBytes::default());
     let queued = LIVE_QUEUED.with(|queued| {
         let Ok(mut queued) = queued.try_borrow_mut() else {
             return false;
         };
+        prune_live_queue(&mut queued);
         if queued.len() >= MAX_JOBS {
             return false;
         }
         queued.push(PendingLive {
             url: url.to_owned(),
             module,
-            rx,
+            rx: Some(rx),
             digest: digest.clone(),
+            unstarted: unstarted.clone(),
+            queued_at: std::time::Instant::now(),
         });
         true
     });
@@ -631,18 +725,24 @@ pub fn begin_live_stream(url: &str, module: bool) -> Option<Arc<LiveStreamFeed>>
                 tail: Vec::new(),
             }),
             digest,
+            unstarted,
         })
     })
 }
 
-fn start_live(isolate: &mut v8::Isolate, pending: PendingLive) {
+fn start_live(isolate: &mut v8::Isolate, mut pending: PendingLive) {
+    let Some(rx) = pending.rx.take() else {
+        return;
+    };
     if LIVE_STREAMS.fetch_add(1, Ordering::SeqCst) >= MAX_LIVE_STREAMS {
         LIVE_STREAMS.fetch_sub(1, Ordering::SeqCst);
         return;
     }
+    // V8 reads from here on: these bytes no longer count as waiting.
+    pending.unstarted.release();
     let abort = Arc::new(AtomicBool::new(false));
     let source = ChannelSource {
-        rx: pending.rx,
+        rx,
         pending: Vec::new(),
         position: 0,
         abort: abort.clone(),
@@ -691,9 +791,9 @@ fn start_live(isolate: &mut v8::Isolate, pending: PendingLive) {
     push_job(
         isolate,
         Job {
-            url: pending.url,
+            url: std::mem::take(&mut pending.url),
             module: pending.module,
-            digest: JobDigest::Live(pending.digest),
+            digest: JobDigest::Live(pending.digest.clone()),
             abort: Some(abort),
             cache_bytes: None,
             slot,

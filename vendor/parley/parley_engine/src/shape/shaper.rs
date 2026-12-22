@@ -272,7 +272,7 @@ fn shape_segment(
     }));
 
     // Shape a run of the segment with a single font, appending it to `shaped_text`.
-    let mut shape_run = |font: &FontInstance, range: TextRange| {
+    let mut shape_run = |font: &FontInstance, range: TextRange, size_scale: f32| {
         // TODO: How do we want to handle errors like this?
         let font_ref =
             harfrust::FontRef::from_index(font.font.data.as_ref(), font.font.index).unwrap();
@@ -357,7 +357,7 @@ fn shape_segment(
             HarfShapeOptions::new()
                 .plan(Some(shaper_plan))
                 .features(&scx.features)
-                .point_size(Some(options.font_size)),
+                .point_size(Some(options.font_size * size_scale)),
         );
 
         shaped_text.push_run(
@@ -370,6 +370,7 @@ fn shape_segment(
             font,
             &glyph_buffer,
             harf_shaper.coords(),
+            size_scale,
         );
 
         // Replace buffer to reuse allocation in the next run.
@@ -415,15 +416,18 @@ fn shape_segment(
             run_range.byte_range.end = byte_end;
             run_range.char_range.end = char_end;
         } else {
+            let next: FontInstance = font.into();
             if let Some((run_font, run_range)) = run.take() {
                 // The font changed: shape the previous run.
-                shape_run(&run_font, run_range);
+                let size_scale = select_font.font_size_scale(&run_font);
+                shape_run(&run_font, run_range, size_scale);
             }
-            run = Some((font.into(), grapheme));
+            run = Some((next, grapheme));
         }
     }
     if let Some((run_font, run_range)) = run {
-        shape_run(&run_font, run_range);
+        let size_scale = select_font.font_size_scale(&run_font);
+        shape_run(&run_font, run_range, size_scale);
     }
 
     Ok(())
@@ -473,4 +477,13 @@ pub trait FontSelector {
         options: &ShapeOptions<'_>,
         cluster: &mut CharCluster,
     ) -> Option<FontInstanceRef<'_>>;
+
+    /// Multiplier on the item's font size for runs shaped with `font` (CSS
+    /// `size-adjust` of a web font face). Glyphs, advances and metrics of the
+    /// run use the scaled size; runs in other fonts of the same item keep the
+    /// item's size. 1.0 means no change.
+    fn font_size_scale(&self, font: &FontInstance) -> f32 {
+        let _ = font;
+        1.0
+    }
 }

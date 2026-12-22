@@ -16,6 +16,18 @@ mod image;
 mod js_values;
 mod loaded_response;
 mod media;
+#[cfg(all(
+    feature = "media-ext",
+    any(target_os = "linux", target_os = "macos"),
+    target_pointer_width = "64"
+))]
+mod media_range;
+#[cfg(all(
+    feature = "media-ext",
+    any(target_os = "linux", target_os = "macos"),
+    target_pointer_width = "64"
+))]
+pub(crate) use self::media_range::{MediaRangeContext, MediaRangeLog, ranged_total};
 mod preflight_events;
 mod request;
 mod request_scope;

@@ -287,6 +287,26 @@ impl PageScriptHost {
         })
     }
 
+    /// `appendWindowStart` / `appendWindowEnd` for the next appends.
+    pub(crate) fn set_media_source_append_window(
+        &mut self,
+        media: DomHandle,
+        tracks: MediaSourceTracks,
+        start: f64,
+        end: f64,
+    ) {
+        if let Some(worker) = self.current_video(media).and_then(|video| video.worker.as_ref()) {
+            let _ = worker.set_append_window(tracks, start, end);
+        }
+    }
+
+    /// `SourceBuffer.abort()`: the decoder drops half-received segments.
+    pub(crate) fn reset_media_source_parser(&mut self, media: DomHandle, tracks: MediaSourceTracks) {
+        if let Some(worker) = self.current_video(media).and_then(|video| video.worker.as_ref()) {
+            let _ = worker.reset_parser(tracks);
+        }
+    }
+
     /// `MediaSource.removeSourceBuffer`: frees the buffer's tracks so a new
     /// `addSourceBuffer` of the same kind works (codec switches).
     pub(crate) fn remove_media_source_tracks(&mut self, media: DomHandle, tracks: MediaSourceTracks) {
@@ -469,6 +489,13 @@ pub(super) fn apply_media_source_event(
             let source = v8::Local::new(scope, &fragment.source);
             if let Some(duration) = fragment.duration {
                 bindings::publish_duration(scope, source, duration);
+            }
+            if bindings::take_aborted(scope, buffer) {
+                // `abort()` already ended this append and fired its events.
+                if success {
+                    host.update_video_clock(scope, media);
+                }
+                return true;
             }
             bindings::set_updating(scope, buffer, false);
             if success {

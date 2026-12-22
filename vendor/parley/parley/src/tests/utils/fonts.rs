@@ -60,5 +60,6 @@ pub(crate) fn create_font_context() -> FontContext {
     FontContext {
         collection,
         source_cache: SourceCache::default(),
+        font_size_scales: Default::default(),
     }
 }

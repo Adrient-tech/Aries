@@ -493,11 +493,25 @@ fn prefetch_link_header_hints(
                                 || token.eq_ignore_ascii_case("dns-prefetch")
                         })
             });
+            let wants_connection = params.split(';').any(|param| {
+                param.split_once('=').is_some_and(|(key, value)| {
+                    key.trim().eq_ignore_ascii_case("rel")
+                        && value
+                            .trim()
+                            .trim_matches('"')
+                            .split_ascii_whitespace()
+                            .any(|token| token.eq_ignore_ascii_case("preconnect"))
+                })
+            });
             if !hinted {
                 continue;
             }
             if let Ok(url) = final_url.join(target.trim()) {
-                loader.prefetch_dns(&url);
+                if wants_connection {
+                    loader.preconnect(&url);
+                } else {
+                    loader.prefetch_dns(&url);
+                }
                 sent += 1;
                 if sent >= 16 {
                     return;

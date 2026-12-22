@@ -8,6 +8,11 @@ use aries_v8_init::background_compile::{LiveStreamFeed, begin_live_stream};
 
 struct LiveScriptObserver(Arc<LiveStreamFeed>);
 
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<LiveScriptObserver>();
+};
+
 impl aries_fetch::BodyChunkObserver for LiveScriptObserver {
     fn chunk(&self, bytes: &[u8]) {
         self.0.push(bytes);
@@ -18,10 +23,12 @@ impl aries_fetch::BodyChunkObserver for LiveScriptObserver {
     }
 }
 
-/// Starts a live V8 stream for a network script. Call on the thread of the
-/// isolate that will run the script, when its fetch is issued. `None` for
-/// non-network URLs or when no stream slot is free; the script then compiles
-/// the normal way.
+/// Starts a live V8 stream for a network script. Must be called on the page
+/// isolate's thread when the fetch is issued (every caller is: the parser and
+/// script scheduler, the preload scanner and the module graph run there).
+/// `begin_live_stream` refuses any other thread, so a wrong caller costs a
+/// normal compile, never a stuck stream. `None` also for non-network URLs or
+/// when no stream slot is free.
 pub(crate) fn live_script_observer(
     url: &url::Url,
     module: bool,
